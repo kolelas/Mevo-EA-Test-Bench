@@ -1,0 +1,325 @@
+import {
+  Bar,
+  DatasetInfo,
+  TickQualityStatus,
+  TickRecord,
+  Timeframe,
+} from '../types/quant';
+
+export const TIMEFRAME_MS: Record<Timeframe, number> = {
+  M1: 60_000,
+  M5: 5 * 60_000,
+  M15: 15 * 60_000,
+  M30: 30 * 60_000,
+  H1: 60 * 60_000,
+  H4: 4 * 60 * 60_000,
+  D1: 24 * 60 * 60_000,
+};
+
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function hashString(str: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+export interface TickValidationSummary {
+  ticks: TickRecord[];
+  totalInput: number;
+  validCount: number;
+  duplicatesRemoved: number;
+  badQuotesRemoved: number;
+  gapsDetected: number;
+  qualityScore: number;
+}
+
+export function validateAndNormalizeTicks(
+  rawTicks: Omit<TickRecord, 'qualityStatus'>[],
+  expectedMaxGapMs = 10 * 60_000
+): TickValidationSummary {
+  const sorted = [...rawTicks].sort((a, b) => a.timestampUtc - b.timestampUtc);
+  const cleaned: TickRecord[] = [];
+  let duplicatesRemoved = 0;
+  let badQuotesRemoved = 0;
+  let gapsDetected = 0;
+
+  let prevTs = -1;
+  let prevBid = -1;
+  let prevAsk = -1;
+
+  for (const t of sorted) {
+    if (
+      !Number.isFinite(t.timestampUtc) ||
+      !Number.isFinite(t.bid) ||
+      !Number.isFinite(t.ask) ||
+      t.bid <= 0 ||
+      t.ask <= 0 ||
+      t.ask < t.bid
+    ) {
+      badQuotesRemoved++;
+      continue;
+    }
+
+    if (t.timestampUtc === prevTs && t.bid === prevBid && t.ask === prevAsk) {
+      duplicatesRemoved++;
+      continue;
+    }
+
+    let status: TickQualityStatus = 'valid';
+    if (prevTs > 0 && t.timestampUtc - prevTs > expectedMaxGapMs) {
+      gapsDetected++;
+      status = 'gap_detected';
+    }
+
+    cleaned.push({
+      ...t,
+      qualityStatus: status,
+    });
+
+    prevTs = t.timestampUtc;
+    prevBid = t.bid;
+    prevAsk = t.ask;
+  }
+
+  const totalInput = rawTicks.length;
+  const validCount = cleaned.length;
+  const issueCount = duplicatesRemoved + badQuotesRemoved + gapsDetected;
+  const qualityScore =
+    totalInput === 0
+      ? 100
+      : Math.max(0, Math.min(100, Number((((totalInput - issueCount) / totalInput) * 100).toFixed(2))));
+
+  return {
+    ticks: cleaned,
+    totalInput,
+    validCount,
+    duplicatesRemoved,
+    badQuotesRemoved,
+    gapsDetected,
+    qualityScore,
+  };
+}
+
+export function aggregateTicksToBars(
+  ticks: TickRecord[],
+  timeframe: Timeframe
+): Bar[] {
+  if (ticks.length === 0) return [];
+  const tfMs = TIMEFRAME_MS[timeframe];
+  const bars: Bar[] = [];
+
+  let currentBucket = Math.floor(ticks[0].timestampUtc / tfMs) * tfMs;
+  let open = ticks[0].bid;
+  let high = ticks[0].bid;
+  let low = ticks[0].bid;
+  let close = ticks[0].bid;
+  let volume = 0;
+  let tickCount = 0;
+  let spreadSum = 0;
+  let closeBid = ticks[0].bid;
+  let closeAsk = ticks[0].ask;
+
+  for (const tick of ticks) {
+    const bucket = Math.floor(tick.timestampUtc / tfMs) * tfMs;
+    if (bucket !== currentBucket) {
+      bars.push({
+        time: currentBucket,
+        open,
+        high,
+        low,
+        close,
+        volume: Number(volume.toFixed(2)),
+        tickCount,
+        avgSpread: tickCount > 0 ? spreadSum / tickCount : 0,
+        closeBid,
+        closeAsk,
+      });
+      currentBucket = bucket;
+      open = tick.bid;
+      high = tick.bid;
+      low = tick.bid;
+      close = tick.bid;
+      volume = 0;
+      tickCount = 0;
+      spreadSum = 0;
+    }
+    if (tick.bid > high) high = tick.bid;
+    if (tick.bid < low) low = tick.bid;
+    close = tick.bid;
+    closeBid = tick.bid;
+    closeAsk = tick.ask;
+    volume += tick.volume;
+    spreadSum += Math.max(0, tick.ask - tick.bid);
+    tickCount++;
+  }
+
+  bars.push({
+    time: currentBucket,
+    open,
+    high,
+    low,
+    close,
+    volume: Number(volume.toFixed(2)),
+    tickCount,
+    avgSpread: tickCount > 0 ? spreadSum / tickCount : 0,
+    closeBid,
+    closeAsk,
+  });
+
+  return bars;
+}
+
+export function generateHistoricalTicks(
+  dataset: DatasetInfo,
+  dateFrom: string,
+  dateTo: string,
+  ticksPerBarEstimate = 12
+): TickRecord[] {
+  const startMs = Date.parse(`${dateFrom}T00:00:00.000Z`);
+  const endMs = Date.parse(`${dateTo}T23:59:59.000Z`);
+  const safeStart = Number.isFinite(startMs) ? startMs : Date.parse('2026-09-01T00:00:00.000Z');
+  const safeEnd = Number.isFinite(endMs) && endMs > safeStart ? endMs : safeStart + 14 * 86_400_000;
+
+  // Cover 100% of the user-defined dateFrom..dateTo horizon evenly while keeping memory & browser speed bounded
+  const spanMs = Math.max(86_400_000, safeEnd - safeStart);
+  const totalHours = Math.max(24, spanMs / 3_600_000);
+  const desiredCount = Math.max(800, Math.floor(totalHours * ticksPerBarEstimate));
+  const count = Math.min(35_000, desiredCount);
+  const stepMs = Math.max(1_000, Math.floor(spanMs / Math.max(1, count - 1)));
+
+  const rng = mulberry32(hashString(`${dataset.symbol}:${dataset.provider}:${dateFrom}`));
+  const ticks: TickRecord[] = [];
+
+  let price = dataset.basePrice;
+  const vol = dataset.volatility;
+  const baseSpread = dataset.avgSpreadPips * dataset.pipSize;
+
+  // Multi-regime drift cycles so trend, breakout, and mean-reversion strategies produce realistic trades
+  let regimeDrift = 0;
+  for (let i = 0; i < count; i++) {
+    if (i % 140 === 0) {
+      const cycle = Math.sin(i / 220) * 0.65 + (rng() - 0.48) * 0.9;
+      regimeDrift = cycle * vol * 0.32;
+    }
+
+    // Box-Muller normal shock
+    const u1 = Math.max(1e-7, rng());
+    const u2 = rng();
+    const z = Math.sqrt(-2.0 * Math.log(u1)) * Math.cos(2.0 * Math.PI * u2);
+
+    const shock = z * vol * price * 0.0014 + regimeDrift * price * 0.00035;
+    price = Math.max(dataset.pipSize * 10, price + shock);
+
+    const spreadJitter = baseSpread * (0.75 + rng() * 0.65);
+    const decimals = dataset.pipSize < 0.001 ? 5 : dataset.pipSize < 0.1 ? 2 : 2;
+    const bid = Number(price.toFixed(decimals));
+    const ask = Number((bid + spreadJitter).toFixed(decimals));
+
+    ticks.push({
+      timestampUtc: safeStart + i * stepMs,
+      symbol: dataset.symbol,
+      bid,
+      ask,
+      last: bid,
+      volume: Number((0.5 + rng() * 14.5).toFixed(2)),
+      flags: i % 4 === 0 ? 'BID_ASK_LAST' : 'BID_ASK',
+      source: dataset.provider,
+      qualityStatus: 'valid',
+    });
+  }
+
+  return ticks;
+}
+
+export function synthesizeTicksFromBars(
+  bars: { time: number; open: number; high: number; low: number; close: number; volume: number }[],
+  symbol: string,
+  provider: string,
+  spreadValue: number
+): TickRecord[] {
+  const ticks: TickRecord[] = [];
+  const decimals = spreadValue < 0.001 ? 5 : 2;
+  for (const bar of bars) {
+    // 4-point intrabar path preserving exact OHLC extremes: Open -> (Low or High) -> (High or Low) -> Close
+    const bullFirst = bar.close >= bar.open;
+    const path = bullFirst
+      ? [bar.open, bar.low, bar.high, bar.close]
+      : [bar.open, bar.high, bar.low, bar.close];
+    for (let k = 0; k < 4; k++) {
+      const bid = Number(path[k].toFixed(decimals));
+      const ask = Number((bid + spreadValue).toFixed(decimals));
+      ticks.push({
+        timestampUtc: bar.time + k * 12_000,
+        symbol,
+        bid,
+        ask,
+        last: bid,
+        volume: Number((bar.volume / 4).toFixed(2)),
+        flags: 'OHLC_SYNTH_TICK',
+        source: provider,
+        qualityStatus: 'valid',
+      });
+    }
+  }
+  return ticks;
+}
+
+export function parseCsvTicks(
+  csvText: string,
+  symbol: string,
+  provider = 'Uploaded CSV Feed'
+): TickValidationSummary {
+  const lines = csvText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+
+  const raw: Omit<TickRecord, 'qualityStatus'>[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (i === 0 && /[a-zA-Z]/.test(line.split(',')[0])) {
+      continue; // Header row
+    }
+    const parts = line.split(/[,;\t]/).map((p) => p.trim());
+    if (parts.length < 3) continue;
+
+    let ts = Number(parts[0]);
+    if (!Number.isFinite(ts)) {
+      ts = Date.parse(parts[0]);
+    } else if (ts < 10_000_000_000) {
+      ts *= 1000;
+    }
+
+    const bid = Number(parts[1]);
+    const ask = Number(parts[2]);
+    const last = parts[3] ? Number(parts[3]) : bid;
+    const volume = parts[4] ? Number(parts[4]) : 1.0;
+
+    raw.push({
+      timestampUtc: ts,
+      symbol,
+      bid,
+      ask,
+      last: Number.isFinite(last) ? last : bid,
+      volume: Number.isFinite(volume) ? volume : 1.0,
+      flags: 'CSV_IMPORT',
+      source: provider,
+    });
+  }
+
+  return validateAndNormalizeTicks(raw);
+}

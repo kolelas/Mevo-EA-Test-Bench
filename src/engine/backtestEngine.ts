@@ -1,0 +1,1995 @@
+import {
+  BacktestAnalytics,
+  BacktestConfig,
+  BacktestLogEntry,
+  BacktestResult,
+  Bar,
+  DatasetInfo,
+  DirectionBreakdown,
+  EquityPoint,
+  ModellingMode,
+  MonthlyReturn,
+  OptimizationAlgorithm,
+  OptimizationCriterion,
+  OptimisationAxis,
+  OptimisationRun,
+  OptimisationSearchOptions,
+  OptimisationSearchSummary,
+  StrategyDefinition,
+  StrategyParamValue,
+  TickRecord,
+  TradeRecord,
+} from '../types/quant';
+import {
+  aggregateTicksToBars,
+  synthesizeTicksFromBars,
+  TIMEFRAME_MS,
+} from './marketData';
+import {
+  createIndicatorCache,
+  detectGridBotSpec,
+  evaluateMql5StrategyBars,
+  getModellingLabel,
+  IndicatorCache,
+  modellingToSimulationMode,
+  resolveModellingMode,
+} from './mt5Bridge';
+import { evaluatePineStrategyBars } from './pineRuntime';
+import { sanitizeParamsToStrategy } from './genericOptimiser';
+
+interface OpenPosition {
+  direction: 'long' | 'short';
+  entryTime: number;
+  entryPrice: number;
+  volume: number;
+  sl: number | null;
+  tp: number | null;
+  entryBarIndex: number;
+  commissionOpen: number;
+  slippageOpen: number;
+  spreadCost: number;
+}
+
+function calcDirectionStats(trades: TradeRecord[]): DirectionBreakdown {
+  if (trades.length === 0) {
+    return { trades: 0, winRate: 0, netProfit: 0, profitFactor: 0, avgTrade: 0 };
+  }
+  let wins = 0;
+  let gp = 0;
+  let gl = 0;
+  let net = 0;
+  for (const t of trades) {
+    net += t.netPnl;
+    if (t.netPnl > 0) {
+      wins++;
+      gp += t.netPnl;
+    } else if (t.netPnl < 0) {
+      gl += Math.abs(t.netPnl);
+    }
+  }
+  return {
+    trades: trades.length,
+    winRate: (wins / trades.length) * 100,
+    netProfit: net,
+    profitFactor: gl > 0 ? gp / gl : gp > 0 ? 99.99 : 0,
+    avgTrade: net / trades.length,
+  };
+}
+
+function calcSharpe(returns: number[]): number {
+  if (returns.length < 2) return 0;
+  const mean = returns.reduce((a, b) => a + b, 0) / returns.length;
+  const variance =
+    returns.reduce((acc, r) => acc + (r - mean) ** 2, 0) / (returns.length - 1);
+  const std = Math.sqrt(variance);
+  if (std === 0) return 0;
+  return (mean / std) * Math.sqrt(Math.min(252, returns.length));
+}
+
+function calcSortino(returns: number[]): number {
+  if (returns.length < 2) return 0;
+  const mean = returns.reduce((a, b) => a + b, 0) / returns.length;
+  const downside = returns.filter((r) => r < 0);
+  if (downside.length === 0) return mean > 0 ? 5.0 : 0;
+  const downVar =
+    downside.reduce((acc, r) => acc + r * r, 0) / Math.max(1, returns.length - 1);
+  const downDev = Math.sqrt(downVar);
+  if (downDev === 0) return 0;
+  return (mean / downDev) * Math.sqrt(Math.min(252, returns.length));
+}
+
+export function computeBacktestAnalytics(
+  trades: TradeRecord[],
+  equityCurve: EquityPoint[],
+  initialCapital: number,
+  bars: Bar[],
+  strategyCode: string
+): BacktestAnalytics {
+  let grossProfit = 0;
+  let grossLoss = 0;
+  let netProfit = 0;
+  let winningTrades = 0;
+  let losingTrades = 0;
+  let totalCommission = 0;
+  let totalSlippage = 0;
+  let totalSpreadCost = 0;
+  let totalHoldingMinutes = 0;
+
+  let curConsecWin = 0;
+  let curConsecLoss = 0;
+  let maxConsecutiveWins = 0;
+  let maxConsecutiveLosses = 0;
+
+  const tradeReturnsPct: number[] = [];
+
+  for (const t of trades) {
+    netProfit += t.netPnl;
+    totalCommission += t.commission;
+    totalSlippage += t.slippageCost;
+    totalSpreadCost += t.spreadCost;
+    totalHoldingMinutes += t.holdingMinutes;
+    tradeReturnsPct.push(t.returnPct);
+
+    if (t.netPnl > 0) {
+      winningTrades++;
+      grossProfit += t.netPnl;
+      curConsecWin++;
+      curConsecLoss = 0;
+      if (curConsecWin > maxConsecutiveWins) maxConsecutiveWins = curConsecWin;
+    } else if (t.netPnl < 0) {
+      losingTrades++;
+      grossLoss += Math.abs(t.netPnl);
+      curConsecLoss++;
+      curConsecWin = 0;
+      if (curConsecLoss > maxConsecutiveLosses) maxConsecutiveLosses = curConsecLoss;
+    }
+  }
+
+  let peakEquity = initialCapital;
+  let maxDrawdown = 0;
+  let maxDrawdownPct = 0;
+  let ddStartIdx = 0;
+  let maxDrawdownDurationBars = 0;
+
+  for (let i = 0; i < equityCurve.length; i++) {
+    const pt = equityCurve[i];
+    if (pt.equity >= peakEquity) {
+      peakEquity = pt.equity;
+      ddStartIdx = i;
+    } else {
+      const ddAbs = peakEquity - pt.equity;
+      const ddPct = peakEquity > 0 ? (ddAbs / peakEquity) * 100 : 0;
+      if (ddAbs > maxDrawdown) maxDrawdown = ddAbs;
+      if (ddPct > maxDrawdownPct) maxDrawdownPct = ddPct;
+      const dur = i - ddStartIdx;
+      if (dur > maxDrawdownDurationBars) maxDrawdownDurationBars = dur;
+    }
+  }
+
+  const totalTrades = trades.length;
+  const winRate = totalTrades > 0 ? (winningTrades / totalTrades) * 100 : 0;
+  const profitFactor = grossLoss > 0 ? grossProfit / grossLoss : grossProfit > 0 ? 99.99 : 0;
+  const avgWin = winningTrades > 0 ? grossProfit / winningTrades : 0;
+  const avgLoss = losingTrades > 0 ? grossLoss / losingTrades : 0;
+  const expectancy = totalTrades > 0 ? netProfit / totalTrades : 0;
+
+  const spanDays =
+    bars.length >= 2
+      ? Math.max(1, (bars[bars.length - 1].time - bars[0].time) / 86_400_000)
+      : 1;
+  const avgTradesPerDay = totalTrades / spanDays;
+
+  // Monthly returns
+  const monthMap = new Map<string, { trades: number; netProfit: number }>();
+  for (const t of trades) {
+    const d = new Date(t.exitTime);
+    const key = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+    const prev = monthMap.get(key) || { trades: 0, netProfit: 0 };
+    monthMap.set(key, { trades: prev.trades + 1, netProfit: prev.netProfit + t.netPnl });
+  }
+  const monthlyReturns: MonthlyReturn[] = Array.from(monthMap.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([month, data]) => ({
+      month,
+      trades: data.trades,
+      netProfit: data.netProfit,
+      returnPct: initialCapital > 0 ? (data.netProfit / initialCapital) * 100 : 0,
+    }));
+
+  // Walk-forward split: 70% In-Sample, 30% Out-of-Sample
+  const splitTime =
+    bars.length > 0 ? bars[Math.floor(bars.length * 0.7)].time : Date.now();
+  const isTrades = trades.filter((t) => t.exitTime <= splitTime);
+  const oosTrades = trades.filter((t) => t.exitTime > splitTime);
+
+  const lookAheadWarning =
+    strategyCode.includes('lookahead_on') || strategyCode.includes('request.security');
+  const repaintingRisk: 'low' | 'moderate' | 'high' = lookAheadWarning
+    ? 'high'
+    : strategyCode.includes('calc_on_every_tick')
+      ? 'moderate'
+      : 'low';
+
+  const notes: string[] = [
+    `In-sample window covers 70% of bars (${isTrades.length} trades); Out-of-sample validates remaining 30% (${oosTrades.length} trades).`,
+    lookAheadWarning
+      ? 'Detected multi-timeframe security call; verify lookahead_off is enforced.'
+      : 'No lookahead_on directives detected in strategy source.',
+  ];
+
+  return {
+    netProfit,
+    netProfitPct: initialCapital > 0 ? (netProfit / initialCapital) * 100 : 0,
+    grossProfit,
+    grossLoss,
+    maxDrawdown,
+    maxDrawdownPct,
+    maxDrawdownDurationBars,
+    winRate,
+    profitFactor,
+    totalTrades,
+    winningTrades,
+    losingTrades,
+    avgTradesPerDay,
+    avgWin,
+    avgLoss,
+    expectancy,
+    sharpeRatio: calcSharpe(tradeReturnsPct),
+    sortinoRatio: calcSortino(tradeReturnsPct),
+    maxConsecutiveWins,
+    maxConsecutiveLosses,
+    avgHoldingMinutes: totalTrades > 0 ? totalHoldingMinutes / totalTrades : 0,
+    longPerformance: calcDirectionStats(trades.filter((t) => t.direction === 'long')),
+    shortPerformance: calcDirectionStats(trades.filter((t) => t.direction === 'short')),
+    totalCommission,
+    totalSlippage,
+    totalSpreadCost,
+    monthlyReturns,
+    walkForward: {
+      inSampleTrades: isTrades.length,
+      inSampleNetProfit: isTrades.reduce((s, t) => s + t.netPnl, 0),
+      inSampleSharpe: calcSharpe(isTrades.map((t) => t.returnPct)),
+      outOfSampleTrades: oosTrades.length,
+      outOfSampleNetProfit: oosTrades.reduce((s, t) => s + t.netPnl, 0),
+      outOfSampleSharpe: calcSharpe(oosTrades.map((t) => t.returnPct)),
+      lookAheadWarning,
+      repaintingRisk,
+      notes,
+    },
+  };
+}
+
+export interface BarAskBounds {
+  minAsk: number;
+  maxAsk: number;
+}
+
+export function runBacktest(
+  strategy: StrategyDefinition,
+  dataset: DatasetInfo,
+  ticks: TickRecord[],
+  config: BacktestConfig,
+  precomputedBars?: Bar[],
+  precomputedTicksByBar?: Map<number, TickRecord[]>,
+  precomputedAskBounds?: Map<number, BarAskBounds>,
+  skipLogs = false,
+  indicatorCache?: IndicatorCache
+): BacktestResult {
+  const startWall = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const logs: BacktestLogEntry[] = [];
+  const nowIso = skipLogs ? '' : new Date().toISOString();
+  const modelling: ModellingMode = resolveModellingMode(config);
+  const modellingLabel = getModellingLabel(modelling);
+  const cleanParams = sanitizeParamsToStrategy(strategy, config.params);
+  const normalizedConfig: BacktestConfig = {
+    ...config,
+    params: cleanParams,
+    modellingMode: modelling,
+    simulationMode: modellingToSimulationMode(modelling),
+  };
+
+  if (!skipLogs) {
+    logs.push({
+      timestamp: nowIso,
+      level: 'info',
+      message: `Initialized ${normalizedConfig.engine === 'pine' ? 'PineTS v5/v6' : 'MT5 Native Sim'} job for ${normalizedConfig.symbol} (${normalizedConfig.timeframe}) · Modelling: ${modellingLabel}.`,
+    });
+  }
+
+  const bars = precomputedBars ?? aggregateTicksToBars(ticks, normalizedConfig.timeframe);
+  if (!skipLogs && bars.length < 30) {
+    logs.push({
+      timestamp: nowIso,
+      level: 'warn',
+      message: `Only ${bars.length} bars formed for ${normalizedConfig.timeframe}; consider a lower timeframe or wider date range.`,
+    });
+  }
+
+  // Group ticks by bar bucket for Real Ticks or synthesized Every Tick mode
+  const tfMs = TIMEFRAME_MS[normalizedConfig.timeframe];
+  let ticksByBar = precomputedTicksByBar;
+  if (!ticksByBar) {
+    ticksByBar = new Map<number, TickRecord[]>();
+    if (modelling === 'real_ticks') {
+      for (const t of ticks) {
+        const bucket = Math.floor(t.timestampUtc / tfMs) * tfMs;
+        let arr = ticksByBar.get(bucket);
+        if (!arr) {
+          arr = [];
+          ticksByBar.set(bucket, arr);
+        }
+        arr.push(t);
+      }
+    } else if (modelling === 'every_tick') {
+      const synthSpread = normalizedConfig.spreadPips * dataset.pipSize;
+      const synthTicks = synthesizeTicksFromBars(
+        bars,
+        normalizedConfig.symbol,
+        dataset.provider,
+        synthSpread
+      );
+      for (const t of synthTicks) {
+        const bucket = Math.floor(t.timestampUtc / tfMs) * tfMs;
+        let arr = ticksByBar.get(bucket);
+        if (!arr) {
+          arr = [];
+          ticksByBar.set(bucket, arr);
+        }
+        arr.push(t);
+      }
+    }
+  }
+
+  const gridSpec =
+    normalizedConfig.engine === 'mt5'
+      ? detectGridBotSpec(strategy.name, strategy.code, cleanParams, dataset.pipSize)
+      : null;
+
+  const evalResult =
+    gridSpec && gridSpec.isGridBot && !gridSpec.useTrendFilter && skipLogs
+      ? { signals: [] as ('long' | 'short' | 'close' | 'none')[], slPrices: [], tpPrices: [], indicators: [] }
+      : normalizedConfig.engine === 'pine'
+        ? evaluatePineStrategyBars(strategy.code, bars, normalizedConfig.params)
+        : evaluateMql5StrategyBars(strategy.code, bars, normalizedConfig.params, indicatorCache);
+
+  const trades: TradeRecord[] = [];
+  const equityCurve: EquityPoint[] = [];
+
+  const pipValPerLot = dataset.contractSize * dataset.pipSize;
+  const priceToUsd = (priceDiff: number, lots: number) =>
+    (priceDiff / dataset.pipSize) * pipValPerLot * lots;
+
+  const slippagePrice = config.slippagePips * dataset.pipSize;
+  const configuredSpreadPrice = config.spreadPips * dataset.pipSize;
+
+  let balance = config.initialCapital;
+  let peakEquity = config.initialCapital;
+  let fastMaxDrawdown = 0;
+  let fastMaxDrawdownPct = 0;
+  let fastDdStartIdx = 0;
+  let fastMaxDdDur = 0;
+
+  let fastTrades = 0;
+  let fastWinTrades = 0;
+  let fastLossTrades = 0;
+  let fastGrossProfit = 0;
+  let fastGrossLoss = 0;
+  let fastNetProfit = 0;
+  let fastBestTradePnl = 0;
+  const fastReturns: number[] = [];
+
+  let openPos: OpenPosition | null = null;
+  let gridPositions: OpenPosition[] = [];
+  let gridDir: 'long' | 'short' | null = null;
+  let tradeSeq = 1;
+
+  const closePosition = (
+    pos: OpenPosition,
+    exitPrice: number,
+    exitTime: number,
+    exitBarIndex: number,
+    reason: TradeRecord['exitReason']
+  ) => {
+    const rawDiff =
+      pos.direction === 'long' ? exitPrice - pos.entryPrice : pos.entryPrice - exitPrice;
+    const grossPnl = priceToUsd(rawDiff, pos.volume);
+    const commissionClose = config.commissionPerLot * pos.volume * 0.5;
+    const totalComm = pos.commissionOpen + commissionClose;
+    const slippageClose = priceToUsd(slippagePrice, pos.volume);
+    const totalSlip = pos.slippageOpen + slippageClose;
+    const netPnl = grossPnl - totalComm - totalSlip;
+
+    const prevBalance = balance;
+    balance += netPnl;
+    const returnPct = prevBalance > 0 ? (netPnl / prevBalance) * 100 : 0;
+
+    if (skipLogs) {
+      fastTrades++;
+      fastNetProfit += netPnl;
+      fastReturns.push(returnPct);
+      if (netPnl > fastBestTradePnl) fastBestTradePnl = netPnl;
+      if (netPnl > 0) {
+        fastWinTrades++;
+        fastGrossProfit += netPnl;
+      } else if (netPnl < 0) {
+        fastLossTrades++;
+        fastGrossLoss += Math.abs(netPnl);
+      }
+      return;
+    }
+
+    trades.push({
+      id: `T-${String(tradeSeq++).padStart(4, '0')}`,
+      direction: pos.direction,
+      entryTime: pos.entryTime,
+      exitTime,
+      entryPrice: pos.entryPrice,
+      exitPrice,
+      volume: pos.volume,
+      sl: pos.sl,
+      tp: pos.tp,
+      grossPnl,
+      commission: totalComm,
+      slippageCost: totalSlip,
+      spreadCost: pos.spreadCost,
+      netPnl,
+      returnPct,
+      holdingBars: Math.max(1, exitBarIndex - pos.entryBarIndex),
+      holdingMinutes: Math.max(1, Math.round((exitTime - pos.entryTime) / 60_000)),
+      exitReason: reason,
+      entryBarIndex: pos.entryBarIndex,
+      exitBarIndex,
+      comment:
+        reason === 'stop_loss'
+          ? 'Stop Loss Hit'
+          : reason === 'take_profit'
+            ? 'Take Profit Hit'
+            : reason === 'end_of_test'
+              ? 'End of Horizon'
+              : 'Signal Reversal',
+    });
+  };
+
+  if (gridSpec && gridSpec.isGridBot && (gridSpec.allowLong || gridSpec.allowShort)) {
+    const stepPrice = gridSpec.gridStepPips * dataset.pipSize;
+    const tpDist = gridSpec.basketTpPips * dataset.pipSize;
+    const slDist = gridSpec.basketSlPips > 0 ? gridSpec.basketSlPips * dataset.pipSize : 0;
+    const warmup = Math.min(bars.length > 30 ? 20 : 2, bars.length);
+
+    const openGridLayer = (dir: 'long' | 'short', price: number, time: number, barIdx: number, spreadUsed: number) => {
+      const layerIdx = gridPositions.length;
+      const layerLot = Number((config.lotSize * Math.pow(gridSpec.lotMultiplier, layerIdx)).toFixed(2));
+      const entryPrice =
+        dir === 'long' ? price + spreadUsed + slippagePrice : price - slippagePrice;
+      const commOpen = config.commissionPerLot * layerLot * 0.5;
+      const slipOpen = priceToUsd(slippagePrice, layerLot);
+      const spreadCost = priceToUsd(spreadUsed, layerLot);
+      gridPositions.push({
+        direction: dir,
+        entryTime: time,
+        entryPrice,
+        volume: Math.max(0.01, layerLot),
+        sl: null,
+        tp: null,
+        entryBarIndex: barIdx,
+        commissionOpen: commOpen,
+        slippageOpen: slipOpen,
+        spreadCost,
+      });
+    };
+
+    const closeAllGrid = (exitBid: number, spreadUsed: number, time: number, barIdx: number, reason: TradeRecord['exitReason']) => {
+      for (const pos of gridPositions) {
+        const fill = pos.direction === 'long' ? exitBid - slippagePrice : exitBid + spreadUsed + slippagePrice;
+        closePosition(pos, fill, time, barIdx, reason);
+      }
+      gridPositions = [];
+      gridDir = null;
+    };
+
+    for (let i = warmup; i < bars.length; i++) {
+      const bar = bars[i];
+      const spreadUsed =
+        modelling === 'real_ticks' && bar.avgSpread > 0 ? bar.avgSpread : configuredSpreadPrice;
+
+      // 1. Check basket TP / SL and grid layering on intrabar price path
+      if (gridPositions.length > 0 && gridDir) {
+        let totalVol = 0;
+        let weightedSum = 0;
+        let deepestEntry = gridPositions[gridPositions.length - 1].entryPrice;
+        for (const p of gridPositions) {
+          totalVol += p.volume;
+          weightedSum += p.entryPrice * p.volume;
+        }
+        const avgEntry = weightedSum / Math.max(0.01, totalVol);
+        const tpPrice = gridDir === 'long' ? avgEntry + tpDist : avgEntry - tpDist;
+        const slPrice =
+          slDist > 0
+            ? gridDir === 'long'
+              ? gridPositions[0].entryPrice - slDist
+              : gridPositions[0].entryPrice + slDist
+            : null;
+
+        const barBest = gridDir === 'long' ? bar.high : bar.low + spreadUsed;
+        const barWorst = gridDir === 'long' ? bar.low : bar.high + spreadUsed;
+
+        if (slPrice !== null && ((gridDir === 'long' && barWorst <= slPrice) || (gridDir === 'short' && barBest >= slPrice))) {
+          closeAllGrid(slPrice, spreadUsed, bar.time, i, 'stop_loss');
+        } else if ((gridDir === 'long' && bar.high >= tpPrice) || (gridDir === 'short' && bar.low + spreadUsed <= tpPrice)) {
+          closeAllGrid(tpPrice, spreadUsed, bar.time, i, 'take_profit');
+        } else if (gridPositions.length < gridSpec.maxOrders) {
+          // Add averaging grid layer if price retraced by gridStepPrice
+          if (gridDir === 'long' && bar.low <= deepestEntry - stepPrice) {
+            const trigger = Math.min(bar.open, deepestEntry - stepPrice);
+            openGridLayer('long', trigger, bar.time, i, spreadUsed);
+          } else if (gridDir === 'short' && bar.high >= deepestEntry + stepPrice) {
+            const trigger = Math.max(bar.open, deepestEntry + stepPrice);
+            openGridLayer('short', trigger, bar.time, i, spreadUsed);
+          }
+        }
+      }
+
+      // 2. Open initial basket when flat
+      if (gridPositions.length === 0) {
+        const sig = evalResult.signals[i];
+        let nextDir: 'long' | 'short' | null = null;
+        if (sig === 'long' && gridSpec.allowLong) nextDir = 'long';
+        else if (sig === 'short' && gridSpec.allowShort) nextDir = 'short';
+        else if (!gridSpec.useTrendFilter) {
+          // Mean-reversion / bidirectional grid initiates on bar direction / range breakout
+          const prevClose = bars[i - 1]?.close ?? bar.open;
+          if (bar.close <= prevClose && gridSpec.allowLong) nextDir = 'long';
+          else if (bar.close > prevClose && gridSpec.allowShort) nextDir = 'short';
+          else if (gridSpec.allowLong) nextDir = 'long';
+          else if (gridSpec.allowShort) nextDir = 'short';
+        }
+        if (nextDir) {
+          gridDir = nextDir;
+          const entryBase = modelling === 'open_prices' ? bar.open : bar.close;
+          openGridLayer(nextDir, entryBase, bar.time, i, spreadUsed);
+        }
+      }
+
+      // 3. Mark-to-market floating basket drawdown
+      let unrealized = 0;
+      for (const p of gridPositions) {
+        const diff = p.direction === 'long' ? bar.close - p.entryPrice : p.entryPrice - (bar.close + spreadUsed);
+        unrealized += priceToUsd(diff, p.volume);
+      }
+      const equity = balance + unrealized;
+      if (equity >= peakEquity) {
+        peakEquity = equity;
+        fastDdStartIdx = i;
+      } else {
+        const ddAbs = peakEquity - equity;
+        const ddPct = peakEquity > 0 ? (ddAbs / peakEquity) * 100 : 0;
+        if (ddAbs > fastMaxDrawdown) fastMaxDrawdown = ddAbs;
+        if (ddPct > fastMaxDrawdownPct) fastMaxDrawdownPct = ddPct;
+        const dur = i - fastDdStartIdx;
+        if (dur > fastMaxDdDur) fastMaxDdDur = dur;
+      }
+      if (!skipLogs) {
+        const ddAbs = Math.max(0, peakEquity - equity);
+        const ddPct = peakEquity > 0 ? (ddAbs / peakEquity) * 100 : 0;
+        equityCurve.push({ time: bar.time, balance, equity, drawdownAbs: ddAbs, drawdownPct: ddPct });
+      }
+    }
+
+    if (gridPositions.length > 0 && bars.length > 0) {
+      const lastBar = bars[bars.length - 1];
+      const spreadUsed =
+        modelling === 'real_ticks' && lastBar.avgSpread > 0 ? lastBar.avgSpread : configuredSpreadPrice;
+      closeAllGrid(lastBar.close, spreadUsed, lastBar.time, bars.length - 1, 'end_of_test');
+      if (!skipLogs && equityCurve.length > 0) {
+        equityCurve[equityCurve.length - 1].balance = balance;
+        equityCurve[equityCurve.length - 1].equity = balance;
+      }
+    }
+  } else {
+    for (let i = 0; i < bars.length; i++) {
+      const bar = bars[i];
+
+      // 1. Intrabar SL/TP checking according to Modelling mode
+      if (openPos) {
+        if (modelling === 'real_ticks' || modelling === 'every_tick') {
+          const askBounds = precomputedAskBounds?.get(bar.time);
+          const mayHitInTicks =
+            openPos.direction === 'long'
+              ? (openPos.sl !== null && bar.low <= openPos.sl) ||
+                (openPos.tp !== null && bar.high >= openPos.tp)
+              : askBounds
+                ? (openPos.sl !== null && askBounds.maxAsk >= openPos.sl) ||
+                  (openPos.tp !== null && askBounds.minAsk <= openPos.tp)
+                : true;
+
+          if (mayHitInTicks) {
+            const barTicks = ticksByBar.get(bar.time) || [];
+            for (const tick of barTicks) {
+              if (!openPos) break;
+              const checkPrice = openPos.direction === 'long' ? tick.bid : tick.ask;
+              if (openPos.sl !== null) {
+                const hitSl =
+                  openPos.direction === 'long'
+                    ? checkPrice <= openPos.sl
+                    : checkPrice >= openPos.sl;
+                if (hitSl) {
+                  const fillExit =
+                    openPos.direction === 'long'
+                      ? openPos.sl - slippagePrice
+                      : openPos.sl + slippagePrice;
+                  closePosition(openPos, fillExit, tick.timestampUtc, i, 'stop_loss');
+                  openPos = null;
+                  break;
+                }
+              }
+              if (openPos && openPos.tp !== null) {
+                const hitTp =
+                  openPos.direction === 'long'
+                    ? checkPrice >= openPos.tp
+                    : checkPrice <= openPos.tp;
+                if (hitTp) {
+                  closePosition(openPos, openPos.tp, tick.timestampUtc, i, 'take_profit');
+                  openPos = null;
+                  break;
+                }
+              }
+            }
+          }
+        } else if (modelling === 'open_prices') {
+          if (openPos.sl !== null) {
+            const hitSl =
+              openPos.direction === 'long' ? bar.open <= openPos.sl : bar.open >= openPos.sl;
+            if (hitSl) {
+              const fillExit =
+                openPos.direction === 'long'
+                  ? bar.open - slippagePrice
+                  : bar.open + slippagePrice;
+              closePosition(openPos, fillExit, bar.time, i, 'stop_loss');
+              openPos = null;
+            }
+          }
+          if (openPos && openPos.tp !== null) {
+            const hitTp =
+              openPos.direction === 'long' ? bar.open >= openPos.tp : bar.open <= openPos.tp;
+            if (hitTp) {
+              closePosition(openPos, bar.open, bar.time, i, 'take_profit');
+              openPos = null;
+            }
+          }
+        } else {
+          if (openPos.sl !== null) {
+            const hitSl =
+              openPos.direction === 'long' ? bar.low <= openPos.sl : bar.high >= openPos.sl;
+            if (hitSl) {
+              const fillExit =
+                openPos.direction === 'long'
+                  ? openPos.sl - slippagePrice
+                  : openPos.sl + slippagePrice;
+              closePosition(openPos, fillExit, bar.time, i, 'stop_loss');
+              openPos = null;
+            }
+          }
+          if (openPos && openPos.tp !== null) {
+            const hitTp =
+              openPos.direction === 'long' ? bar.high >= openPos.tp : bar.low <= openPos.tp;
+            if (hitTp) {
+              closePosition(openPos, openPos.tp, bar.time, i, 'take_profit');
+              openPos = null;
+            }
+          }
+        }
+      }
+
+      // 2. Strategy signals
+      const sig = evalResult.signals[i];
+      if (sig === 'long' || sig === 'short') {
+        const execBasePrice = modelling === 'open_prices' ? bar.open : bar.close;
+        const spreadUsed =
+          modelling === 'real_ticks' && bar.avgSpread > 0
+            ? bar.avgSpread
+            : configuredSpreadPrice;
+
+        if (openPos && openPos.direction !== sig) {
+          const exitPrice: number =
+            openPos.direction === 'long'
+              ? execBasePrice - slippagePrice
+              : execBasePrice + spreadUsed + slippagePrice;
+          closePosition(openPos, exitPrice, bar.time, i, 'signal');
+          openPos = null;
+        }
+
+        if (!openPos) {
+          const entryPrice: number =
+            sig === 'long'
+              ? execBasePrice + spreadUsed + slippagePrice
+              : execBasePrice - slippagePrice;
+          const commOpen: number = config.commissionPerLot * config.lotSize * 0.5;
+          const slipOpen: number = priceToUsd(slippagePrice, config.lotSize);
+          const spreadCost: number = priceToUsd(spreadUsed, config.lotSize);
+
+          openPos = {
+            direction: sig,
+            entryTime: bar.time,
+            entryPrice,
+            volume: config.lotSize,
+            sl: evalResult.slPrices[i],
+            tp: evalResult.tpPrices[i],
+            entryBarIndex: i,
+            commissionOpen: commOpen,
+            slippageOpen: slipOpen,
+            spreadCost,
+          };
+        }
+      }
+
+      // 3. Mark-to-market equity snapshot
+      let unrealized = 0;
+      if (openPos) {
+        const diff =
+          openPos.direction === 'long'
+            ? bar.close - openPos.entryPrice
+            : openPos.entryPrice - bar.close;
+        unrealized = priceToUsd(diff, openPos.volume);
+      }
+      const equity = balance + unrealized;
+      if (equity >= peakEquity) {
+        peakEquity = equity;
+        fastDdStartIdx = i;
+      } else {
+        const ddAbs = peakEquity - equity;
+        const ddPct = peakEquity > 0 ? (ddAbs / peakEquity) * 100 : 0;
+        if (ddAbs > fastMaxDrawdown) fastMaxDrawdown = ddAbs;
+        if (ddPct > fastMaxDrawdownPct) fastMaxDrawdownPct = ddPct;
+        const dur = i - fastDdStartIdx;
+        if (dur > fastMaxDdDur) fastMaxDdDur = dur;
+      }
+
+      if (!skipLogs) {
+        const ddAbs = Math.max(0, peakEquity - equity);
+        const ddPct = peakEquity > 0 ? (ddAbs / peakEquity) * 100 : 0;
+        equityCurve.push({
+          time: bar.time,
+          balance,
+          equity,
+          drawdownAbs: ddAbs,
+          drawdownPct: ddPct,
+        });
+      }
+    }
+
+    // Close remaining position at final bar
+    if (openPos && bars.length > 0) {
+      const lastBar = bars[bars.length - 1];
+      closePosition(openPos, lastBar.close, lastBar.time, bars.length - 1, 'end_of_test');
+      if (!skipLogs && equityCurve.length > 0) {
+        equityCurve[equityCurve.length - 1].balance = balance;
+        equityCurve[equityCurve.length - 1].equity = balance;
+      }
+    }
+  }
+
+  let analytics: BacktestAnalytics;
+  if (skipLogs) {
+    const profitFactor =
+      fastGrossLoss > 0 ? fastGrossProfit / fastGrossLoss : fastGrossProfit > 0 ? 99.99 : 0;
+    analytics = {
+      netProfit: fastNetProfit,
+      netProfitPct: config.initialCapital > 0 ? (fastNetProfit / config.initialCapital) * 100 : 0,
+      grossProfit: fastGrossProfit,
+      grossLoss: fastGrossLoss,
+      maxDrawdown: fastMaxDrawdown,
+      maxDrawdownPct: fastMaxDrawdownPct,
+      maxDrawdownDurationBars: fastMaxDdDur,
+      winRate: fastTrades > 0 ? (fastWinTrades / fastTrades) * 100 : 0,
+      profitFactor,
+      totalTrades: fastTrades,
+      winningTrades: fastWinTrades,
+      losingTrades: fastLossTrades,
+      avgTradesPerDay: 0,
+      avgWin: fastWinTrades > 0 ? fastGrossProfit / fastWinTrades : 0,
+      avgLoss: fastLossTrades > 0 ? fastGrossLoss / fastLossTrades : 0,
+      expectancy: fastTrades > 0 ? fastNetProfit / fastTrades : 0,
+      sharpeRatio: calcSharpe(fastReturns),
+      sortinoRatio: 0,
+      maxConsecutiveWins: 0,
+      maxConsecutiveLosses: 0,
+      avgHoldingMinutes: 0,
+      longPerformance: { trades: 0, winRate: 0, netProfit: 0, profitFactor: 0, avgTrade: 0 },
+      shortPerformance: { trades: 0, winRate: 0, netProfit: 0, profitFactor: 0, avgTrade: 0 },
+      totalCommission: 0,
+      totalSlippage: 0,
+      totalSpreadCost: 0,
+      monthlyReturns: [],
+      walkForward: {
+        inSampleTrades: 0,
+        inSampleNetProfit: 0,
+        inSampleSharpe: 0,
+        outOfSampleTrades: 0,
+        outOfSampleNetProfit: 0,
+        outOfSampleSharpe: 0,
+        lookAheadWarning: false,
+        repaintingRisk: 'low',
+        notes: [],
+      },
+      bestTradePnl: fastBestTradePnl,
+    } as BacktestAnalytics & { bestTradePnl?: number };
+  } else {
+    analytics = computeBacktestAnalytics(
+      trades,
+      equityCurve,
+      config.initialCapital,
+      bars,
+      strategy.code
+    );
+  }
+
+  const endWall = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const executionTimeMs = Math.max(1, Math.round(endWall - startWall));
+
+  if (!skipLogs) {
+    logs.push({
+      timestamp: new Date().toISOString(),
+      level: 'info',
+      message: `Completed ${modellingLabel} simulation of ${bars.length} bars (${
+        modelling === 'real_ticks'
+          ? `${ticks.length.toLocaleString()} real ticks`
+          : modelling === 'every_tick'
+            ? `${(bars.length * 4).toLocaleString()} synth ticks`
+            : 'bar-indexed'
+      }) in ${executionTimeMs}ms -> ${trades.length} closed trades.`,
+    });
+  }
+
+  return {
+    id: skipLogs ? 'OPT-PASS' : `BT-${Date.now().toString(36).toUpperCase()}`,
+    createdAt: skipLogs ? '' : new Date().toISOString(),
+    config: normalizedConfig,
+    engineVersion:
+      normalizedConfig.engine === 'pine' ? 'PineTS Runtime v5/v6 (Web)' : 'MT5 Tester Bridge v5.0',
+    dataQuality: {
+      provider: dataset.provider,
+      totalTicksProcessed: ticks.length,
+      validTicksPct: dataset.qualityScore,
+      gapsDetected: dataset.gapsDetected,
+      duplicatesRemoved: dataset.duplicatesRemoved,
+    },
+    bars,
+    trades,
+    equityCurve,
+    indicators: evalResult.indicators,
+    analytics,
+    executionTimeMs,
+    logs,
+  };
+}
+
+function isInvalidFastSlowPair(candidate: Record<string, StrategyParamValue>): boolean {
+  let fastVal: number | undefined;
+  let slowVal: number | undefined;
+  for (const [k, v] of Object.entries(candidate)) {
+    if (typeof v !== 'number' || !Number.isFinite(v)) continue;
+    if (fastVal === undefined && /^(?:inp)?fast|macdFast|^lenA$/i.test(k)) {
+      fastVal = v;
+    } else if (slowVal === undefined && /^(?:inp)?slow|macdSlow|^lenB$/i.test(k)) {
+      slowVal = v;
+    }
+  }
+  return fastVal !== undefined && slowVal !== undefined && fastVal >= slowVal;
+}
+
+export function generateParameterCombinations(
+  axes: OptimisationAxis[],
+  baseParams: Record<string, StrategyParamValue>,
+  maxCombinations = 1000
+): Record<string, StrategyParamValue>[] {
+  const validAxes = axes.filter((a) => a.key && a.values.length > 0);
+  if (validAxes.length === 0) return [{ ...baseParams }];
+
+  // Compute total Cartesian space
+  let totalCartesian = 1;
+  for (const a of validAxes) {
+    totalCartesian *= a.values.length;
+    if (totalCartesian > 2_000_000) break;
+  }
+
+  // If space fits reasonably, generate exact Cartesian combinations
+  if (totalCartesian <= maxCombinations * 2) {
+    let combos: Record<string, StrategyParamValue>[] = [{ ...baseParams }];
+    for (const axis of validAxes) {
+      const next: Record<string, StrategyParamValue>[] = [];
+      for (const current of combos) {
+        for (const val of axis.values) {
+          const candidate = { ...current, [axis.key]: val };
+          if (isInvalidFastSlowPair(candidate)) continue;
+          next.push(candidate);
+        }
+      }
+      combos = next;
+    }
+    return combos.slice(0, maxCombinations);
+  }
+
+  // Large multi-axis EA space: deterministic stratified mixed-radix sampling
+  // using BigInt so even 97+ simultaneously selected EA inputs never overflow to Infinity/NaN.
+  const radices = validAxes.map((a) => a.values.length);
+  let spaceBig = 1n;
+  for (const r of radices) {
+    spaceBig *= BigInt(r);
+  }
+  const maxComboBig = BigInt(Math.max(1, maxCombinations));
+  const targetCount = Number(spaceBig < maxComboBig ? spaceBig : maxComboBig);
+  const out: Record<string, StrategyParamValue>[] = [];
+  const seenKeys = new Set<string>();
+  const denomBig = BigInt(Math.max(1, Math.ceil(targetCount * 1.35)));
+  const strideBig = spaceBig / denomBig > 1n ? spaceBig / denomBig : 1n;
+  const maxProbeBig = spaceBig < BigInt(targetCount * 4) ? spaceBig : BigInt(targetCount * 4);
+  const maxProbe = Number(maxProbeBig);
+  const jitterMod = Number(strideBig > 1_000_000n ? 1_000_000n : strideBig);
+
+  for (let stepIdx = 0; stepIdx < maxProbe && out.length < targetCount; stepIdx++) {
+    const jitterBig = BigInt((stepIdx * 7919) % Math.max(1, jitterMod));
+    let linearBig = (BigInt(stepIdx) * strideBig + jitterBig) % spaceBig;
+    const indices: number[] = new Array(radices.length);
+    for (let d = radices.length - 1; d >= 0; d--) {
+      const rBig = BigInt(radices[d]);
+      indices[d] = Number(linearBig % rBig);
+      linearBig /= rBig;
+    }
+    const sig = indices.join(':');
+    if (seenKeys.has(sig)) continue;
+    seenKeys.add(sig);
+
+    const candidate = { ...baseParams };
+    for (let d = 0; d < validAxes.length; d++) {
+      candidate[validAxes[d].key] = validAxes[d].values[indices[d]];
+    }
+    if (!isInvalidFastSlowPair(candidate)) {
+      out.push(candidate);
+    }
+  }
+
+  return out.length > 0 ? out : [{ ...baseParams }];
+}
+
+function candidateSignature(
+  candidate: Record<string, StrategyParamValue>,
+  keys: string[]
+): string {
+  return keys.map((k) => String(candidate[k])).join('|');
+}
+
+/**
+ * Generates randomized Monte Carlo combinations across the enabled EA parameter
+ * axes (with optional priorityCombinations prepended first, e.g. from Gemini AI).
+ * Safe on 97+ simultaneously selected EA inputs.
+ */
+export function generateMonteCarloCombinations(
+  axes: OptimisationAxis[],
+  baseParams: Record<string, StrategyParamValue>,
+  maxCombinations = 1000,
+  seed = 777123,
+  priorityCombinations?: Record<string, StrategyParamValue>[]
+): Record<string, StrategyParamValue>[] {
+  const validAxes = axes.filter((a) => a.key && a.values.length > 0);
+  const allKeys = Object.keys(baseParams);
+  const out: Record<string, StrategyParamValue>[] = [];
+  const seen = new Set<string>();
+
+  if (Array.isArray(priorityCombinations)) {
+    for (const prio of priorityCombinations) {
+      if (out.length >= maxCombinations) break;
+      const merged = { ...baseParams, ...prio };
+      if (isInvalidFastSlowPair(merged)) continue;
+      const sig = candidateSignature(merged, allKeys);
+      if (seen.has(sig)) continue;
+      seen.add(sig);
+      out.push(merged);
+    }
+  }
+
+  if (validAxes.length === 0) {
+    return out.length > 0 ? out : [{ ...baseParams }];
+  }
+
+  let spaceCap = 1;
+  for (const a of validAxes) {
+    spaceCap = Math.min(10_000_000, spaceCap * Math.max(1, a.values.length));
+  }
+  const targetCount = Math.min(maxCombinations, Math.max(out.length, spaceCap));
+
+  const rng = seededPrng(seed + validAxes.length * 131 + targetCount);
+  const maxAttempts = Math.max(targetCount * 6, 1000);
+
+  for (let attempt = 0; attempt < maxAttempts && out.length < targetCount; attempt++) {
+    const candidate = { ...baseParams };
+    for (let d = 0; d < validAxes.length; d++) {
+      const vals = validAxes[d].values;
+      const idx = Math.floor(rng() * vals.length);
+      candidate[validAxes[d].key] = vals[idx];
+    }
+    if (isInvalidFastSlowPair(candidate)) continue;
+    const sig = candidateSignature(candidate, allKeys);
+    if (seen.has(sig)) continue;
+    seen.add(sig);
+    out.push(candidate);
+  }
+
+  if (out.length < targetCount) {
+    const fallback = generateParameterCombinations(validAxes, baseParams, targetCount);
+    for (const cand of fallback) {
+      if (out.length >= targetCount) break;
+      const sig = candidateSignature(cand, allKeys);
+      if (seen.has(sig)) continue;
+      seen.add(sig);
+      out.push(cand);
+    }
+  }
+
+  return out.length > 0 ? out : [{ ...baseParams }];
+}
+
+export function computeComplexCriterion(res: BacktestResult): number {
+  const a = res.analytics;
+  if (a.totalTrades === 0) return -1000;
+  const recovery = a.maxDrawdown > 0 ? a.netProfit / a.maxDrawdown : a.netProfit > 0 ? 5 : -5;
+  const pf = Math.min(a.profitFactor, 10);
+  const ddPenalty = 1 + a.maxDrawdownPct / 15;
+  const tradeConfidence = Math.min(1, a.totalTrades / 12);
+  const payoffTerm = a.expectancy / Math.max(1, res.config.initialCapital * 0.001);
+  return Number(
+    (
+      ((a.netProfitPct * 0.55 + recovery * 8 + pf * 4 + payoffTerm * 2 + a.sharpeRatio * 3) *
+        tradeConfidence) /
+      ddPenalty
+    ).toFixed(3)
+  );
+}
+
+export function computeCriterionScore(
+  run: Pick<
+    OptimisationRun,
+    | 'netProfit'
+    | 'profitFactor'
+    | 'expectedPayoff'
+    | 'maxDrawdownPct'
+    | 'profitToDrawdownRatio'
+    | 'recoveryFactor'
+    | 'sharpeRatio'
+    | 'complexScore'
+    | 'totalTrades'
+  >,
+  criterion: OptimizationCriterion
+): number {
+  if (run.totalTrades === 0 && (criterion === 'drawdown_min' || criterion === 'profit_to_drawdown_max')) {
+    return -1e9;
+  }
+  switch (criterion) {
+    case 'profit_to_drawdown_max':
+      return run.profitToDrawdownRatio + run.netProfit * 1e-6;
+    case 'balance_max':
+      return run.netProfit;
+    case 'profit_factor_max':
+      return run.profitFactor * 1000 + run.netProfit * 0.001;
+    case 'expected_payoff_max':
+      return run.expectedPayoff;
+    case 'drawdown_min':
+      return -run.maxDrawdownPct + (run.netProfit > 0 ? 0.001 : -100);
+    case 'recovery_factor_max':
+      return run.recoveryFactor;
+    case 'sharpe_max':
+      return run.sharpeRatio;
+    case 'complex_max':
+    default:
+      return run.complexScore;
+  }
+}
+
+export function extractTop10ByProfitToDrawdown(runs: OptimisationRun[]): OptimisationRun[] {
+  const activeRuns = runs.filter((r) => r.totalTrades > 0);
+  const pool = activeRuns.length > 0 ? [...activeRuns] : [...runs];
+  pool.sort((a, b) => {
+    if (b.profitToDrawdownRatio !== a.profitToDrawdownRatio) {
+      return b.profitToDrawdownRatio - a.profitToDrawdownRatio;
+    }
+    if (b.netProfit !== a.netProfit) {
+      return b.netProfit - a.netProfit;
+    }
+    return a.maxDrawdown - b.maxDrawdown;
+  });
+
+  const distinct: OptimisationRun[] = [];
+  const seenOutcomes = new Set<string>();
+  const remainder: OptimisationRun[] = [];
+
+  for (const r of pool) {
+    const sig = `${r.totalTrades}:${r.netProfit.toFixed(2)}:${r.maxDrawdown.toFixed(2)}`;
+    if (!seenOutcomes.has(sig)) {
+      seenOutcomes.add(sig);
+      distinct.push(r);
+      if (distinct.length >= 10) return distinct;
+    } else {
+      remainder.push(r);
+    }
+  }
+
+  return [...distinct, ...remainder].slice(0, 10);
+}
+
+function buildOptimisationRun(
+  passNumber: number,
+  params: Record<string, StrategyParamValue>,
+  res: BacktestResult,
+  criterion: OptimizationCriterion = 'complex_max',
+  generation?: number
+): OptimisationRun {
+  let bestTradePnl = (res.analytics as BacktestAnalytics & { bestTradePnl?: number }).bestTradePnl ?? 0;
+  if (bestTradePnl === 0 && res.trades.length > 0) {
+    for (const t of res.trades) {
+      if (t.netPnl > bestTradePnl) bestTradePnl = t.netPnl;
+    }
+  }
+  const a = res.analytics;
+  const recoveryFactor =
+    a.maxDrawdown > 0 ? a.netProfit / a.maxDrawdown : a.netProfit > 0 ? 10 : 0;
+  const profitToDrawdownRatio =
+    a.totalTrades === 0
+      ? 0
+      : a.maxDrawdown > 0
+        ? Number((a.netProfit / a.maxDrawdown).toFixed(4))
+        : a.netProfit > 0
+          ? Number((a.netProfit / Math.max(1, res.config.initialCapital * 0.005)).toFixed(4))
+          : 0;
+  const complexScore = computeComplexCriterion(res);
+  const draft = {
+    netProfit: a.netProfit,
+    profitFactor: a.profitFactor,
+    expectedPayoff: a.expectancy,
+    maxDrawdownPct: a.maxDrawdownPct,
+    profitToDrawdownRatio,
+    recoveryFactor,
+    sharpeRatio: a.sharpeRatio,
+    complexScore,
+    totalTrades: a.totalTrades,
+  };
+  return {
+    id: `OPT-${String(passNumber).padStart(4, '0')}`,
+    passNumber,
+    generation,
+    params,
+    netProfit: a.netProfit,
+    netProfitPct: a.netProfitPct,
+    maxDrawdown: a.maxDrawdown,
+    maxDrawdownPct: a.maxDrawdownPct,
+    profitToDrawdownRatio,
+    profitFactor: a.profitFactor,
+    winRate: a.winRate,
+    sharpeRatio: a.sharpeRatio,
+    recoveryFactor,
+    expectedPayoff: a.expectancy,
+    complexScore,
+    criterionScore: computeCriterionScore(draft, criterion),
+    totalTrades: a.totalTrades,
+    winningTrades: a.winningTrades,
+    bestTradePnl,
+  };
+}
+
+function meetsProfitabilityTarget(
+  run: OptimisationRun,
+  minNetProfit: number,
+  minWinningTrades: number
+): boolean {
+  return (
+    run.winningTrades >= minWinningTrades &&
+    run.bestTradePnl > 0 &&
+    run.netProfit >= minNetProfit
+  );
+}
+
+function seededPrng(seed: number): () => number {
+  let s = seed >>> 0 || 123456789;
+  return () => {
+    s ^= s << 13;
+    s ^= s >>> 17;
+    s ^= s << 5;
+    return ((s >>> 0) % 1_000_000) / 1_000_000;
+  };
+}
+
+function prepareTicksCache(
+  ticks: TickRecord[],
+  baseConfig: BacktestConfig,
+  dataset: DatasetInfo,
+  bars: Bar[]
+): { ticksByBar: Map<number, TickRecord[]>; askBounds: Map<number, BarAskBounds> } {
+  const modelling = resolveModellingMode(baseConfig);
+  const tfMs = TIMEFRAME_MS[baseConfig.timeframe];
+  const ticksByBar = new Map<number, TickRecord[]>();
+  const askBounds = new Map<number, BarAskBounds>();
+
+  const sourceTicks =
+    modelling === 'real_ticks'
+      ? ticks
+      : modelling === 'every_tick'
+        ? synthesizeTicksFromBars(
+            bars,
+            baseConfig.symbol,
+            dataset.provider,
+            baseConfig.spreadPips * dataset.pipSize
+          )
+        : [];
+
+  for (const t of sourceTicks) {
+    const bucket = Math.floor(t.timestampUtc / tfMs) * tfMs;
+    let arr = ticksByBar.get(bucket);
+    if (!arr) {
+      arr = [];
+      ticksByBar.set(bucket, arr);
+      askBounds.set(bucket, { minAsk: t.ask, maxAsk: t.ask });
+    } else {
+      const b = askBounds.get(bucket)!;
+      if (t.ask < b.minAsk) b.minAsk = t.ask;
+      if (t.ask > b.maxAsk) b.maxAsk = t.ask;
+    }
+    arr.push(t);
+  }
+  return { ticksByBar, askBounds };
+}
+
+function genomeToParams(
+  genome: number[],
+  axes: OptimisationAxis[],
+  baseParams: Record<string, StrategyParamValue>
+): Record<string, StrategyParamValue> {
+  const p = { ...baseParams };
+  for (let i = 0; i < axes.length; i++) {
+    const vals = axes[i].values;
+    p[axes[i].key] = vals[genome[i] % vals.length];
+  }
+  return p;
+}
+
+function genomeKey(genome: number[]): string {
+  return genome.join(':');
+}
+
+export function runOptimisationSearch(
+  strategy: StrategyDefinition,
+  dataset: DatasetInfo,
+  ticks: TickRecord[],
+  baseConfig: BacktestConfig,
+  options: OptimisationSearchOptions
+): OptimisationSearchSummary {
+  const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const algorithm: OptimizationAlgorithm = options.algorithm ?? 'slow_complete';
+  const criterion: OptimizationCriterion = options.criterion ?? 'complex_max';
+
+  const cleanBaseParams = sanitizeParamsToStrategy(strategy, baseConfig.params);
+  const cleanConfig: BacktestConfig = { ...baseConfig, params: cleanBaseParams };
+  const allowedKeys = new Set(strategy.params.map((p) => p.key));
+
+  const precomputedBars = aggregateTicksToBars(ticks, cleanConfig.timeframe);
+  const { ticksByBar: precomputedTicksByBar, askBounds: precomputedAskBounds } = prepareTicksCache(
+    ticks,
+    cleanConfig,
+    dataset,
+    precomputedBars
+  );
+  const indicatorCache = createIndicatorCache();
+
+  const validAxes = options.axes.filter(
+    (a) => a.key && allowedKeys.has(a.key) && a.values.length > 0
+  );
+  const runs: OptimisationRun[] = [];
+  let profitableCount = 0;
+  let stoppedEarly = false;
+  let foundProfitable = false;
+  let totalPlanned = 1;
+  let generationsCompleted = 1;
+
+  if (algorithm === 'disabled' || validAxes.length === 0) {
+    const res = runBacktest(
+      strategy,
+      dataset,
+      ticks,
+      cleanConfig,
+      precomputedBars,
+      precomputedTicksByBar,
+      precomputedAskBounds,
+      true
+    );
+    const run = buildOptimisationRun(1, { ...cleanBaseParams }, res, criterion, 1);
+    runs.push(run);
+    if (meetsProfitabilityTarget(run, options.minNetProfit, options.minWinningTrades)) {
+      profitableCount = 1;
+      foundProfitable = true;
+    }
+  } else if (algorithm === 'genetic') {
+    const totalSpace = validAxes.reduce((acc, a) => Math.min(10_000_000, acc * a.values.length), 1);
+    const budget = Math.min(options.maxCombinations, totalSpace);
+    totalPlanned = budget;
+    const popSize = Math.min(budget, Math.max(16, Math.min(72, Math.round(Math.sqrt(budget) * 1.5))));
+    const rng = seededPrng(validAxes.length * 997 + budget);
+    const seen = new Set<string>();
+
+    const randomValidGenome = (): number[] | null => {
+      for (let attempt = 0; attempt < 60; attempt++) {
+        const g = validAxes.map((a) => Math.floor(rng() * a.values.length));
+        const key = genomeKey(g);
+        if (seen.has(key)) continue;
+        const cand = genomeToParams(g, validAxes, cleanBaseParams);
+        if (!isInvalidFastSlowPair(cand)) return g;
+      }
+      return null;
+    };
+
+    let population: { genome: number[]; run: OptimisationRun }[] = [];
+    let gen = 1;
+    let passCounter = 0;
+
+    for (let i = 0; i < popSize && passCounter < budget; i++) {
+      let g = validAxes.map((a, idx) =>
+        i === 0
+          ? 0
+          : Math.min(
+              a.values.length - 1,
+              Math.floor(((i + idx * 3) / Math.max(1, popSize)) * a.values.length)
+            )
+      );
+      if (seen.has(genomeKey(g)) || isInvalidFastSlowPair(genomeToParams(g, validAxes, cleanBaseParams))) {
+        const randG = randomValidGenome();
+        if (!randG) continue;
+        g = randG;
+      }
+      seen.add(genomeKey(g));
+      const params = genomeToParams(g, validAxes, cleanBaseParams);
+      passCounter++;
+      const res = runBacktest(
+        strategy,
+        dataset,
+        ticks,
+        { ...cleanConfig, params },
+        precomputedBars,
+        precomputedTicksByBar,
+        precomputedAskBounds,
+        true,
+        indicatorCache
+      );
+      const run = buildOptimisationRun(passCounter, params, res, criterion, gen);
+      runs.push(run);
+      population.push({ genome: g, run });
+
+      if (meetsProfitabilityTarget(run, options.minNetProfit, options.minWinningTrades)) {
+        profitableCount++;
+        foundProfitable = true;
+        if (options.stopOnProfitable) {
+          stoppedEarly = true;
+          break;
+        }
+      }
+    }
+
+    while (!stoppedEarly && passCounter < budget && population.length > 0) {
+      gen++;
+      generationsCompleted = gen;
+      population.sort((a, b) => b.run.criterionScore - a.run.criterionScore);
+      const eliteCount = Math.max(2, Math.floor(population.length * 0.25));
+      const nextPop = population.slice(0, eliteCount);
+
+      const pickParent = () => {
+        const a = population[Math.floor(rng() * population.length)];
+        const b = population[Math.floor(rng() * population.length)];
+        return a.run.criterionScore >= b.run.criterionScore ? a.genome : b.genome;
+      };
+
+      let stalledAttempts = 0;
+      while (nextPop.length < popSize && passCounter < budget && stalledAttempts < popSize * 8) {
+        stalledAttempts++;
+        const p1 = pickParent();
+        const p2 = pickParent();
+        const child = p1.map((gene, idx) => {
+          let g = rng() < 0.5 ? gene : p2[idx];
+          if (rng() < 0.35) {
+            const maxIdx = validAxes[idx].values.length - 1;
+            const delta = rng() < 0.5 ? -1 : 1;
+            g = Math.max(0, Math.min(maxIdx, g + delta));
+          }
+          return g;
+        });
+
+        const key = genomeKey(child);
+        if (seen.has(key)) continue;
+        const params = genomeToParams(child, validAxes, cleanBaseParams);
+        if (isInvalidFastSlowPair(params)) continue;
+
+        seen.add(key);
+        passCounter++;
+        const res = runBacktest(
+          strategy,
+          dataset,
+          ticks,
+          { ...cleanConfig, params },
+          precomputedBars,
+          precomputedTicksByBar,
+          precomputedAskBounds,
+          true,
+          indicatorCache
+        );
+        const run = buildOptimisationRun(passCounter, params, res, criterion, gen);
+        runs.push(run);
+        nextPop.push({ genome: child, run });
+
+        if (meetsProfitabilityTarget(run, options.minNetProfit, options.minWinningTrades)) {
+          profitableCount++;
+          foundProfitable = true;
+          if (options.stopOnProfitable) {
+            stoppedEarly = true;
+            break;
+          }
+        }
+      }
+
+      while (nextPop.length < popSize && !stoppedEarly && passCounter < budget) {
+        const filler = randomValidGenome();
+        if (!filler) break;
+        seen.add(genomeKey(filler));
+        const params = genomeToParams(filler, validAxes, cleanBaseParams);
+        passCounter++;
+        const res = runBacktest(
+          strategy,
+          dataset,
+          ticks,
+          { ...cleanConfig, params },
+          precomputedBars,
+          precomputedTicksByBar,
+          precomputedAskBounds,
+          true,
+          indicatorCache
+        );
+        const run = buildOptimisationRun(passCounter, params, res, criterion, gen);
+        runs.push(run);
+        nextPop.push({ genome: filler, run });
+        if (meetsProfitabilityTarget(run, options.minNetProfit, options.minWinningTrades)) {
+          profitableCount++;
+          foundProfitable = true;
+          if (options.stopOnProfitable) {
+            stoppedEarly = true;
+            break;
+          }
+        }
+      }
+
+      population = nextPop;
+    }
+  } else {
+    const useMonteCarlo = algorithm === 'monte_carlo' || algorithm === 'gemini_ai';
+    const sanitizedPriority =
+      algorithm === 'gemini_ai' && Array.isArray(options.priorityCombinations)
+        ? options.priorityCombinations.map((p) => sanitizeParamsToStrategy(strategy, p))
+        : undefined;
+    const combos = useMonteCarlo
+      ? generateMonteCarloCombinations(
+          validAxes,
+          cleanBaseParams,
+          options.maxCombinations,
+          options.seed ?? (algorithm === 'gemini_ai' ? 88421 : 777123),
+          sanitizedPriority
+        )
+      : generateParameterCombinations(
+          validAxes,
+          cleanBaseParams,
+          options.maxCombinations
+        );
+    totalPlanned = combos.length;
+
+    for (let i = 0; i < combos.length; i++) {
+      const params = combos[i];
+      const res = runBacktest(
+        strategy,
+        dataset,
+        ticks,
+        { ...cleanConfig, params },
+        precomputedBars,
+        precomputedTicksByBar,
+        precomputedAskBounds,
+        true,
+        indicatorCache
+      );
+
+      const run = buildOptimisationRun(i + 1, params, res, criterion);
+      runs.push(run);
+
+      if (meetsProfitabilityTarget(run, options.minNetProfit, options.minWinningTrades)) {
+        profitableCount++;
+        foundProfitable = true;
+        if (options.stopOnProfitable) {
+          stoppedEarly = true;
+          break;
+        }
+      }
+    }
+  }
+
+  runs.sort((a, b) => b.criterionScore - a.criterionScore);
+  const top10ByProfitToDrawdown = extractTop10ByProfitToDrawdown(runs);
+  const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+
+  return {
+    runs,
+    top10ByProfitToDrawdown,
+    algorithm,
+    criterion,
+    totalPlanned,
+    totalExecuted: runs.length,
+    generationsCompleted: algorithm === 'genetic' ? generationsCompleted : undefined,
+    profitableCount,
+    stoppedEarly,
+    foundProfitable,
+    elapsedMs: Math.max(1, Math.round(t1 - t0)),
+  };
+}
+
+export async function runOptimisationSearchAsync(
+  strategy: StrategyDefinition,
+  dataset: DatasetInfo,
+  ticks: TickRecord[],
+  baseConfig: BacktestConfig,
+  options: OptimisationSearchOptions,
+  onProgress: (progress: {
+    executed: number;
+    totalPlanned: number;
+    profitableCount: number;
+    bestNetProfit: number;
+    bestScore: number;
+    generation?: number;
+  }) => void,
+  signal?: AbortSignal
+): Promise<OptimisationSearchSummary> {
+  const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const algorithm: OptimizationAlgorithm = options.algorithm ?? 'slow_complete';
+  const criterion: OptimizationCriterion = options.criterion ?? 'complex_max';
+
+  const cleanBaseParams = sanitizeParamsToStrategy(strategy, baseConfig.params);
+  const cleanConfig: BacktestConfig = { ...baseConfig, params: cleanBaseParams };
+  const allowedKeys = new Set(strategy.params.map((p) => p.key));
+
+  const precomputedBars = aggregateTicksToBars(ticks, cleanConfig.timeframe);
+  const { ticksByBar: precomputedTicksByBar, askBounds: precomputedAskBounds } = prepareTicksCache(
+    ticks,
+    cleanConfig,
+    dataset,
+    precomputedBars
+  );
+  const indicatorCache = createIndicatorCache();
+  const validAxes = options.axes.filter(
+    (a) => a.key && allowedKeys.has(a.key) && a.values.length > 0
+  );
+
+  const runs: OptimisationRun[] = [];
+  let profitableCount = 0;
+  let stoppedEarly = false;
+  let foundProfitable = false;
+  let bestNetProfit = -Infinity;
+  let bestScore = -Infinity;
+  let totalPlanned = 1;
+  let generationsCompleted = 1;
+
+  const YIELD_MS = 65;
+  let lastYieldAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+
+  const maybeYield = async (executed: number, planned: number, generation?: number) => {
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (now - lastYieldAt >= YIELD_MS) {
+      onProgress({
+        executed,
+        totalPlanned: planned,
+        profitableCount,
+        bestNetProfit,
+        bestScore,
+        generation,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      lastYieldAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    }
+  };
+
+  const recordRun = (run: OptimisationRun) => {
+    runs.push(run);
+    if (run.netProfit > bestNetProfit) bestNetProfit = run.netProfit;
+    if (run.criterionScore > bestScore) bestScore = run.criterionScore;
+    if (meetsProfitabilityTarget(run, options.minNetProfit, options.minWinningTrades)) {
+      profitableCount++;
+      foundProfitable = true;
+      if (options.stopOnProfitable) {
+        stoppedEarly = true;
+      }
+    }
+  };
+
+  if (algorithm === 'disabled' || validAxes.length === 0) {
+    const res = runBacktest(
+      strategy,
+      dataset,
+      ticks,
+      cleanConfig,
+      precomputedBars,
+      precomputedTicksByBar,
+      precomputedAskBounds,
+      true
+    );
+    const run = buildOptimisationRun(1, { ...cleanBaseParams }, res, criterion, 1);
+    recordRun(run);
+    onProgress({
+      executed: 1,
+      totalPlanned: 1,
+      profitableCount,
+      bestNetProfit,
+      bestScore,
+      generation: 1,
+    });
+  } else if (algorithm === 'genetic') {
+    const totalSpace = validAxes.reduce((acc, a) => Math.min(10_000_000, acc * a.values.length), 1);
+    const budget = Math.min(options.maxCombinations, totalSpace);
+    totalPlanned = budget;
+    const popSize = Math.min(budget, Math.max(16, Math.min(72, Math.round(Math.sqrt(budget) * 1.5))));
+    const rng = seededPrng(validAxes.length * 997 + budget);
+    const seen = new Set<string>();
+
+    const randomValidGenome = (): number[] | null => {
+      for (let attempt = 0; attempt < 60; attempt++) {
+        const g = validAxes.map((a) => Math.floor(rng() * a.values.length));
+        if (seen.has(genomeKey(g))) continue;
+        if (!isInvalidFastSlowPair(genomeToParams(g, validAxes, cleanBaseParams))) return g;
+      }
+      return null;
+    };
+
+    let population: { genome: number[]; run: OptimisationRun }[] = [];
+    let gen = 1;
+    let passCounter = 0;
+
+    for (let i = 0; i < popSize && passCounter < budget; i++) {
+      if (signal?.aborted) {
+        stoppedEarly = true;
+        break;
+      }
+      let g = validAxes.map((a, idx) =>
+        i === 0
+          ? 0
+          : Math.min(
+              a.values.length - 1,
+              Math.floor(((i + idx * 3) / Math.max(1, popSize)) * a.values.length)
+            )
+      );
+      if (seen.has(genomeKey(g)) || isInvalidFastSlowPair(genomeToParams(g, validAxes, cleanBaseParams))) {
+        const randG = randomValidGenome();
+        if (!randG) continue;
+        g = randG;
+      }
+      seen.add(genomeKey(g));
+      const params = genomeToParams(g, validAxes, cleanBaseParams);
+      passCounter++;
+      const res = runBacktest(
+        strategy,
+        dataset,
+        ticks,
+        { ...cleanConfig, params },
+        precomputedBars,
+        precomputedTicksByBar,
+        precomputedAskBounds,
+        true,
+        indicatorCache
+      );
+      const run = buildOptimisationRun(passCounter, params, res, criterion, gen);
+      recordRun(run);
+      population.push({ genome: g, run });
+
+      if (stoppedEarly) break;
+      await maybeYield(passCounter, budget, gen);
+    }
+
+    while (!stoppedEarly && passCounter < budget && population.length > 0 && !signal?.aborted) {
+      gen++;
+      generationsCompleted = gen;
+      population.sort((a, b) => b.run.criterionScore - a.run.criterionScore);
+      const eliteCount = Math.max(2, Math.floor(population.length * 0.25));
+      const nextPop = population.slice(0, eliteCount);
+
+      const pickParent = () => {
+        const a = population[Math.floor(rng() * population.length)];
+        const b = population[Math.floor(rng() * population.length)];
+        return a.run.criterionScore >= b.run.criterionScore ? a.genome : b.genome;
+      };
+
+      let stalledAttempts = 0;
+      while (nextPop.length < popSize && passCounter < budget && stalledAttempts < popSize * 8) {
+        if (signal?.aborted) {
+          stoppedEarly = true;
+          break;
+        }
+        stalledAttempts++;
+        const p1 = pickParent();
+        const p2 = pickParent();
+        const child = p1.map((gene, idx) => {
+          let g = rng() < 0.5 ? gene : p2[idx];
+          if (rng() < 0.35) {
+            const maxIdx = validAxes[idx].values.length - 1;
+            const delta = rng() < 0.5 ? -1 : 1;
+            g = Math.max(0, Math.min(maxIdx, g + delta));
+          }
+          return g;
+        });
+
+        const key = genomeKey(child);
+        if (seen.has(key)) continue;
+        const params = genomeToParams(child, validAxes, cleanBaseParams);
+        if (isInvalidFastSlowPair(params)) continue;
+
+        seen.add(key);
+        passCounter++;
+        const res = runBacktest(
+          strategy,
+          dataset,
+          ticks,
+          { ...cleanConfig, params },
+          precomputedBars,
+          precomputedTicksByBar,
+          precomputedAskBounds,
+          true,
+          indicatorCache
+        );
+        const run = buildOptimisationRun(passCounter, params, res, criterion, gen);
+        recordRun(run);
+        nextPop.push({ genome: child, run });
+
+        if (stoppedEarly) break;
+        await maybeYield(passCounter, budget, gen);
+      }
+
+      while (nextPop.length < popSize && !stoppedEarly && passCounter < budget && !signal?.aborted) {
+        const filler = randomValidGenome();
+        if (!filler) break;
+        seen.add(genomeKey(filler));
+        const params = genomeToParams(filler, validAxes, cleanBaseParams);
+        passCounter++;
+        const res = runBacktest(
+          strategy,
+          dataset,
+          ticks,
+          { ...cleanConfig, params },
+          precomputedBars,
+          precomputedTicksByBar,
+          precomputedAskBounds,
+          true,
+          indicatorCache
+        );
+        const run = buildOptimisationRun(passCounter, params, res, criterion, gen);
+        recordRun(run);
+        nextPop.push({ genome: filler, run });
+        await maybeYield(passCounter, budget, gen);
+      }
+
+      population = nextPop;
+    }
+
+    onProgress({
+      executed: runs.length,
+      totalPlanned: budget,
+      profitableCount,
+      bestNetProfit,
+      bestScore,
+      generation: generationsCompleted,
+    });
+  } else {
+    const useMonteCarlo = algorithm === 'monte_carlo' || algorithm === 'gemini_ai';
+    const sanitizedPriority =
+      algorithm === 'gemini_ai' && Array.isArray(options.priorityCombinations)
+        ? options.priorityCombinations.map((p) => sanitizeParamsToStrategy(strategy, p))
+        : undefined;
+    const combos = useMonteCarlo
+      ? generateMonteCarloCombinations(
+          validAxes,
+          cleanBaseParams,
+          options.maxCombinations,
+          options.seed ?? (algorithm === 'gemini_ai' ? 88421 : 777123),
+          sanitizedPriority
+        )
+      : generateParameterCombinations(
+          validAxes,
+          cleanBaseParams,
+          options.maxCombinations
+        );
+    totalPlanned = combos.length;
+
+    for (let i = 0; i < combos.length; i++) {
+      if (signal?.aborted) {
+        stoppedEarly = true;
+        break;
+      }
+
+      const params = combos[i];
+      const res = runBacktest(
+        strategy,
+        dataset,
+        ticks,
+        { ...cleanConfig, params },
+        precomputedBars,
+        precomputedTicksByBar,
+        precomputedAskBounds,
+        true,
+        indicatorCache
+      );
+
+      const run = buildOptimisationRun(i + 1, params, res, criterion);
+      recordRun(run);
+
+      if (stoppedEarly) {
+        onProgress({
+          executed: i + 1,
+          totalPlanned: combos.length,
+          profitableCount,
+          bestNetProfit,
+          bestScore,
+        });
+        break;
+      }
+
+      await maybeYield(i + 1, combos.length);
+    }
+
+    onProgress({
+      executed: runs.length,
+      totalPlanned: combos.length,
+      profitableCount,
+      bestNetProfit,
+      bestScore,
+    });
+  }
+
+  runs.sort((a, b) => b.criterionScore - a.criterionScore);
+  const top10ByProfitToDrawdown = extractTop10ByProfitToDrawdown(runs);
+  const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+
+  return {
+    runs,
+    top10ByProfitToDrawdown,
+    algorithm,
+    criterion,
+    totalPlanned,
+    totalExecuted: runs.length,
+    generationsCompleted: algorithm === 'genetic' ? generationsCompleted : undefined,
+    profitableCount,
+    stoppedEarly,
+    foundProfitable,
+    elapsedMs: Math.max(1, Math.round(t1 - t0)),
+  };
+}
+
+export function runOptimisationGrid(
+  strategy: StrategyDefinition,
+  dataset: DatasetInfo,
+  ticks: TickRecord[],
+  baseConfig: BacktestConfig,
+  paramA: { key: string; values: number[] },
+  paramB: { key: string; values: number[] }
+): OptimisationRun[] {
+  const summary = runOptimisationSearch(strategy, dataset, ticks, baseConfig, {
+    axes: [
+      { key: paramA.key, values: paramA.values },
+      { key: paramB.key, values: paramB.values },
+    ],
+    algorithm: 'slow_complete',
+    criterion: 'balance_max',
+    stopOnProfitable: false,
+    minNetProfit: 0,
+    minWinningTrades: 1,
+    maxCombinations: 1000,
+  });
+  return summary.runs;
+}
+
+export function exportReportCsv(result: BacktestResult): string {
+  const header = [
+    'Trade ID',
+    'Direction',
+    'Entry Time (UTC)',
+    'Exit Time (UTC)',
+    'Entry Price',
+    'Exit Price',
+    'Volume',
+    'Stop Loss',
+    'Take Profit',
+    'Gross PnL',
+    'Commission',
+    'Slippage',
+    'Net PnL',
+    'Return %',
+    'Exit Reason',
+  ].join(',');
+
+  const rows = result.trades.map((t) =>
+    [
+      t.id,
+      t.direction.toUpperCase(),
+      new Date(t.entryTime).toISOString(),
+      new Date(t.exitTime).toISOString(),
+      t.entryPrice.toFixed(5),
+      t.exitPrice.toFixed(5),
+      t.volume.toFixed(2),
+      t.sl !== null ? t.sl.toFixed(5) : '',
+      t.tp !== null ? t.tp.toFixed(5) : '',
+      t.grossPnl.toFixed(2),
+      t.commission.toFixed(2),
+      t.slippageCost.toFixed(2),
+      t.netPnl.toFixed(2),
+      t.returnPct.toFixed(2),
+      t.exitReason,
+    ].join(',')
+  );
+
+  return [header, ...rows].join('\n');
+}
+
+export function exportReportHtml(result: BacktestResult): string {
+  const a = result.analytics;
+  const c = result.config;
+  const modeLabel = getModellingLabel(resolveModellingMode(c));
+
+  const tradeRows = result.trades
+    .slice(0, 150)
+    .map(
+      (t) => `
+      <tr>
+        <td>${t.id}</td>
+        <td>${t.direction.toUpperCase()}</td>
+        <td>${new Date(t.entryTime).toISOString().replace('T', ' ').slice(0, 19)}</td>
+        <td>${new Date(t.exitTime).toISOString().replace('T', ' ').slice(0, 19)}</td>
+        <td>${t.entryPrice.toFixed(5)}</td>
+        <td>${t.exitPrice.toFixed(5)}</td>
+        <td>${t.volume.toFixed(2)}</td>
+        <td style="color:${t.netPnl >= 0 ? '#16a34a' : '#dc2626'}">${t.netPnl.toFixed(2)}</td>
+        <td>${t.exitReason}</td>
+      </tr>`
+    )
+    .join('');
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>MEVO QUANT LAB Report — ${c.strategyName} (${c.symbol})</title>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background:#0b0f17; color:#f1f5f9; padding:32px; }
+  h1,h2 { margin:0 0 8px 0; }
+  .meta { color:#94a3b8; font-size:13px; margin-bottom:24px; }
+  .grid { display:grid; grid-template-columns:repeat(4,1fr); gap:12px; margin-bottom:24px; }
+  .card { background:#111827; border:1px solid #1e293b; padding:16px; border-radius:8px; }
+  .label { color:#94a3b8; font-size:12px; }
+  .val { font-size:20px; font-weight:700; margin-top:4px; font-variant-numeric:tabular-nums; }
+  table { width:100%; border-collapse:collapse; font-size:12px; background:#111827; border:1px solid #1e293b; }
+  th, td { padding:8px 10px; border-bottom:1px solid #1e293b; text-align:left; font-variant-numeric:tabular-nums; }
+  th { color:#94a3b8; background:#0f172a; }
+</style>
+</head>
+<body>
+  <h1>MEVO QUANT LAB — Strategy Backtest Report</h1>
+  <div class="meta">
+    Strategy: ${c.strategyName} · Engine: ${result.engineVersion} · Symbol: ${c.symbol} (${c.timeframe}) ·
+    Mode: ${modeLabel} · Provider: ${result.dataQuality.provider} (${result.dataQuality.validTicksPct}% valid)
+  </div>
+  <div class="grid">
+    <div class="card"><div class="label">Net Simulated Profit</div><div class="val">$${a.netProfit.toFixed(2)} (${a.netProfitPct.toFixed(2)}%)</div></div>
+    <div class="card"><div class="label">Max Equity Drawdown</div><div class="val">${a.maxDrawdownPct.toFixed(2)}% ($${a.maxDrawdown.toFixed(2)})</div></div>
+    <div class="card"><div class="label">Win Rate</div><div class="val">${a.winRate.toFixed(1)}% (${a.winningTrades}/${a.totalTrades})</div></div>
+    <div class="card"><div class="label">Profit Factor / Sharpe</div><div class="val">${a.profitFactor.toFixed(2)} / ${a.sharpeRatio.toFixed(2)}</div></div>
+  </div>
+  <h2>Trade Ledger (showing ${Math.min(150, result.trades.length)} of ${result.trades.length})</h2>
+  <table>
+    <thead>
+      <tr><th>ID</th><th>Side</th><th>Entry UTC</th><th>Exit UTC</th><th>Entry</th><th>Exit</th><th>Vol</th><th>Net PnL ($)</th><th>Reason</th></tr>
+    </thead>
+    <tbody>${tradeRows}</tbody>
+  </table>
+</body>
+</html>`;
+}

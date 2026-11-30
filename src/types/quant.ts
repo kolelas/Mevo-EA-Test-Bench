@@ -1,0 +1,405 @@
+export type EngineType = 'pine' | 'mt5';
+
+export type SimulationMode = 'quick_ohlc' | 'precision_tick';
+
+export type ModellingMode =
+  | 'real_ticks'
+  | 'every_tick'
+  | 'ohlc_1m'
+  | 'open_prices';
+
+export type OptimizationAlgorithm =
+  | 'gemini_ai'
+  | 'monte_carlo'
+  | 'genetic'
+  | 'slow_complete'
+  | 'disabled';
+
+export type MonteCarloMode = 'bootstrap' | 'permutation' | 'execution_stress';
+
+export type OptimizationCriterion =
+  | 'profit_to_drawdown_max'
+  | 'complex_max'
+  | 'balance_max'
+  | 'profit_factor_max'
+  | 'expected_payoff_max'
+  | 'drawdown_min'
+  | 'recovery_factor_max'
+  | 'sharpe_max';
+
+export type Timeframe = 'M1' | 'M5' | 'M15' | 'M30' | 'H1' | 'H4' | 'D1';
+
+export type TickQualityStatus = 'valid' | 'duplicate_skipped' | 'bad_quote' | 'gap_detected';
+
+export interface TickRecord {
+  timestampUtc: number; // Unix ms UTC
+  symbol: string;
+  bid: number;
+  ask: number;
+  last?: number;
+  volume: number;
+  flags: string; // e.g. 'BID_ASK', 'TRADE', 'SYNC'
+  source: string; // Broker / provider provenance
+  qualityStatus: TickQualityStatus;
+}
+
+export interface Bar {
+  time: number; // Unix ms UTC (bar open)
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  tickCount: number;
+  avgSpread: number;
+  closeBid: number;
+  closeAsk: number;
+}
+
+export type StrategyParamValue = number | boolean | string;
+
+export interface StrategyParam {
+  key: string;
+  label: string;
+  type: 'int' | 'float' | 'bool' | 'string';
+  defaultValue: StrategyParamValue;
+  value: StrategyParamValue;
+  min?: number;
+  max?: number;
+  step?: number;
+}
+
+export interface StrategyDiagnostic {
+  line: number;
+  severity: 'error' | 'warning' | 'info';
+  message: string;
+}
+
+export interface StrategyDefinition {
+  id: string;
+  name: string;
+  engine: EngineType;
+  version: string;
+  description: string;
+  code: string;
+  params: StrategyParam[];
+  compiledValid: boolean;
+  diagnostics: StrategyDiagnostic[];
+  usesDll?: boolean;
+}
+
+export interface TradeRecord {
+  id: string;
+  direction: 'long' | 'short';
+  entryTime: number;
+  exitTime: number;
+  entryPrice: number;
+  exitPrice: number;
+  volume: number; // Lots or units
+  sl: number | null;
+  tp: number | null;
+  grossPnl: number;
+  commission: number;
+  slippageCost: number;
+  spreadCost: number;
+  netPnl: number;
+  returnPct: number;
+  holdingBars: number;
+  holdingMinutes: number;
+  exitReason: 'signal' | 'stop_loss' | 'take_profit' | 'end_of_test';
+  entryBarIndex: number;
+  exitBarIndex: number;
+  comment: string;
+}
+
+export interface EquityPoint {
+  time: number;
+  balance: number;
+  equity: number;
+  drawdownPct: number;
+  drawdownAbs: number;
+}
+
+export interface IndicatorSeries {
+  id: string;
+  label: string;
+  pane: 'overlay' | 'oscillator';
+  color: string;
+  values: (number | null)[];
+}
+
+export interface BacktestConfig {
+  strategyId: string;
+  strategyName: string;
+  engine: EngineType;
+  symbol: string;
+  provider: string;
+  timeframe: Timeframe;
+  dateFrom: string; // YYYY-MM-DD
+  dateTo: string; // YYYY-MM-DD
+  initialCapital: number;
+  lotSize: number;
+  commissionPerLot: number;
+  spreadPips: number;
+  slippagePips: number;
+  simulationMode: SimulationMode;
+  modellingMode?: ModellingMode;
+  params: Record<string, StrategyParamValue>;
+}
+
+export interface DirectionBreakdown {
+  trades: number;
+  winRate: number;
+  netProfit: number;
+  profitFactor: number;
+  avgTrade: number;
+}
+
+export interface MonthlyReturn {
+  month: string; // YYYY-MM
+  trades: number;
+  netProfit: number;
+  returnPct: number;
+}
+
+export interface WalkForwardSummary {
+  inSampleTrades: number;
+  inSampleNetProfit: number;
+  inSampleSharpe: number;
+  outOfSampleTrades: number;
+  outOfSampleNetProfit: number;
+  outOfSampleSharpe: number;
+  lookAheadWarning: boolean;
+  repaintingRisk: 'low' | 'moderate' | 'high';
+  notes: string[];
+}
+
+export interface BacktestAnalytics {
+  netProfit: number;
+  netProfitPct: number;
+  grossProfit: number;
+  grossLoss: number;
+  maxDrawdown: number;
+  maxDrawdownPct: number;
+  maxDrawdownDurationBars: number;
+  winRate: number;
+  profitFactor: number;
+  totalTrades: number;
+  winningTrades: number;
+  losingTrades: number;
+  avgTradesPerDay: number;
+  avgWin: number;
+  avgLoss: number;
+  expectancy: number;
+  sharpeRatio: number;
+  sortinoRatio: number;
+  maxConsecutiveWins: number;
+  maxConsecutiveLosses: number;
+  avgHoldingMinutes: number;
+  longPerformance: DirectionBreakdown;
+  shortPerformance: DirectionBreakdown;
+  totalCommission: number;
+  totalSlippage: number;
+  totalSpreadCost: number;
+  monthlyReturns: MonthlyReturn[];
+  walkForward: WalkForwardSummary;
+}
+
+export interface BacktestLogEntry {
+  timestamp: string;
+  level: 'info' | 'warn' | 'error';
+  message: string;
+}
+
+export interface BacktestResult {
+  id: string;
+  createdAt: string;
+  config: BacktestConfig;
+  engineVersion: string;
+  dataQuality: {
+    provider: string;
+    totalTicksProcessed: number;
+    validTicksPct: number;
+    gapsDetected: number;
+    duplicatesRemoved: number;
+  };
+  bars: Bar[];
+  trades: TradeRecord[];
+  equityCurve: EquityPoint[];
+  indicators: IndicatorSeries[];
+  analytics: BacktestAnalytics;
+  executionTimeMs: number;
+  logs: BacktestLogEntry[];
+}
+
+export interface DatasetInfo {
+  symbol: string;
+  name: string;
+  assetClass: 'Forex' | 'Commodities' | 'Crypto' | 'Indices';
+  provider: string;
+  licenseNote: string;
+  tickCount: number;
+  dateFrom: string;
+  dateTo: string;
+  qualityScore: number;
+  gapsDetected: number;
+  duplicatesRemoved: number;
+  avgSpreadPips: number;
+  pipSize: number;
+  contractSize: number;
+  basePrice: number;
+  volatility: number;
+  isLiveSynced?: boolean;
+}
+
+export interface OptimisationAxis {
+  key: string;
+  values: StrategyParamValue[];
+}
+
+export interface GenericAxisConfig {
+  key: string;
+  label: string;
+  type: 'int' | 'float' | 'bool' | 'string';
+  enabled: boolean;
+  defaultValue: StrategyParamValue;
+  start: number;
+  end: number;
+  step: number;
+  includeFalse: boolean;
+  includeTrue: boolean;
+}
+
+export interface OptimisationRun {
+  id: string;
+  passNumber: number;
+  generation?: number;
+  params: Record<string, StrategyParamValue>;
+  netProfit: number;
+  netProfitPct: number;
+  maxDrawdown: number;
+  maxDrawdownPct: number;
+  profitToDrawdownRatio: number;
+  profitFactor: number;
+  winRate: number;
+  sharpeRatio: number;
+  recoveryFactor: number;
+  expectedPayoff: number;
+  complexScore: number;
+  criterionScore: number;
+  totalTrades: number;
+  winningTrades: number;
+  bestTradePnl: number;
+}
+
+export interface OptimisationSearchOptions {
+  axes: OptimisationAxis[];
+  algorithm?: OptimizationAlgorithm;
+  criterion?: OptimizationCriterion;
+  stopOnProfitable: boolean;
+  minNetProfit: number;
+  minWinningTrades: number;
+  maxCombinations: number;
+  priorityCombinations?: Record<string, StrategyParamValue>[];
+  seed?: number;
+}
+
+export interface OptimisationSearchSummary {
+  runs: OptimisationRun[];
+  top10ByProfitToDrawdown: OptimisationRun[];
+  algorithm: OptimizationAlgorithm;
+  criterion: OptimizationCriterion;
+  totalPlanned: number;
+  totalExecuted: number;
+  generationsCompleted?: number;
+  profitableCount: number;
+  stoppedEarly: boolean;
+  foundProfitable: boolean;
+  elapsedMs: number;
+}
+
+export interface GeminiAxisDirective {
+  key: string;
+  enabled: boolean;
+  start?: number;
+  end?: number;
+  step?: number;
+  includeFalse?: boolean;
+  includeTrue?: boolean;
+}
+
+export interface GeminiCombinationPlan {
+  model: string;
+  strategyDiagnosis: string;
+  rationale: string;
+  axisDirectives: GeminiAxisDirective[];
+  priorityCombinations: {
+    label: string;
+    params: Record<string, StrategyParamValue>;
+  }[];
+  generatedAt: string;
+}
+
+export interface MonteCarloSimulationOptions {
+  iterations: number;
+  mode: MonteCarloMode;
+  ruinThresholdPct?: number;
+  stressNoisePct?: number;
+  skipProbabilityPct?: number;
+  seed?: number;
+}
+
+export interface MonteCarloPercentilePoint {
+  step: number;
+  p5: number;
+  p25: number;
+  p50: number;
+  p75: number;
+  p95: number;
+  baseline: number;
+}
+
+export interface MonteCarloHistogramBin {
+  label: string;
+  min: number;
+  max: number;
+  count: number;
+  pct: number;
+}
+
+export interface MonteCarloResult {
+  mode: MonteCarloMode;
+  iterations: number;
+  tradeCount: number;
+  initialCapital: number;
+  ruinThresholdPct: number;
+  baselineNetProfit: number;
+  baselineMaxDrawdownPct: number;
+  meanNetProfit: number;
+  medianNetProfit: number;
+  p5NetProfit: number;
+  p95NetProfit: number;
+  minNetProfit: number;
+  maxNetProfit: number;
+  medianMaxDrawdownPct: number;
+  p95MaxDrawdownPct: number;
+  p99MaxDrawdownPct: number;
+  worstMaxDrawdownPct: number;
+  profitProbabilityPct: number;
+  riskOfRuinPct: number;
+  medianReturnToDdRatio: number;
+  percentileBands: MonteCarloPercentilePoint[];
+  sampledPaths: number[][];
+  profitHistogram: MonteCarloHistogramBin[];
+  drawdownHistogram: MonteCarloHistogramBin[];
+  elapsedMs: number;
+}
+
+export type AppSection =
+  | 'dashboard'
+  | 'strategy-lab'
+  | 'workspace'
+  | 'market-data'
+  | 'optimisation'
+  | 'analytics'
+  | 'roadmap';

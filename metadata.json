@@ -1,0 +1,8 @@
+{
+  "name": "MEVO QUANT LAB",
+  "description": "Multi-engine web-based institutional strategy backtesting workbench for Pine Script and MT5 Expert Advisors using historical tick and bar market data.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
