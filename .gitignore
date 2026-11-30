@@ -6,3 +6,10 @@ coverage/
 *.log
 .env*
 !.env.example
+.data/
+.mt5_sandbox/
+.playwright-cli/
+*.set
+*.ex5
+*report*.htm
+*report*.html

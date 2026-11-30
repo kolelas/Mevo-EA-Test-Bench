@@ -56,6 +56,12 @@ export interface InstrumentSpec {
   swapLongPerLot: number;
   swapShortPerLot: number;
   accountCurrency: string;
+  baseCurrency?: string;
+  quoteCurrency?: string;
+  tripleSwapDay?: number | null; // 0=Sun..6=Sat UTC; null disables triple rollover (e.g. 24/7 crypto)
+  rolloverHourUtc?: number; // UTC rollover hour (default 22)
+  swapType?: 'usd_per_lot' | 'points' | 'percentage';
+  conversionRateToAccountUsd?: number; // Optional explicit quote->USD conversion factor for crosses
 }
 
 export interface TickRecord {
@@ -178,6 +184,7 @@ export type ExecutionBackendMode =
   | 'pine_unsupported'
   | 'mt5_terminal'
   | 'mt5_not_performed'
+  | 'mt5_failed'
   | 'ts_research_approximation';
 
 export interface BacktestConfig {
@@ -221,6 +228,11 @@ export interface WalkForwardFoldResult {
   trainTo: string;
   testFrom: string;
   testTo: string;
+  trainStartTs: number;
+  trainEndTs: number;
+  testStartTs: number;
+  testEndTs: number;
+  warmupBarsUsed?: number;
   trainBars: number;
   testBars: number;
   selectedParams: Record<string, StrategyParamValue>;
@@ -233,10 +245,13 @@ export interface WalkForwardFoldResult {
 }
 
 export interface WalkForwardReport {
+  status: 'OK' | 'INSUFFICIENT_DATA';
   mode: 'anchored' | 'rolling';
   folds: WalkForwardFoldResult[];
   holdoutFrom: string;
   holdoutTo: string;
+  holdoutStartTs: number;
+  holdoutEndTs: number;
   holdoutTrades: number;
   holdoutNetProfit: number;
   holdoutSharpe: number;
@@ -299,6 +314,18 @@ export interface GridExposureMetrics {
   safetyWarning: string;
 }
 
+export interface TimestampSpacingReport {
+  expectedStepMs: number;
+  medianStepMs: number;
+  irregularIntervals: number;
+  missingBarIntervals: number;
+  totalGapsMinutes: number;
+  coefficientOfVariation: number;
+  effectivePeriodsPerYear: number;
+  isRegular: boolean;
+  note: string;
+}
+
 export interface AdvancedQuantStats {
   barReturnMeanPct: number;
   barReturnMedianPct: number;
@@ -310,6 +337,10 @@ export interface AdvancedQuantStats {
   ci95MeanUpperPct: number;
   tStatistic: number;
   pValueApprox: number;
+  hacTStatistic?: number;
+  hacPValueApprox?: number;
+  hacCi95LowerPct?: number;
+  hacCi95UpperPct?: number;
   sharpeBarAnnualized: number;
   sortinoBarAnnualized: number;
   calmarRatio: number;
@@ -326,9 +357,16 @@ export interface AdvancedQuantStats {
   bayesianWinRateMeanPct: number;
   bayesianWinRateCi95: [number, number];
   deflatedSharpeRatio: number;
+  dsrTrialVarianceUsed?: number;
+  dsrTrialVarianceSource?: 'empirical_trials' | 'single_run' | 'fallback_disclosed';
   pboEstimatePct: number | null;
+  timestampSpacing?: TimestampSpacingReport;
   sampleSizeAdequacy: 'insufficient' | 'marginal' | 'adequate';
   methodologyNotes: string[];
+  descriptiveVsValidatedNotes?: {
+    descriptive: string[];
+    validated: string[];
+  };
 }
 
 export interface BacktestAnalytics {
@@ -528,6 +566,8 @@ export interface MonteCarloSimulationOptions {
   blockLength?: number;
   spreadMultiplier?: number;
   slippageShockPips?: number;
+  tradeRegimes?: MarketRegimeLabel[];
+  neighboringRunProfits?: number[];
   seed?: number;
 }
 
@@ -591,14 +631,46 @@ export interface Mt5TerminalStatus {
   reason: string;
 }
 
+export type Mt5CompileStatus = 'not_run' | 'compiled' | 'failed';
+export type Mt5ExecutionStatus = 'not_performed' | 'executed' | 'failed';
+
+export interface Mt5ReportValidation {
+  valid: boolean;
+  dealsParsed: number;
+  pairedTrades: number;
+  unmatchedOpenDeals: number;
+  unmatchedCloseDeals: number;
+  reconciledNetProfit: number;
+  reportedNetProfit: number | null;
+  netProfitDelta: number | null;
+  errors: string[];
+  warnings: string[];
+}
+
 export interface Mt5ExecutionResponse {
-  status: 'executed' | 'not_performed' | 'failed';
+  status: Mt5ExecutionStatus;
   reason: string;
   terminalVersion: string | null;
   brokerServer: string | null;
   eaSha256: string;
   setSha256: string;
   verifiedParity: boolean;
+  compilation?: {
+    status: Mt5CompileStatus;
+    ex5Path: string | null;
+    ex5Exists: boolean;
+    mq5Sha256: string;
+    ex5Sha256: string | null;
+    logExcerpt: string;
+    errors: number;
+    warnings: number;
+  };
+  execution?: {
+    status: Mt5ExecutionStatus;
+    exitCode: number | null;
+    reportGenerated: boolean;
+  };
+  reportValidation?: Mt5ReportValidation;
   trades: TradeRecord[];
   summary: Record<string, string>;
 }
@@ -622,6 +694,7 @@ export interface SupervisorFinding {
   recommendedCorrection: string;
   requiredVerificationTest: string;
   resolved?: boolean;
+  importedResolvedClaimed?: boolean;
 }
 
 export interface SupervisorVerdict {
@@ -633,6 +706,10 @@ export interface SupervisorVerdict {
   summary: string;
   findings: SupervisorFinding[];
   reviewedAt: string;
+  commitSha?: string;
+  reviewPackageHash?: string;
+  hashMatched?: boolean;
+  bindingStatus?: 'MATCHED' | 'MISMATCH' | 'UNBOUND';
   tokenUsage?: {
     promptTokens: number;
     completionTokens: number;
@@ -645,6 +722,9 @@ export interface SupervisorReviewPackage {
   packageId: string;
   createdAt: string;
   phase: string;
+  gitCommitSha: string;
+  diffAvailable: boolean;
+  reviewPackageHash: string;
   taskAndAcceptanceCriteria: string;
   changedFiles: string[];
   relevantFiles: { path: string; excerpt: string }[];

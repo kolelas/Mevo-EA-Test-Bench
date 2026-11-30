@@ -605,66 +605,370 @@ export function evaluateMql5StrategyBars(
   };
 }
 
-export function parseMt5HtmlReport(htmlText: string): {
+function parseMt5Number(raw: string | undefined): number | null {
+  if (!raw) return null;
+  const cleaned = raw.replace(/\u00A0/g, '').replace(/\s+/g, '').replace(/,/g, '');
+  const m = cleaned.match(/^[-+]?\d+(?:\.\d+)?/);
+  if (!m) return null;
+  const n = Number(m[0]);
+  return Number.isFinite(n) ? n : null;
+}
+
+function parseMt5TimestampMs(raw: string | undefined): number | null {
+  if (!raw) return null;
+  const normalized = raw.trim().replace(/\./g, '-');
+  // Treat MT5 timestamps deterministically as UTC if no timezone suffix is present
+  const isoCandidate = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}/.test(normalized)
+    ? `${normalized.replace(' ', 'T')}${/[zZ]|[+-]\d{2}:?\d{2}$/.test(normalized) ? '' : 'Z'}`
+    : normalized;
+  const ts = Date.parse(isoCandidate);
+  return Number.isFinite(ts) ? ts : null;
+}
+
+interface OpenMt5DealLeg {
+  dealId: string;
+  positionId: string | null;
+  orderId: string;
+  symbol: string;
+  side: 'buy' | 'sell';
+  ts: number;
+  price: number;
+  remainingVolume: number;
+  commissionRemaining: number; // signed MT5 cashflow
+  swapRemaining: number; // signed MT5 cashflow
+  comment: string;
+}
+
+export interface Mt5HtmlParseOutput {
   trades: TradeRecord[];
   summary: Record<string, string>;
-} {
+  validation: import('../types/quant').Mt5ReportValidation;
+}
+
+export function parseMt5HtmlReport(htmlText: string): Mt5HtmlParseOutput {
   const summary: Record<string, string> = {};
   const trades: TradeRecord[] = [];
+  const errors: string[] = [];
+  const warnings: string[] = [];
 
-  // Extract key-value rows commonly found in MetaTrader 5 HTML Strategy Tester Reports
   const rowRegex = /<tr[^>]*>([\s\S]*?)<\/tr>/gi;
   const cellRegex = /<t[dh][^>]*>([\s\S]*?)<\/t[dh]>/gi;
-  const stripTags = (s: string) => s.replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').trim();
+  const stripTags = (s: string) =>
+    s
+      .replace(/<[^>]+>/g, '')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
 
-  let rowMatch: RegExpExecArray | null;
+  // Dynamic column mapping when MT5 Deals header row is present
+  let colMap = {
+    time: 0,
+    deal: 1,
+    symbol: 2,
+    type: 3,
+    direction: 4,
+    volume: 5,
+    price: 6,
+    order: 7,
+    commission: 8,
+    swap: 9,
+    profit: 10,
+    balance: -1,
+    comment: 11,
+    position: -1,
+  };
+  let inDealsTable = false;
+
+  const openLegs: OpenMt5DealLeg[] = [];
+  let dealsParsed = 0;
+  let unmatchedCloseDeals = 0;
   let tradeCounter = 1;
 
+  let rowMatch: RegExpExecArray | null;
   while ((rowMatch = rowRegex.exec(htmlText)) !== null) {
     const cells: string[] = [];
+    cellRegex.lastIndex = 0;
     let cellMatch: RegExpExecArray | null;
     while ((cellMatch = cellRegex.exec(rowMatch[1])) !== null) {
       cells.push(stripTags(cellMatch[1]));
     }
-    if (cells.length === 2 && cells[0] && cells[1]) {
-      summary[cells[0].replace(/:$/, '')] = cells[1];
-    }
-    // Detect MT5 Deals row: Time | Deal | Symbol | Type (buy/sell) | Direction (in/out) | Volume | Price | Order | Commission | Swap | Profit
-    if (cells.length >= 11 && (cells[3].toLowerCase() === 'buy' || cells[3].toLowerCase() === 'sell')) {
-      const ts = Date.parse(cells[0].replace(/\./g, '-')) || Date.now();
-      const direction = cells[3].toLowerCase() === 'buy' ? 'long' : 'short';
-      const volume = parseFloat(cells[5]) || 0.1;
-      const price = parseFloat(cells[6]) || 0;
-      const commission = Math.abs(parseFloat(cells[8]) || 0);
-      const netPnl = parseFloat(cells[10].replace(/\s+/g, '')) || 0;
+    if (cells.length === 0) continue;
 
-      if (cells[4].toLowerCase().includes('out') && price > 0) {
-        trades.push({
-          id: `MT5-${tradeCounter++}`,
-          direction,
-          entryTime: ts - 3_600_000,
-          exitTime: ts,
-          entryPrice: price,
-          exitPrice: price,
-          volume,
-          sl: null,
-          tp: null,
-          grossPnl: netPnl + commission,
-          commission,
-          slippageCost: 0,
-          spreadCost: 0,
-          netPnl,
-          returnPct: 0,
-          holdingBars: 1,
-          holdingMinutes: 60,
-          exitReason: 'signal',
-          entryBarIndex: Math.max(0, tradeCounter - 2),
-          exitBarIndex: Math.max(1, tradeCounter - 1),
-          comment: cells[11] || 'MT5 Native Deal',
+    // Detect Deals table header row
+    const lowerCells = cells.map((c) => c.toLowerCase());
+    if (
+      lowerCells.includes('deal') &&
+      lowerCells.includes('type') &&
+      lowerCells.includes('direction') &&
+      lowerCells.includes('profit')
+    ) {
+      inDealsTable = true;
+      colMap = {
+        time: lowerCells.findIndex((c) => c === 'time'),
+        deal: lowerCells.findIndex((c) => c === 'deal'),
+        symbol: lowerCells.findIndex((c) => c === 'symbol'),
+        type: lowerCells.findIndex((c) => c === 'type'),
+        direction: lowerCells.findIndex((c) => c === 'direction'),
+        volume: lowerCells.findIndex((c) => c === 'volume'),
+        price: lowerCells.findIndex((c) => c === 'price'),
+        order: lowerCells.findIndex((c) => c === 'order'),
+        commission: lowerCells.findIndex((c) => c === 'commission'),
+        swap: lowerCells.findIndex((c) => c === 'swap'),
+        profit: lowerCells.findIndex((c) => c === 'profit'),
+        balance: lowerCells.findIndex((c) => c === 'balance'),
+        comment: lowerCells.findIndex((c) => c === 'comment'),
+        position: lowerCells.findIndex((c) => c === 'position' || c === 'position id'),
+      };
+      continue;
+    }
+
+    // Parse summary key-value rows (supports 2-cell or multi-pair 4/6-cell MT5 summary rows)
+    const isBuySellRow =
+      cells.length >= 11 &&
+      (cells[colMap.type >= 0 ? colMap.type : 3]?.toLowerCase() === 'buy' ||
+        cells[colMap.type >= 0 ? colMap.type : 3]?.toLowerCase() === 'sell');
+
+    if (!isBuySellRow && !inDealsTable && cells.length >= 2 && cells.length <= 6 && cells.length % 2 === 0) {
+      for (let i = 0; i < cells.length; i += 2) {
+        const k = cells[i]?.replace(/:$/, '').trim();
+        const v = cells[i + 1]?.trim();
+        if (k && v && !/^\d{4}\.\d{2}\.\d{2}/.test(k)) {
+          summary[k] = v;
+        }
+      }
+    }
+
+    if (cells.length >= 11 && isBuySellRow) {
+      const idxTime = colMap.time >= 0 ? colMap.time : 0;
+      const idxDeal = colMap.deal >= 0 ? colMap.deal : 1;
+      const idxSym = colMap.symbol >= 0 ? colMap.symbol : 2;
+      const idxType = colMap.type >= 0 ? colMap.type : 3;
+      const idxDir = colMap.direction >= 0 ? colMap.direction : 4;
+      const idxVol = colMap.volume >= 0 ? colMap.volume : 5;
+      const idxPrice = colMap.price >= 0 ? colMap.price : 6;
+      const idxOrder = colMap.order >= 0 ? colMap.order : 7;
+      const idxComm = colMap.commission >= 0 ? colMap.commission : 8;
+      const idxSwap = colMap.swap >= 0 ? colMap.swap : 9;
+      const idxProfit = colMap.profit >= 0 ? colMap.profit : 10;
+      const idxComment =
+        colMap.comment >= 0
+          ? colMap.comment
+          : cells.length >= 13
+            ? 12
+            : 11;
+
+      const ts = parseMt5TimestampMs(cells[idxTime]);
+      const dealId = cells[idxDeal] || String(dealsParsed + 1);
+      const symbol = (cells[idxSym] || '').toUpperCase();
+      const dealSide = cells[idxType].toLowerCase() === 'buy' ? 'buy' : 'sell';
+      const dirRaw = cells[idxDir].toLowerCase().trim();
+      const volume = parseMt5Number(cells[idxVol]) ?? 0;
+      const price = parseMt5Number(cells[idxPrice]) ?? 0;
+      const orderId = (cells[idxOrder] || '').trim();
+      const rawComm = parseMt5Number(cells[idxComm]) ?? 0; // signed cashflow
+      const rawSwap = parseMt5Number(cells[idxSwap]) ?? 0; // signed cashflow
+      const rawProfit = parseMt5Number(cells[idxProfit]) ?? 0;
+      const comment = (cells[idxComment] || '').trim();
+      const explicitPosCell = colMap.position >= 0 ? (cells[colMap.position] || '').trim() : '';
+      const commentPosMatch = comment.match(/(?:pos(?:ition)?\s*[:=#]?\s*|#)([a-zA-Z0-9_-]+)/i);
+      const positionId = explicitPosCell || (commentPosMatch ? commentPosMatch[1] : null);
+
+      if (ts === null || price <= 0 || volume <= 0) {
+        errors.push(`Invalid deal row #${dealId}: missing valid timestamp, price, or volume.`);
+        continue;
+      }
+      dealsParsed++;
+
+      const isInOut = dirRaw === 'in/out' || dirRaw.includes('in/out');
+      const isOut = isInOut || dirRaw === 'out' || dirRaw === 'out by' || dirRaw.startsWith('out');
+      const isIn = isInOut || dirRaw === 'in';
+
+      let remainingToClose = isOut ? volume : 0;
+      let leftoverOpenVol = isIn && !isOut ? volume : 0;
+
+      if (isOut) {
+        const expectedOpenSide: 'buy' | 'sell' = dealSide === 'sell' ? 'buy' : 'sell';
+
+        const findMatchingLegIdx = (): number => {
+          // 1. Exact Position ID match if available
+          if (positionId) {
+            const posIdx = openLegs.findIndex(
+              (l) => l.remainingVolume > 1e-9 && l.symbol === symbol && l.positionId === positionId
+            );
+            if (posIdx >= 0) return posIdx;
+          }
+          // 2. Exact Order ID match if identical
+          if (orderId) {
+            const ordIdx = openLegs.findIndex(
+              (l) => l.remainingVolume > 1e-9 && l.symbol === symbol && l.orderId === orderId
+            );
+            if (ordIdx >= 0) return ordIdx;
+          }
+          // 3. FIFO opposite-side match on the same symbol
+          return openLegs.findIndex(
+            (l) => l.remainingVolume > 1e-9 && l.symbol === symbol && l.side === expectedOpenSide
+          );
+        };
+
+        let matchedAtLeastOnce = false;
+        while (remainingToClose > 1e-9) {
+          const legIdx = findMatchingLegIdx();
+          if (legIdx < 0) break;
+
+          matchedAtLeastOnce = true;
+          const leg = openLegs[legIdx];
+          const closeVol = Math.min(remainingToClose, leg.remainingVolume);
+          const legShare = closeVol / leg.remainingVolume;
+          const outShare = closeVol / volume;
+
+          const legCommCash = leg.commissionRemaining * legShare;
+          const legSwapCash = leg.swapRemaining * legShare;
+          const outCommCash = rawComm * outShare;
+          const outSwapCash = rawSwap * outShare;
+          const grossPnl = rawProfit * outShare;
+
+          const totalCommCost = Number((-(legCommCash + outCommCash)).toFixed(4));
+          const totalSwapCost = Number((-(legSwapCash + outSwapCash)).toFixed(4));
+          const netPnl = Number((grossPnl + legCommCash + outCommCash + legSwapCash + outSwapCash).toFixed(2));
+
+          leg.remainingVolume -= closeVol;
+          leg.commissionRemaining -= legCommCash;
+          leg.swapRemaining -= legSwapCash;
+          remainingToClose -= closeVol;
+
+          if (leg.remainingVolume <= 1e-9) {
+            openLegs.splice(legIdx, 1);
+          }
+
+          const holdingMinutes = Math.max(0, Math.round((ts - leg.ts) / 60_000));
+          trades.push({
+            id: `MT5-${tradeCounter++}`,
+            direction: leg.side === 'buy' ? 'long' : 'short',
+            entryTime: leg.ts,
+            exitTime: ts,
+            entryPrice: leg.price,
+            exitPrice: price,
+            volume: Number(closeVol.toFixed(4)),
+            sl: null,
+            tp: null,
+            grossPnl: Number(grossPnl.toFixed(2)),
+            commission: Number(Math.abs(totalCommCost).toFixed(2)),
+            slippageCost: 0,
+            spreadCost: 0,
+            swapCost: Number(totalSwapCost.toFixed(2)),
+            netPnl,
+            returnPct: 0,
+            holdingBars: Math.max(1, Math.round(holdingMinutes / 60)),
+            holdingMinutes,
+            exitReason: /sl|stop/i.test(comment)
+              ? 'stop_loss'
+              : /tp|take/i.test(comment)
+                ? 'take_profit'
+                : /so|stop out/i.test(comment)
+                  ? 'stop_out'
+                  : 'signal',
+            entryBarIndex: Math.max(0, tradeCounter - 2),
+            exitBarIndex: Math.max(1, tradeCounter - 1),
+            comment: comment || `MT5 Deal #${dealId}${positionId ? ` (pos ${positionId})` : ''}`,
+          });
+        }
+
+        if (!matchedAtLeastOnce) {
+          // Do NOT fabricate entryTime = ts - 3600000 or entryPrice = exitPrice
+          unmatchedCloseDeals++;
+          errors.push(
+            `Unmatched MT5 exit deal #${dealId} (${symbol} ${dealSide} ${dirRaw}) without a matching opening 'in' deal; entry price and holding duration cannot be verified.`
+          );
+          const totalCommCost = Number(Math.abs(rawComm).toFixed(2));
+          const totalSwapCost = Number((-rawSwap).toFixed(2));
+          const netPnl = Number((rawProfit + rawComm + rawSwap).toFixed(2));
+          trades.push({
+            id: `MT5-UNMATCHED-${tradeCounter++}`,
+            direction: dealSide === 'sell' ? 'long' : 'short',
+            entryTime: 0,
+            exitTime: ts,
+            entryPrice: 0,
+            exitPrice: price,
+            volume,
+            sl: null,
+            tp: null,
+            grossPnl: Number(rawProfit.toFixed(2)),
+            commission: totalCommCost,
+            slippageCost: 0,
+            spreadCost: 0,
+            swapCost: totalSwapCost,
+            netPnl,
+            returnPct: 0,
+            holdingBars: 0,
+            holdingMinutes: 0,
+            exitReason: 'signal',
+            entryBarIndex: 0,
+            exitBarIndex: Math.max(1, tradeCounter - 1),
+            comment: `${comment || 'MT5 Unmatched Exit'} [UNVERIFIED ENTRY]`,
+          });
+        } else if (isInOut && remainingToClose > 1e-9) {
+          leftoverOpenVol = remainingToClose;
+        }
+      }
+
+      if (isIn && leftoverOpenVol > 1e-9) {
+        const ratio = leftoverOpenVol / volume;
+        openLegs.push({
+          dealId,
+          positionId,
+          orderId,
+          symbol,
+          side: dealSide,
+          ts,
+          price,
+          remainingVolume: leftoverOpenVol,
+          commissionRemaining: rawComm * ratio,
+          swapRemaining: rawSwap * ratio,
+          comment,
         });
       }
     }
   }
 
-  return { trades, summary };
+  const unmatchedOpenDeals = openLegs.filter((l) => l.remainingVolume > 1e-9).length;
+  if (unmatchedOpenDeals > 0) {
+    warnings.push(`${unmatchedOpenDeals} opening 'in' deal(s) remained unclosed at end of MT5 report.`);
+  }
+
+  const reconciledNetProfit = Number(trades.reduce((s, t) => s + t.netPnl, 0).toFixed(2));
+  const reportedNetProfit = parseMt5Number(summary['Total Net Profit']);
+  const netProfitDelta =
+    reportedNetProfit !== null
+      ? Number(Math.abs(reconciledNetProfit - reportedNetProfit).toFixed(2))
+      : null;
+
+  if (netProfitDelta !== null && netProfitDelta > Math.max(0.5, trades.length * 0.05)) {
+    errors.push(
+      `Reconciled trade net profit ($${reconciledNetProfit.toFixed(2)}) differs from MT5 summary Total Net Profit ($${reportedNetProfit!.toFixed(2)}) by $${netProfitDelta.toFixed(2)}.`
+    );
+  }
+
+  if (dealsParsed === 0) {
+    errors.push('No MT5 Deals rows were found in the Strategy Tester HTML report.');
+  }
+
+  const pairedTrades = trades.filter((t) => t.entryTime > 0 && t.entryPrice > 0).length;
+
+  return {
+    trades,
+    summary,
+    validation: {
+      valid: errors.length === 0 && pairedTrades > 0 && unmatchedCloseDeals === 0,
+      dealsParsed,
+      pairedTrades,
+      unmatchedOpenDeals,
+      unmatchedCloseDeals,
+      reconciledNetProfit,
+      reportedNetProfit,
+      netProfitDelta,
+      errors,
+      warnings,
+    },
+  };
 }
+
