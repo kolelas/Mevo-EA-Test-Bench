@@ -717,9 +717,22 @@ export const OptimisationView: React.FC<OptimisationViewProps> = ({
         {geminiPlan && (
           <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="font-semibold text-slate-900">
-                AI Diagnosis ({geminiPlan.model}):
-              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-semibold text-slate-900">
+                  AI Diagnosis ({geminiPlan.model}):
+                </span>
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                    summary?.algorithm === 'gemini_ai'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                      : 'bg-amber-50 border-amber-200 text-amber-800'
+                  }`}
+                >
+                  {summary?.algorithm === 'gemini_ai'
+                    ? 'Deterministically Swept'
+                    : 'Research Hypothesis (Untested Until Swept)'}
+                </span>
+              </div>
               <span className="font-mono text-[11px] text-sky-700 font-semibold">
                 {geminiPlan.priorityCombinations.length} priority sets queued ·{' '}
                 {geminiPlan.axisDirectives.filter((d) => d.enabled).length} AI-selected inputs
@@ -1071,6 +1084,18 @@ export const OptimisationView: React.FC<OptimisationViewProps> = ({
                 <span className="text-emerald-700 font-semibold">
                   {summary.profitableCount.toLocaleString()}
                 </span>
+                {summary.pboEstimatePct !== null && summary.pboEstimatePct !== undefined && (
+                  <>
+                    {' · '}PBO Est:{' '}
+                    <span
+                      className={
+                        summary.pboEstimatePct >= 50 ? 'text-amber-700 font-semibold' : 'text-slate-700'
+                      }
+                    >
+                      {summary.pboEstimatePct.toFixed(1)}%
+                    </span>
+                  </>
+                )}
                 {summary.top10ByProfitToDrawdown.length > 0 && (
                   <>
                     {' · '}Top 10 P/DD:{' '}
@@ -1165,6 +1190,7 @@ export const OptimisationView: React.FC<OptimisationViewProps> = ({
                   <th className="py-2.5 px-2.5 font-semibold text-right whitespace-nowrap">Trades</th>
                   <th className="py-2.5 px-2.5 font-semibold text-right whitespace-nowrap">Win %</th>
                   <th className="py-2.5 px-2.5 font-semibold text-right whitespace-nowrap">PF</th>
+                  <th className="py-2.5 px-2.5 font-semibold text-right whitespace-nowrap">DSR</th>
                   <th className="py-2.5 px-2.5 font-semibold text-right whitespace-nowrap">Max DD</th>
                   <th className="py-2.5 px-2.5 font-semibold text-right whitespace-nowrap">Net Profit</th>
                   <th className="sticky right-0 z-30 bg-slate-100 py-2.5 px-3 font-semibold text-right border-l border-slate-200">
@@ -1192,6 +1218,13 @@ export const OptimisationView: React.FC<OptimisationViewProps> = ({
                     <td className="py-2 px-2.5 text-right text-slate-700 whitespace-nowrap">{r.totalTrades}</td>
                     <td className="py-2 px-2.5 text-right text-slate-700 whitespace-nowrap">{r.winRate.toFixed(1)}%</td>
                     <td className="py-2 px-2.5 text-right text-slate-700 whitespace-nowrap">{r.profitFactor.toFixed(2)}</td>
+                    <td className="py-2 px-2.5 text-right whitespace-nowrap">
+                      <span className={r.isOverfitWarning ? 'text-amber-700 font-semibold' : 'text-slate-700'}>
+                        {r.deflatedSharpeRatio !== undefined
+                          ? `${(r.deflatedSharpeRatio * 100).toFixed(0)}%`
+                          : '—'}
+                      </span>
+                    </td>
                     <td className="py-2 px-2.5 text-right text-rose-600 whitespace-nowrap">
                       -${r.maxDrawdown.toFixed(2)} ({r.maxDrawdownPct.toFixed(2)}%)
                     </td>

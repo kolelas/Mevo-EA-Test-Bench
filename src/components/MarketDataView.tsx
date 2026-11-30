@@ -1,7 +1,7 @@
 import React, { useRef, useState } from 'react';
-import { CheckCircle2, RefreshCw, Upload } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, RefreshCw, Upload } from 'lucide-react';
 import { DatasetInfo, TickRecord } from '../types/quant';
-import { parseCsvTicks } from '../engine/marketData';
+import { parseCsvTicks, TickValidationSummary } from '../engine/marketData';
 
 interface MarketDataViewProps {
   datasets: DatasetInfo[];
@@ -9,7 +9,7 @@ interface MarketDataViewProps {
   activeTicks: TickRecord[];
   onSelectSymbol: (symbol: string) => void;
   onSyncLiveMarket: (symbol: string) => Promise<{ ok: boolean; message: string }>;
-  onLoadCustomTicks: (symbol: string, ticks: TickRecord[], provider: string, qualityScore: number) => void;
+  onLoadCustomTicks: (symbol: string, summary: TickValidationSummary, provider: string) => void;
 }
 
 const TICK_SCHEMA_FIELDS = [
@@ -33,7 +33,7 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
   onLoadCustomTicks,
 }) => {
   const [syncing, setSyncing] = useState(false);
-  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [statusMessage, setStatusMessage] = useState<{ text: string; ok: boolean } | null>(null);
   const csvInputRef = useRef<HTMLInputElement>(null);
 
   const selectedDataset =
@@ -45,7 +45,7 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
     setSyncing(true);
     setStatusMessage(null);
     const res = await onSyncLiveMarket(selectedSymbol);
-    setStatusMessage(res.message);
+    setStatusMessage({ text: res.message, ok: res.ok });
     setSyncing(false);
   };
 
@@ -55,19 +55,16 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
     const text = await file.text();
     const summary = parseCsvTicks(text, selectedSymbol, `CSV: ${file.name}`);
     if (summary.ticks.length === 0) {
-      setStatusMessage(
-        `No valid tick rows parsed from ${file.name}. Expected CSV columns: timestamp,bid,ask,last,volume.`
-      );
+      setStatusMessage({
+        ok: false,
+        text: `No valid tick rows parsed from ${file.name}. Expected CSV columns: timestamp,bid,ask,last,volume.`,
+      });
     } else {
-      onLoadCustomTicks(
-        selectedSymbol,
-        summary.ticks,
-        `CSV: ${file.name}`,
-        summary.qualityScore
-      );
-      setStatusMessage(
-        `Ingested ${summary.validCount} valid ticks (${summary.duplicatesRemoved} duplicates, ${summary.badQuotesRemoved} bad quotes removed, ${summary.gapsDetected} gaps).`
-      );
+      onLoadCustomTicks(selectedSymbol, summary, `Uploaded CSV: ${file.name}`);
+      setStatusMessage({
+        ok: true,
+        text: `Ingested ${summary.validCount} valid ticks (${summary.duplicatesRemoved} duplicates, ${summary.badQuotesRemoved} bad quotes removed, ${summary.gapsDetected} gaps).`,
+      });
     }
     e.target.value = '';
   };
@@ -78,13 +75,15 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
       <section className="card-spotlight-navy rounded-2xl p-5 text-white flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div className="space-y-1">
           <div className="text-[11px] font-mono uppercase tracking-wider text-cyan-300">
-            Tick Lakehouse · {(totalArchiveTicks / 1_000_000).toFixed(2)}M Stored Ticks
+            {totalArchiveTicks > 0
+              ? `Tick Lakehouse · ${totalArchiveTicks.toLocaleString()} Verified Historical / Downloaded Ticks`
+              : 'Synthetic Sandbox Mode · Upload Broker CSV or Sync BTCUSDT / ETHUSDT'}
           </div>
           <h2 className="text-lg sm:text-xl font-bold text-white">
             Historical Market Data &amp; Tick Provenance Centre
           </h2>
           <p className="text-xs text-slate-300 max-w-2xl">
-            Raw tick records are stored independently of aggregated M1–D1 bars. Broker feeds are never mixed into synthetic continuous streams.
+            Synthetic, downloaded, and uploaded CSV feeds are strictly separated. Cross-instrument proxies (such as EURUSDT or PAXGUSDT) are disabled. Incomplete archives and session gaps are flagged transparently.
           </p>
         </div>
 
@@ -118,28 +117,40 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
       </section>
 
       {statusMessage && (
-        <div className="card-white-bento rounded-xl px-4 py-3 text-xs text-slate-800 flex items-center gap-2">
-          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-          <span>{statusMessage}</span>
+        <div
+          className={`rounded-xl px-4 py-3 text-xs flex items-center gap-2 border ${
+            statusMessage.ok
+              ? 'card-white-bento text-slate-800 border-emerald-200'
+              : 'bg-amber-50 text-amber-900 border-amber-300'
+          }`}
+        >
+          {statusMessage.ok ? (
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+          ) : (
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+          )}
+          <span>{statusMessage.text}</span>
         </div>
       )}
 
       {/* White Bento Card: Instruments Table */}
       <section className="card-white-bento rounded-2xl overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50/70 flex items-center justify-between">
+        <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-sm font-bold text-slate-900">Available Tick Datasets</h3>
-          <span className="text-xs text-slate-500">Select an instrument to inspect tick records</span>
+          <span className="text-xs text-slate-500">
+            Select an instrument to inspect tick provenance, spread bounds, and gaps
+          </span>
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
             <thead>
               <tr className="border-b border-slate-200 text-slate-600 bg-slate-50">
                 <th className="py-2.5 px-4 font-semibold">Symbol</th>
-                <th className="py-2.5 px-3 font-semibold">Asset Class</th>
-                <th className="py-2.5 px-3 font-semibold">Data Provider (Provenance)</th>
+                <th className="py-2.5 px-3 font-semibold">Provenance</th>
+                <th className="py-2.5 px-3 font-semibold">Data Provider &amp; Notes</th>
                 <th className="py-2.5 px-3 font-semibold">Coverage</th>
-                <th className="py-2.5 px-3 font-semibold text-right">Stored Ticks</th>
-                <th className="py-2.5 px-3 font-semibold text-right">Avg Spread</th>
+                <th className="py-2.5 px-3 font-semibold text-right">Real Ticks</th>
+                <th className="py-2.5 px-3 font-semibold text-right">Spread (Min/Avg/Max)</th>
                 <th className="py-2.5 px-3 font-semibold text-right">Gaps / Dups</th>
                 <th className="py-2.5 px-4 font-semibold text-right">Quality</th>
               </tr>
@@ -147,6 +158,19 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
             <tbody className="divide-y divide-slate-200">
               {datasets.map((ds) => {
                 const isSelected = ds.symbol === selectedSymbol;
+                const provenanceBadge =
+                  ds.provenanceType === 'uploaded'
+                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                    : ds.provenanceType === 'downloaded'
+                      ? 'bg-sky-50 text-sky-800 border-sky-200'
+                      : 'bg-amber-50 text-amber-800 border-amber-200';
+                const provenanceText =
+                  ds.provenanceType === 'uploaded'
+                    ? 'Uploaded CSV'
+                    : ds.provenanceType === 'downloaded'
+                      ? 'Downloaded Spot'
+                      : 'Synthetic Sandbox';
+
                 return (
                   <tr
                     key={ds.symbol}
@@ -158,28 +182,45 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
                     <td className="py-2.5 px-4 font-mono font-bold text-slate-900">
                       {ds.symbol}
                       <div className="font-sans font-normal text-[11px] text-slate-500">
-                        {ds.name}
+                        {ds.assetClass}
                       </div>
                     </td>
-                    <td className="py-2.5 px-3 text-slate-700">{ds.assetClass}</td>
+                    <td className="py-2.5 px-3 whitespace-nowrap">
+                      <span
+                        className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-semibold border ${provenanceBadge}`}
+                      >
+                        {provenanceText}
+                      </span>
+                      {ds.isIncomplete && (
+                        <div className="text-[10px] text-amber-700 font-medium mt-0.5">
+                          Incomplete Archive
+                        </div>
+                      )}
+                    </td>
                     <td className="py-2.5 px-3 text-slate-700">
-                      <div>{ds.provider}</div>
+                      <div className="font-medium">{ds.provider}</div>
                       <div className="text-[11px] text-slate-500">{ds.licenseNote}</div>
                     </td>
-                    <td className="py-2.5 px-3 font-mono tabular-nums text-slate-700">
-                      {ds.dateFrom} to {ds.dateTo}
+                    <td className="py-2.5 px-3 font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                      {ds.dateFrom} → {ds.dateTo}
                     </td>
                     <td className="py-2.5 px-3 font-mono tabular-nums text-right text-slate-900">
-                      {ds.tickCount.toLocaleString()}
+                      {ds.tickCount > 0 ? ds.tickCount.toLocaleString() : '0 (Sim)'}
                     </td>
-                    <td className="py-2.5 px-3 font-mono tabular-nums text-right text-slate-700">
-                      {ds.avgSpreadPips} pips
+                    <td className="py-2.5 px-3 font-mono tabular-nums text-right text-slate-700 whitespace-nowrap">
+                      {ds.spreadMinPips !== undefined && ds.spreadMaxPips !== undefined
+                        ? `${ds.spreadMinPips} / ${ds.avgSpreadPips} / ${ds.spreadMaxPips}p`
+                        : `${ds.avgSpreadPips}p nominal`}
                     </td>
                     <td className="py-2.5 px-3 font-mono tabular-nums text-right text-slate-500">
                       {ds.gapsDetected} / {ds.duplicatesRemoved}
                     </td>
-                    <td className="py-2.5 px-4 font-mono tabular-nums text-right text-emerald-700 font-bold">
-                      {ds.qualityScore.toFixed(2)}%
+                    <td
+                      className={`py-2.5 px-4 font-mono tabular-nums text-right font-bold ${
+                        ds.isSynthetic ? 'text-amber-700' : 'text-emerald-700'
+                      }`}
+                    >
+                      {ds.isSynthetic ? 'SYNTH' : `${ds.qualityScore.toFixed(1)}%`}
                     </td>
                   </tr>
                 );
@@ -189,15 +230,37 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
         </div>
       </section>
 
+      {selectedDataset.missingPeriods && selectedDataset.missingPeriods.length > 0 && (
+        <section className="bg-amber-50 border border-amber-200 rounded-2xl p-4 space-y-2 text-xs">
+          <div className="font-bold text-amber-900 flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+            <span>
+              Missing Trading Periods Detected in {selectedDataset.symbol} (
+              {selectedDataset.missingPeriods.length} gaps)
+            </span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 font-mono text-[11px] text-amber-900">
+            {selectedDataset.missingPeriods.slice(0, 6).map((gap, i) => (
+              <div key={i} className="bg-white/70 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                {new Date(gap.fromUtc).toISOString().slice(0, 16).replace('T', ' ')} →{' '}
+                {new Date(gap.toUtc).toISOString().slice(0, 16).replace('T', ' ')} ({gap.durationMinutes}m)
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
       {/* Tick Stream Sample + Internal Schema */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
         <section className="lg:col-span-2 card-white-bento rounded-2xl overflow-hidden">
-          <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50/70 flex items-center justify-between">
+          <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-sm font-bold text-slate-900">
-              Normalized Tick Stream Preview ({selectedSymbol})
+              {selectedDataset.isSynthetic
+                ? `Synthetic Sandbox Stream Preview (${selectedSymbol} · Non-Historical)`
+                : `Normalized Tick Stream Preview (${selectedSymbol})`}
             </h3>
             <span className="text-xs font-mono tabular-nums text-slate-500">
-              Showing 25 of {activeTicks.length.toLocaleString()} active session ticks
+              Showing 25 of {activeTicks.length.toLocaleString()} session ticks
             </span>
           </div>
           <div className="overflow-x-auto max-h-80">
@@ -209,7 +272,7 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
                   <th className="py-2 px-3 font-semibold text-right">Bid</th>
                   <th className="py-2 px-3 font-semibold text-right">Ask</th>
                   <th className="py-2 px-3 font-semibold text-right">Vol</th>
-                  <th className="py-2 px-3 font-semibold">Flags</th>
+                  <th className="py-2 px-3 font-semibold">Source</th>
                   <th className="py-2 px-3 font-semibold">Quality</th>
                 </tr>
               </thead>
@@ -229,7 +292,9 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
                     <td className="py-1.5 px-3 text-right text-slate-600">
                       {t.volume.toFixed(2)}
                     </td>
-                    <td className="py-1.5 px-3 text-slate-500">{t.flags}</td>
+                    <td className="py-1.5 px-3 text-slate-500 truncate max-w-[160px]" title={t.source}>
+                      {t.source}
+                    </td>
                     <td className="py-1.5 px-3 text-emerald-700 font-medium">{t.qualityStatus}</td>
                   </tr>
                 ))}

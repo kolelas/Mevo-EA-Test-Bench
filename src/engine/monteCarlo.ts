@@ -70,11 +70,13 @@ function computePathStats(
 ): {
   netProfit: number;
   maxDrawdownPct: number;
+  minEquity: number;
   sampledEquity: number[];
 } {
   let equity = initialCapital;
   let peak = initialCapital;
   let maxDdPct = 0;
+  let minEquity = initialCapital;
 
   const curve: number[] = new Array(pnls.length + 1);
   curve[0] = initialCapital;
@@ -82,6 +84,7 @@ function computePathStats(
   for (let i = 0; i < pnls.length; i++) {
     equity += pnls[i];
     if (equity < 0) equity = 0;
+    if (equity < minEquity) minEquity = equity;
     if (equity > peak) peak = equity;
     const ddPct = peak > 0 ? ((peak - equity) / peak) * 100 : 0;
     if (ddPct > maxDdPct) maxDdPct = ddPct;
@@ -92,19 +95,26 @@ function computePathStats(
   return {
     netProfit: equity - initialCapital,
     maxDrawdownPct: maxDdPct,
+    minEquity,
     sampledEquity,
   };
 }
 
 /**
- * Pure TypeScript Monte Carlo Risk & Robustness Simulator.
- * Executes N randomized equity paths across realized trades using:
- * - 'bootstrap': Resampling realized trades with replacement (statistical profit/DD bounds)
- * - 'permutation': Fisher-Yates trade sequence shuffling (path-dependent drawdown risk)
- * - 'execution_stress': Bootstrap + random slippage/spread shock + missed-fill skips
+ * Quantitative Monte Carlo Risk & Robustness Simulator (Agent 6 specification).
+ * Modes:
+ * - 'bootstrap': IID trade resampling with replacement
+ * - 'block_bootstrap': Circular fixed-length block bootstrap preserving serial trade clustering
+ * - 'stationary_bootstrap': Politis-Romano random geometric block length bootstrap
+ * - 'permutation': Fisher-Yates trade sequence shuffling
+ * - 'execution_stress': Variable spread/slippage stress + missed/delayed fills
+ * - 'parameter_uncertainty': Randomized trade-level edge degradation simulating neighboring parameter sensitivity
+ * - 'regime_stress': Overweights losing/volatile trades to stress adverse market regimes
+ *
+ * Explicitly separates drawdown threshold breach probability from actual account ruin (equity <= 10% capital).
  */
 export function runMonteCarloSimulation(
-  trades: Pick<TradeRecord, 'netPnl'>[],
+  trades: (Pick<TradeRecord, 'netPnl'> & Partial<Pick<TradeRecord, 'spreadCost' | 'slippageCost'>>)[],
   initialCapital: number,
   options?: Partial<MonteCarloSimulationOptions>
 ): MonteCarloResult {
@@ -114,18 +124,33 @@ export function runMonteCarloSimulation(
   const ruinThresholdPct = Math.max(1, Math.min(95, options?.ruinThresholdPct ?? 25));
   const stressNoisePct = Math.max(0, Math.min(100, options?.stressNoisePct ?? 25));
   const skipProbabilityPct = Math.max(0, Math.min(35, options?.skipProbabilityPct ?? 6));
+  const blockLength = Math.max(2, Math.min(20, Math.round(options?.blockLength ?? 4)));
+  const spreadMultiplier = Math.max(1, Math.min(5, options?.spreadMultiplier ?? 1.8));
   const seed = options?.seed ?? 133742;
 
   const pnls = trades.map((t) => (Number.isFinite(t.netPnl) ? t.netPnl : 0));
+  const extraCosts = trades.map((t) => {
+    const sp = typeof t.spreadCost === 'number' && Number.isFinite(t.spreadCost) ? t.spreadCost : 0;
+    const sl = typeof t.slippageCost === 'number' && Number.isFinite(t.slippageCost) ? t.slippageCost : 0;
+    return sp * (spreadMultiplier - 1) + sl;
+  });
   const n = pnls.length;
 
-  // Sample up to 32 points along the trade timeline so fan charts remain crisp & fast
   const stepSlots = Math.min(32, Math.max(2, n));
   const sampleIndices: number[] = [];
   for (let s = 0; s <= stepSlots; s++) {
     const idx = n === 0 ? 0 : Math.round((s / stepSlots) * n);
     sampleIndices.push(idx);
   }
+
+  const assumptions = [
+    `Mode: ${mode} across ${iterations.toLocaleString()} deterministic seeded paths (seed=${seed}).`,
+    `Drawdown Breach tracks equity drawdown >= ${ruinThresholdPct}%; Actual Account Ruin tracks equity depletion <= 10% of initial capital ($${(initialCapital * 0.1).toFixed(0)}).`,
+  ];
+  const limitations = [
+    'Monte Carlo simulations evaluate historical trade outcomes under resampled or stressed sequences and are NOT predictions or guarantees of future profitability.',
+    'If the input sample contains fewer than 30 trades or relies on synthetic price paths, tail-risk percentiles carry wide sampling error.',
+  ];
 
   if (n === 0) {
     return {
@@ -147,6 +172,9 @@ export function runMonteCarloSimulation(
       p99MaxDrawdownPct: 0,
       worstMaxDrawdownPct: 0,
       profitProbabilityPct: 0,
+      lossProbabilityPct: 0,
+      drawdownBreachProbabilityPct: 0,
+      actualRuinProbabilityPct: 0,
       riskOfRuinPct: 0,
       medianReturnToDdRatio: 0,
       percentileBands: [
@@ -163,19 +191,23 @@ export function runMonteCarloSimulation(
       sampledPaths: [[initialCapital]],
       profitHistogram: [],
       drawdownHistogram: [],
+      assumptions,
+      limitations,
       elapsedMs: 1,
     };
   }
 
   const baselineStats = computePathStats(pnls, initialCapital, sampleIndices);
-  const avgAbsPnl =
-    pnls.reduce((acc, v) => acc + Math.abs(v), 0) / Math.max(1, pnls.length);
+  const avgAbsPnl = pnls.reduce((acc, v) => acc + Math.abs(v), 0) / Math.max(1, n);
+  const losingIndices = pnls
+    .map((v, i) => ({ v, i }))
+    .filter((x) => x.v <= 0)
+    .map((x) => x.i);
 
   const rng = seededPrng(seed + iterations * 31 + n * 17);
   const finalProfits: number[] = new Array(iterations);
   const maxDds: number[] = new Array(iterations);
 
-  // Matrix for per-step percentile calculation [slotIdx][iterIdx]
   const slotColumns: number[][] = Array.from({ length: sampleIndices.length }, () =>
     new Array(iterations)
   );
@@ -184,8 +216,11 @@ export function runMonteCarloSimulation(
   const pathStride = Math.max(1, Math.floor(iterations / maxRenderPaths));
 
   let profitableRuns = 0;
-  let ruinedRuns = 0;
+  let lossRuns = 0;
+  let ddBreachedRuns = 0;
+  let actualRuinedRuns = 0;
   const workArr = new Array<number>(n);
+  const actualRuinEquityFloor = initialCapital * 0.1;
 
   for (let iter = 0; iter < iterations; iter++) {
     if (mode === 'permutation') {
@@ -196,6 +231,26 @@ export function runMonteCarloSimulation(
         workArr[i] = workArr[j];
         workArr[j] = tmp;
       }
+    } else if (mode === 'block_bootstrap') {
+      let filled = 0;
+      while (filled < n) {
+        const start = Math.floor(rng() * n);
+        for (let b = 0; b < blockLength && filled < n; b++) {
+          workArr[filled++] = pnls[(start + b) % n];
+        }
+      }
+    } else if (mode === 'stationary_bootstrap') {
+      // Politis-Romano geometric block restarts with p = 1 / blockLength
+      const pRestart = 1 / Math.max(2, blockLength);
+      let curIdx = Math.floor(rng() * n);
+      for (let i = 0; i < n; i++) {
+        workArr[i] = pnls[curIdx];
+        if (rng() < pRestart) {
+          curIdx = Math.floor(rng() * n);
+        } else {
+          curIdx = (curIdx + 1) % n;
+        }
+      }
     } else if (mode === 'execution_stress') {
       const skipProb = skipProbabilityPct / 100;
       const noiseScale = (stressNoisePct / 100) * avgAbsPnl;
@@ -203,14 +258,31 @@ export function runMonteCarloSimulation(
         if (rng() < skipProb) {
           workArr[i] = 0;
         } else {
-          const base = pnls[Math.floor(rng() * n)];
-          // Slightly adverse skew on execution stress (spread widening + slippage)
-          const shock = (rng() * 2 - 1.15) * noiseScale;
+          const pick = Math.floor(rng() * n);
+          const base = pnls[pick] - extraCosts[pick] * rng();
+          const shock = (rng() * 2 - 1.2) * noiseScale;
           workArr[i] = base + shock;
         }
       }
+    } else if (mode === 'parameter_uncertainty') {
+      // Simulate parameter neighborhood instability by random multiplicative/additive edge perturbation
+      const regimeBias = (rng() - 0.58) * 0.25;
+      for (let i = 0; i < n; i++) {
+        const pick = Math.floor(rng() * n);
+        const val = pnls[pick];
+        workArr[i] = val + regimeBias * Math.abs(val) + (rng() - 0.52) * avgAbsPnl * 0.22;
+      }
+    } else if (mode === 'regime_stress') {
+      // Overweight adverse/losing trade clusters (40% higher frequency of drawdown regime draws)
+      for (let i = 0; i < n; i++) {
+        if (losingIndices.length > 0 && rng() < 0.35) {
+          const lIdx = losingIndices[Math.floor(rng() * losingIndices.length)];
+          workArr[i] = pnls[lIdx] * (1 + rng() * 0.25);
+        } else {
+          workArr[i] = pnls[Math.floor(rng() * n)];
+        }
+      }
     } else {
-      // Standard bootstrap resampling with replacement
       for (let i = 0; i < n; i++) {
         workArr[i] = pnls[Math.floor(rng() * n)];
       }
@@ -221,7 +293,9 @@ export function runMonteCarloSimulation(
     maxDds[iter] = stats.maxDrawdownPct;
 
     if (stats.netProfit > 0) profitableRuns++;
-    if (stats.maxDrawdownPct >= ruinThresholdPct) ruinedRuns++;
+    else if (stats.netProfit < 0) lossRuns++;
+    if (stats.maxDrawdownPct >= ruinThresholdPct) ddBreachedRuns++;
+    if (stats.minEquity <= actualRuinEquityFloor) actualRuinedRuns++;
 
     for (let s = 0; s < sampleIndices.length; s++) {
       slotColumns[s][iter] = stats.sampledEquity[s];
@@ -249,7 +323,9 @@ export function runMonteCarloSimulation(
   const worstMaxDrawdownPct = sortedDds[sortedDds.length - 1];
 
   const profitProbabilityPct = (profitableRuns / iterations) * 100;
-  const riskOfRuinPct = (ruinedRuns / iterations) * 100;
+  const lossProbabilityPct = (lossRuns / iterations) * 100;
+  const drawdownBreachProbabilityPct = (ddBreachedRuns / iterations) * 100;
+  const actualRuinProbabilityPct = (actualRuinedRuns / iterations) * 100;
 
   const medianDdUsd = (medianMaxDrawdownPct / 100) * initialCapital;
   const medianReturnToDdRatio =
@@ -289,12 +365,17 @@ export function runMonteCarloSimulation(
     p99MaxDrawdownPct: Number(p99MaxDrawdownPct.toFixed(2)),
     worstMaxDrawdownPct: Number(worstMaxDrawdownPct.toFixed(2)),
     profitProbabilityPct: Number(profitProbabilityPct.toFixed(1)),
-    riskOfRuinPct: Number(riskOfRuinPct.toFixed(1)),
+    lossProbabilityPct: Number(lossProbabilityPct.toFixed(1)),
+    drawdownBreachProbabilityPct: Number(drawdownBreachProbabilityPct.toFixed(1)),
+    actualRuinProbabilityPct: Number(actualRuinProbabilityPct.toFixed(1)),
+    riskOfRuinPct: Number(drawdownBreachProbabilityPct.toFixed(1)),
     medianReturnToDdRatio: Number(medianReturnToDdRatio.toFixed(2)),
     percentileBands,
     sampledPaths,
     profitHistogram: buildHistogram(finalProfits, 10, false),
     drawdownHistogram: buildHistogram(maxDds, 8, true),
+    assumptions,
+    limitations,
     elapsedMs: Math.max(1, Math.round(t1 - t0)),
   };
 }

@@ -583,9 +583,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       : 0,
                 },
                 {
-                  label: 'Tick Data Quality',
-                  val: `${avgQuality.toFixed(1)}% valid`,
-                  pct: Math.round(avgQuality),
+                  label: 'Tick Data Provenance',
+                  val:
+                    totalTicks > 0
+                      ? `${avgQuality.toFixed(1)}% real`
+                      : 'Synthetic Sandbox',
+                  pct: totalTicks > 0 ? Math.round(avgQuality) : 15,
                 },
                 {
                   label: 'EA Inputs Ready',
@@ -1334,7 +1337,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </button>
             </div>
             <div className="text-xs font-mono tabular-nums text-cyan-300">
-              {(totalTicks / 1_000_000).toFixed(2)}M total ticks across {datasets.length} feeds
+              {totalTicks > 0
+                ? `${totalTicks.toLocaleString()} verified ticks across ${datasets.length} feeds`
+                : `Synthetic Sandbox (${datasets.length} instruments · upload CSV for real ticks)`}
             </div>
             <div className="space-y-2.5">
               {datasets.map((ds) => (
@@ -1349,7 +1354,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     </div>
                   </div>
                   <div className="text-right font-mono tabular-nums">
-                    <div className="text-teal-300">{ds.qualityScore.toFixed(2)}% valid</div>
+                    <div className={ds.isSynthetic ? 'text-amber-300' : 'text-teal-300'}>
+                      {ds.isSynthetic ? 'SYNTHETIC' : `${ds.qualityScore.toFixed(1)}% valid`}
+                    </div>
                     <div className="text-[11px] text-slate-500">{ds.avgSpreadPips}p spread</div>
                   </div>
                 </div>

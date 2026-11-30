@@ -2,78 +2,145 @@ import { DatasetInfo, StrategyDefinition } from '../types/quant';
 import { parseMql5Source } from './mt5Bridge';
 import { parsePineScript } from './pineRuntime';
 
+/**
+ * Built-in presets are explicitly labelled as SYNTHETIC simulation configurations
+ * for software verification ONLY. They do NOT ship fake multi-million broker tick
+ * archives and never attribute synthetic observations to Dukascopy, LMAX, or IC Markets.
+ * Upload authentic broker CSV ticks or sync genuine spot symbols (BTCUSDT/ETHUSDT)
+ * in Market Data for empirical historical research.
+ */
 export const PRESET_DATASETS: DatasetInfo[] = [
   {
     symbol: 'EURUSD',
-    name: 'Euro / US Dollar Spot FX',
+    name: 'Euro / US Dollar Spot FX (Synthetic Sandbox)',
     assetClass: 'Forex',
-    provider: 'Dukascopy Institutional Tick Archive',
-    licenseNote: 'Commercial-cleared historical tick archive (UTC, Bid/Ask)',
-    tickCount: 2_840_120,
+    provenanceType: 'synthetic',
+    isSynthetic: true,
+    isIncomplete: true,
+    provider: 'MEVO Synthetic Test Simulator (Non-Historical)',
+    licenseNote:
+      'Synthetic random-walk ticks for software testing ONLY. Upload authentic broker CSV or run local MT5 terminal for historical FX data.',
+    tickCount: 0,
     dateFrom: '2026-09-01',
     dateTo: '2026-10-15',
-    qualityScore: 99.84,
-    gapsDetected: 3,
-    duplicatesRemoved: 18,
+    qualityScore: 0,
+    gapsDetected: 0,
+    duplicatesRemoved: 0,
     avgSpreadPips: 0.4,
     pipSize: 0.0001,
     contractSize: 100_000,
     basePrice: 1.0845,
     volatility: 0.65,
+    instrumentSpec: {
+      contractSize: 100_000,
+      tickSize: 0.00001,
+      tickValue: 1.0,
+      pipSize: 0.0001,
+      marginLeverage: 100,
+      stopOutLevelPct: 50,
+      swapLongPerLot: -6.2,
+      swapShortPerLot: 1.8,
+      accountCurrency: 'USD',
+    },
   },
   {
     symbol: 'XAUUSD',
-    name: 'Gold Spot / US Dollar',
+    name: 'Gold Spot / US Dollar (Synthetic Sandbox)',
     assetClass: 'Commodities',
-    provider: 'LMAX Institutional Metals Feed',
-    licenseNote: 'Licensed historical Bid/Ask tick stream',
-    tickCount: 3_412_880,
+    provenanceType: 'synthetic',
+    isSynthetic: true,
+    isIncomplete: true,
+    provider: 'MEVO Synthetic Test Simulator (Non-Historical)',
+    licenseNote:
+      'Synthetic metals series for software testing ONLY. Upload broker XAUUSD CSV or execute via local MT5 terminal for historical metals testing.',
+    tickCount: 0,
     dateFrom: '2026-09-01',
     dateTo: '2026-10-15',
-    qualityScore: 99.62,
-    gapsDetected: 7,
-    duplicatesRemoved: 42,
+    qualityScore: 0,
+    gapsDetected: 0,
+    duplicatesRemoved: 0,
     avgSpreadPips: 2.2,
     pipSize: 0.01,
     contractSize: 100,
     basePrice: 2642.5,
     volatility: 0.92,
+    instrumentSpec: {
+      contractSize: 100,
+      tickSize: 0.01,
+      tickValue: 1.0,
+      pipSize: 0.01,
+      marginLeverage: 100,
+      stopOutLevelPct: 50,
+      swapLongPerLot: -18.5,
+      swapShortPerLot: 4.1,
+      accountCurrency: 'USD',
+    },
   },
   {
     symbol: 'BTCUSDT',
-    name: 'Bitcoin / Tether Spot',
+    name: 'Bitcoin / Tether Spot (Direct Binance Syncable)',
     assetClass: 'Crypto',
-    provider: 'Binance Public Market Data',
-    licenseNote: 'Public historical aggTrades & Klines (live-syncable)',
-    tickCount: 5_920_400,
+    provenanceType: 'synthetic',
+    isSynthetic: true,
+    isIncomplete: true,
+    provider: 'MEVO Synthetic Simulator (Click Sync Live History for real Binance Spot bars)',
+    licenseNote:
+      'Starts in synthetic sandbox mode until you click Sync Live History to fetch real Binance BTCUSDT historical Klines.',
+    tickCount: 0,
     dateFrom: '2026-09-01',
     dateTo: '2026-10-15',
-    qualityScore: 99.95,
+    qualityScore: 0,
     gapsDetected: 0,
-    duplicatesRemoved: 4,
+    duplicatesRemoved: 0,
     avgSpreadPips: 1.5,
     pipSize: 0.1,
     contractSize: 1,
     basePrice: 67850.0,
     volatility: 1.45,
+    instrumentSpec: {
+      contractSize: 1,
+      tickSize: 0.01,
+      tickValue: 0.01,
+      pipSize: 0.1,
+      marginLeverage: 10,
+      stopOutLevelPct: 50,
+      swapLongPerLot: -0.5,
+      swapShortPerLot: -0.5,
+      accountCurrency: 'USD',
+    },
   },
   {
     symbol: 'NAS100',
-    name: 'US Tech 100 Index CFD',
+    name: 'US Tech 100 Index CFD (Synthetic Sandbox)',
     assetClass: 'Indices',
-    provider: 'IC Markets Raw Tick Feed',
-    licenseNote: 'Broker-provenance raw Bid/Ask index feed',
-    tickCount: 2_104_500,
+    provenanceType: 'synthetic',
+    isSynthetic: true,
+    isIncomplete: true,
+    provider: 'MEVO Synthetic Test Simulator (Non-Historical)',
+    licenseNote:
+      'Synthetic index series for software testing ONLY. Upload authentic broker NAS100 CSV or run via local MT5 terminal.',
+    tickCount: 0,
     dateFrom: '2026-09-01',
     dateTo: '2026-10-15',
-    qualityScore: 99.41,
-    gapsDetected: 11,
-    duplicatesRemoved: 29,
+    qualityScore: 0,
+    gapsDetected: 0,
+    duplicatesRemoved: 0,
     avgSpreadPips: 1.2,
     pipSize: 0.1,
     contractSize: 1,
     basePrice: 20180.0,
     volatility: 1.05,
+    instrumentSpec: {
+      contractSize: 1,
+      tickSize: 0.01,
+      tickValue: 0.01,
+      pipSize: 0.1,
+      marginLeverage: 20,
+      stopOutLevelPct: 50,
+      swapLongPerLot: -3.2,
+      swapShortPerLot: -0.4,
+      accountCurrency: 'USD',
+    },
   },
 ];
 
@@ -209,7 +276,7 @@ int OnInit() { return(INIT_SUCCEEDED); }
 
 void OnTick()
 {
-   // Native MT5 remote agent safe execution (no DLL imports)
+   // Native MT5 Strategy Tester required for genuine compiled execution
 }`;
 
 function buildPresetStrategy(
@@ -230,6 +297,7 @@ function buildPresetStrategy(
       params: parsed.params,
       compiledValid: parsed.valid,
       diagnostics: parsed.diagnostics,
+      pineCompatibility: parsed.compatibility,
     };
   }
   const parsed = parseMql5Source(code);
@@ -269,13 +337,13 @@ export const PRESET_STRATEGIES: StrategyDefinition[] = [
   buildPresetStrategy(
     'mt5-breakout-ea',
     'mt5',
-    'Native MQL5 Donchian breakout Expert Advisor with dual-EMA filter and ATR stop sizing.',
+    'MQL5 Donchian breakout Expert Advisor requiring local Windows MT5 Strategy Tester execution.',
     MQL5_TREND_BREAKOUT_CODE
   ),
   buildPresetStrategy(
     'mt5-dual-ema-ea',
     'mt5',
-    'Remote-worker safe MQL5 Dual EMA + RSI institutional Expert Advisor (zero DLL dependencies).',
+    'MQL5 Dual EMA + RSI Expert Advisor requiring local Windows MT5 Strategy Tester execution.',
     MQL5_DUAL_EMA_CODE
   ),
 ];
@@ -290,93 +358,69 @@ export interface RoadmapPhase {
 
 export const ROADMAP_PHASES: RoadmapPhase[] = [
   {
-    phase: 'Phase 1',
-    title: 'Platform Foundation',
-    deliverable: 'Working web application with instrument selector, interactive chart, and backtest configuration screen.',
+    phase: 'Phase 1-2',
+    title: 'Repository Audit & Data Integrity',
+    deliverable: 'Separate synthetic, downloaded, and uploaded ticks with verified broker provenance and missing-period diagnostics.',
     status: 'implemented',
     tasks: [
-      'Modular React + TypeScript workbench shell with 7 domain workspaces',
-      'Express API & persistent backtest job ledger',
-      'Standardised config & result data contracts across runtimes',
+      'Eliminate fabricated tick counts and broker attributions from synthetic presets',
+      'Block cross-instrument substitutions (no EURUSDT->EURUSD or PAXGUSDT->XAUUSD)',
+      'Timestamp gap, spread range, and incomplete archive tracking',
     ],
   },
   {
-    phase: 'Phase 2',
-    title: 'Historical Data Infrastructure',
-    deliverable: 'Select an instrument and load validated historical market data across timeframes with provenance.',
+    phase: 'Phase 3-4',
+    title: 'Honest MT5 & Pine Execution Integrity',
+    deliverable: 'Genuine local MT5 CLI execution adapter (or explicit TEST NOT PERFORMED) and strict Pine compatibility gating.',
     status: 'implemented',
     tasks: [
-      'Tick ingestion & validation (duplicates, bad quotes, gap detection)',
-      'Strict broker provenance isolation (no cross-broker tick mixing)',
-      'Precomputed M1–D1 bar aggregation separated from raw ticks',
+      'Local Windows terminal64.exe detection, .set SHA-256 parity check, and MT5 HTML report ingestion',
+      'Explicit TEST NOT PERFORMED enforcement when local MT5 terminal is unavailable',
+      'Pine unsupported-construct detector preventing silent EMA fallback',
     ],
   },
   {
-    phase: 'Phase 3',
-    title: 'Pine Script Engine (PineTS + Vela)',
-    deliverable: 'Paste a Pine v5/v6 strategy, compile parameters, execute simulation, and inspect trades on chart.',
+    phase: 'Phase 5-6',
+    title: 'Agent 6 Statistical Engine, Monte Carlo & Walk-Forward',
+    deliverable: 'Equally-spaced return Sharpe/Sortino, PBO/DSR, objective regimes, 7-mode Monte Carlo, and zero-leakage Walk-Forward.',
     status: 'implemented',
     tasks: [
-      'Pine v5/v6 syntax parser, input parameter extractor & compiler diagnostics',
-      'Vela-style high-DPI interactive candlestick chart with trade markers & overlays',
-      'Resolve AGPL-3.0 vs commercial licensing for hosted SaaS distribution',
+      'Bar-level Sharpe/Sortino, MAE/MFE, skewness/kurtosis, t-stat, Bayesian win-rate CI, DSR & PBO',
+      'Block & Stationary Bootstrap Monte Carlo with drawdown breach vs ruin probability separation',
+      'Anchored & rolling chronological walk-forward optimization + untouched holdout slice',
     ],
   },
   {
-    phase: 'Phase 4',
-    title: 'MT5 Native Integration',
-    deliverable: 'Submit a compatible MT5 Expert Advisor, generate CLI tester config, and ingest reports.',
-    status: 'in_progress',
-    tasks: [
-      'MQL5 source parser, DLL sandbox policy check & CLI .ini generator',
-      'MT5 Strategy Tester HTML report parser & unified trade normalisation',
-      'Dedicated Windows VM worker pool running isolated terminal64.exe agents',
-    ],
-  },
-  {
-    phase: 'Phase 5',
-    title: 'Precision Tick Simulation',
-    deliverable: 'High-accuracy testing mode using actual Bid/Ask tick events and historical replay.',
+    phase: 'Phase 7-8',
+    title: 'Overfitting Controls & Execution Risk Modelling',
+    deliverable: 'Neighborhood stability checks, overnight swaps, gap fills at bar open, margin stop-out, and grid exposure audits.',
     status: 'implemented',
     tasks: [
-      'Dual Quick OHLC vs Precision Bid/Ask Tick simulation modes',
-      'Intrabar SL/TP checking, spread, commission, and slippage modeling',
-      'Bar-by-bar historical replay with speed control and trade jump',
+      'Seeded deduplicated parameter sweeps with min-trade & stability filtering',
+      'Gap-fill slippage, overnight financing swaps, and margin stop-out simulation',
+      'Grid/Martingale basket layer & adverse move-to-stop-out risk reporting',
     ],
   },
   {
-    phase: 'Phase 6',
-    title: 'Analytics & Optimisation',
-    deliverable: 'Parameter sweeps, equity/drawdown analytics, walk-forward checks, and HTML/CSV exports.',
+    phase: 'Phase 9-10',
+    title: 'ChatGPT Dual-AI Supervision & Regression Suite',
+    deliverable: 'Mode A manual Review Package export/import + Mode B server-side OpenAI API supervisor + deterministic test suite.',
     status: 'implemented',
     tasks: [
-      '2D parameter grid sweep with heatmap matrix',
-      'Sharpe, Sortino, Expectancy, Long/Short & Monthly return tables',
-      'In-Sample / Out-of-Sample split & look-ahead bias diagnostics',
-    ],
-  },
-  {
-    phase: 'Phase 7',
-    title: 'Production Deployment',
-    deliverable: 'Autoscaling Windows MT5 + Node/Python workers, ClickHouse/Parquet storage, and observability.',
-    status: 'planned',
-    tasks: [
-      'ClickHouse + MinIO Apache Parquet columnar tick lakehouse',
-      'Redis + Celery distributed job queue with CPU/RAM/time sandboxing',
-      'Prometheus & Grafana worker fleet health dashboards',
+      'Mode A ChatGPT Free Review Package (.md/.json) & structured Verdict Importer',
+      'Mode B server-side OpenAI SDK adapter with spend/token limits & audit logging',
+      'Known-answer math, provenance, zero-leakage WF, and security regression tests',
     ],
   },
 ];
 
 export const TECH_STACK_MATRIX = [
-  { layer: 'Frontend', tech: 'React + TypeScript + Vite', role: 'Modular UI, strategy editor, analytics & job controls' },
-  { layer: 'Interactive Chart', tech: 'Vela / High-DPI Canvas Engine', role: 'Candlesticks, overlays, trade markers & historical replay' },
-  { layer: 'Pine Execution', tech: 'PineTS Runtime (v5/v6)', role: 'Client/Worker JS execution of Pine Script strategies' },
-  { layer: 'MT5 Integration', tech: 'Native MT5 Terminal CLI Automation', role: 'Isolated Windows worker orchestration via tester .ini' },
-  { layer: 'Backend API', tech: 'Express / Python FastAPI', role: 'Job orchestration, validation & standardised reporting' },
-  { layer: 'Tick Analytics', tech: 'ClickHouse + Polars', role: 'High-speed tick scans & multi-timeframe bar generation' },
-  { layer: 'Historical Storage', tech: 'MinIO / S3 (Apache Parquet)', role: 'Compressed immutable raw tick provenance archives' },
-  { layer: 'Main DB & Queue', tech: 'PostgreSQL + Redis', role: 'User configs, job state, caching & worker queues' },
+  { layer: 'Frontend', tech: 'React + TypeScript + Vite', role: 'Modular UI, strategy editor, analytics & supervisor workspace' },
+  { layer: 'Primary Builder AI', tech: 'Gemini (gemini-4-hydrogen)', role: 'Hypothesis & parameter range suggestion (tested deterministically)' },
+  { layer: 'Independent Supervisor', tech: 'ChatGPT (Mode A Manual / Mode B OpenAI SDK)', role: 'Read-only technical, quantitative & security verdict verification' },
+  { layer: 'Pine Engine', tech: 'Deterministic Pine v5/v6 Subset + Compatibility Gate', role: 'Executes verified constructs & rejects unsupported syntax honestly' },
+  { layer: 'MT5 Execution Adapter', tech: 'Windows terminal64.exe CLI + HTML/XML Parser', role: 'Runs real local MT5 Strategy Tester or reports TEST NOT PERFORMED' },
+  { layer: 'Quantitative Engine', tech: 'Agent 6 Statistical, Regime, MC & WF Modules', role: 'Equally-spaced Sharpe/Sortino, DSR, PBO, Block Bootstrap & Rolling WF' },
 ];
 
 export interface MvpRequirement {
@@ -386,14 +430,14 @@ export interface MvpRequirement {
 }
 
 export const INITIAL_MVP_CHECKLIST: MvpRequirement[] = [
-  { id: 'mvp-1', label: 'Professional web dashboard and interactive charts', done: true },
-  { id: 'mvp-2', label: 'Historical market-data storage and instrument selector', done: true },
-  { id: 'mvp-3', label: 'Pine Script editor and supported strategy execution', done: true },
-  { id: 'mvp-4', label: 'MT5 EA upload, validation, and native tester config/report bridge', done: true },
-  { id: 'mvp-5', label: 'Quick OHLC backtesting mode', done: true },
-  { id: 'mvp-6', label: 'Precision historical Bid/Ask tick simulation', done: true },
-  { id: 'mvp-7', label: 'Trade history table and chart trade markers', done: true },
-  { id: 'mvp-8', label: 'Equity curve and drawdown analytics', done: true },
-  { id: 'mvp-9', label: 'Downloadable HTML and CSV reports', done: true },
-  { id: 'mvp-10', label: 'Test queue and worker monitoring architecture', done: true },
+  { id: 'mvp-1', label: 'Synthetic vs Downloaded vs Uploaded data provenance strictly isolated', done: true },
+  { id: 'mvp-2', label: 'No cross-instrument substitutions (EURUSDT/PAXGUSDT blocked)', done: true },
+  { id: 'mvp-3', label: 'Genuine local MT5 Strategy Tester adapter & honest TEST NOT PERFORMED gate', done: true },
+  { id: 'mvp-4', label: 'Pine Script unsupported construct audit (zero silent EMA fallback)', done: true },
+  { id: 'mvp-5', label: 'Equally-spaced period Sharpe/Sortino, MAE/MFE, DSR & PBO statistics', done: true },
+  { id: 'mvp-6', label: 'Objective market regime classifier (ATR, ADX, Hurst, clustering)', done: true },
+  { id: 'mvp-7', label: '7-mode Monte Carlo with breach vs ruin separation & limitations disclosure', done: true },
+  { id: 'mvp-8', label: 'Anchored & Rolling chronological Walk-Forward with zero leakage', done: true },
+  { id: 'mvp-9', label: 'Execution cost modelling (swaps, gap fills, margin stop-out, grid exposure)', done: true },
+  { id: 'mvp-10', label: 'Dual-AI ChatGPT Supervisor (Mode A Review Package + Mode B OpenAI API)', done: true },
 ];

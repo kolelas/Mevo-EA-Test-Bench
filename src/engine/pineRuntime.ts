@@ -1,5 +1,7 @@
 import {
   IndicatorSeries,
+  PineCompatibilityReport,
+  PineUnsupportedFeature,
   StrategyDiagnostic,
   StrategyParam,
   StrategyParamValue,
@@ -21,7 +23,137 @@ export interface PineParseResult {
   params: StrategyParam[];
   diagnostics: StrategyDiagnostic[];
   valid: boolean;
-  archetype: 'ema_rsi' | 'bb_reversion' | 'macd_trend' | 'sma_cross';
+  archetype: 'ema_rsi' | 'bb_reversion' | 'macd_trend' | 'sma_cross' | 'unsupported';
+  compatibility: PineCompatibilityReport;
+}
+
+const UNSUPPORTED_PATTERNS: { regex: RegExp; feature: string; reason: string }[] = [
+  {
+    regex: /\brequest\.security(?:_lower_tf)?\s*\(/,
+    feature: 'request.security()',
+    reason: 'Multi-timeframe / cross-symbol data requests are not executed in the single-stream JS runtime.',
+  },
+  {
+    regex: /\bta\.supertrend\s*\(/,
+    feature: 'ta.supertrend()',
+    reason: 'SuperTrend indicator calculation is not implemented in the supported Pine subset.',
+  },
+  {
+    regex: /\bta\.stoch\s*\(/,
+    feature: 'ta.stoch()',
+    reason: 'Stochastic oscillator is not implemented in the supported Pine subset.',
+  },
+  {
+    regex: /\bta\.ichimoku\b|\btenkan\b|\bkijun\b/,
+    feature: 'Ichimoku Cloud',
+    reason: 'Ichimoku multi-line projections are not implemented in the supported Pine subset.',
+  },
+  {
+    regex: /\bta\.vwap\b/,
+    feature: 'ta.vwap',
+    reason: 'Session VWAP anchored resets are not implemented in the supported Pine subset.',
+  },
+  {
+    regex: /\bta\.dmi\s*\(/,
+    feature: 'ta.dmi()',
+    reason: 'Pine ta.dmi() tuple outputs are not implemented in this runtime.',
+  },
+  {
+    regex: /\b(?:array|matrix|map)\.[a-zA-Z_]\w*\s*\(/,
+    feature: 'array / matrix / map collections',
+    reason: 'Dynamic Pine collections (array.*, matrix.*, map.*) are not executed by this subset runtime.',
+  },
+  {
+    regex: /^\s*varip\b/,
+    feature: 'varip persistence',
+    reason: 'Intrabar-persistent varip state variables are not supported.',
+  },
+  {
+    regex: /\bstrategy\.risk\.[a-zA-Z_]\w*\s*\(/,
+    feature: 'strategy.risk.*',
+    reason: 'Built-in Pine portfolio risk throttles (strategy.risk.*) are not supported.',
+  },
+  {
+    regex: /\bstrategy\.order\s*\(/,
+    feature: 'strategy.order()',
+    reason: 'Non-reversing strategy.order() netting/pyramiding queues are not implemented.',
+  },
+  {
+    regex: /\binput\.(?:timeframe|source|session|symbol)\s*\(/,
+    feature: 'input.timeframe/source/session/symbol',
+    reason: 'Complex Pine input selectors beyond int/float/bool/string are not bound.',
+  },
+  {
+    regex: /=>/,
+    feature: 'User-defined Pine function (=>)',
+    reason: 'Arbitrary custom user functions are not interpreted by the supported Pine subset.',
+  },
+  {
+    regex: /^\s*(?:for|while)\s+/,
+    feature: 'for / while loop',
+    reason: 'Procedural Pine loops are not interpreted by the supported Pine subset.',
+  },
+];
+
+export function auditPineCompatibility(code: string): PineCompatibilityReport {
+  const lines = code.split(/\r?\n/);
+  const detectedConstructs: string[] = [];
+  const unsupportedConstructs: PineUnsupportedFeature[] = [];
+
+  const supportedChecks: { regex: RegExp; label: string }[] = [
+    { regex: /\bta\.ema\s*\(/, label: 'ta.ema' },
+    { regex: /\bta\.sma\s*\(/, label: 'ta.sma' },
+    { regex: /\bta\.rsi\s*\(/, label: 'ta.rsi' },
+    { regex: /\bta\.atr\s*\(/, label: 'ta.atr' },
+    { regex: /\bta\.bb\s*\(/, label: 'ta.bb' },
+    { regex: /\bta\.macd\s*\(/, label: 'ta.macd' },
+    { regex: /\bta\.crossover\s*\(/, label: 'ta.crossover' },
+    { regex: /\bta\.crossunder\s*\(/, label: 'ta.crossunder' },
+    { regex: /\bstrategy\.entry\s*\(/, label: 'strategy.entry' },
+    { regex: /\bstrategy\.exit\s*\(/, label: 'strategy.exit' },
+  ];
+
+  for (const chk of supportedChecks) {
+    if (chk.regex.test(code)) {
+      detectedConstructs.push(chk.label);
+    }
+  }
+
+  lines.forEach((rawLine, idx) => {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('//')) return;
+    for (const pat of UNSUPPORTED_PATTERNS) {
+      if (pat.regex.test(trimmed)) {
+        unsupportedConstructs.push({
+          line: idx + 1,
+          feature: pat.feature,
+          reason: pat.reason,
+        });
+      }
+    }
+  });
+
+  // Also ensure the strategy actually uses one of the deterministically evaluated indicator topologies
+  const usesRecognizedTopology =
+    /\bta\.bb\s*\(/.test(code) ||
+    /\bta\.macd\s*\(/.test(code) ||
+    /\bta\.ema\s*\(/.test(code) ||
+    /\bta\.sma\s*\(/.test(code);
+
+  if (!usesRecognizedTopology && /\bstrategy\.entry\s*\(/.test(code)) {
+    unsupportedConstructs.push({
+      line: 1,
+      feature: 'Custom non-standard entry topology',
+      reason:
+        'Strategy does not match the deterministic Pine subset (EMA/SMA crossover, Bollinger Reversion, or MACD Trend). Silent fallback to EMA is disabled for integrity.',
+    });
+  }
+
+  return {
+    supported: unsupportedConstructs.length === 0 && usesRecognizedTopology,
+    detectedConstructs,
+    unsupportedConstructs,
+  };
 }
 
 export function parsePineScript(code: string): PineParseResult {
@@ -46,7 +178,7 @@ export function parsePineScript(code: string): PineParseResult {
         diagnostics.push({
           line: lineNum,
           severity: 'warning',
-          message: `Pine Script version "${v}" detected; runtime targets Pine v5/v6 semantics.`,
+          message: `Pine Script version "${v}" detected; deterministic subset targets Pine v5/v6.`,
         });
       }
     }
@@ -57,7 +189,6 @@ export function parsePineScript(code: string): PineParseResult {
       name = stratMatch[1];
     }
 
-    // Extract input.int / input.float / input.bool
     const intMatch = trimmed.match(
       /^([a-zA-Z_]\w*)\s*=\s*input\.int\s*\(\s*(-?\d+)\s*(?:,\s*(?:title\s*=\s*)?["']([^"']+)["'])?/
     );
@@ -148,15 +279,6 @@ export function parsePineScript(code: string): PineParseResult {
         parenBalance = 0;
       }
     }
-
-    if (trimmed.includes('request.security')) {
-      diagnostics.push({
-        line: lineNum,
-        severity: 'warning',
-        message:
-          'request.security() detected: verify barmerge.lookahead_off to prevent historical look-ahead bias.',
-      });
-    }
   });
 
   if (parenBalance !== 0) {
@@ -183,13 +305,26 @@ export function parsePineScript(code: string): PineParseResult {
     });
   }
 
-  let archetype: PineParseResult['archetype'] = 'ema_rsi';
-  if (code.includes('ta.bb(')) {
-    archetype = 'bb_reversion';
-  } else if (code.includes('ta.macd(')) {
-    archetype = 'macd_trend';
-  } else if (code.includes('ta.sma(') && !code.includes('ta.ema(')) {
-    archetype = 'sma_cross';
+  const compatibility = auditPineCompatibility(code);
+  for (const unsup of compatibility.unsupportedConstructs) {
+    diagnostics.push({
+      line: unsup.line,
+      severity: 'error',
+      message: `Unsupported Pine feature [${unsup.feature}]: ${unsup.reason}`,
+    });
+  }
+
+  let archetype: PineParseResult['archetype'] = 'unsupported';
+  if (compatibility.supported) {
+    if (code.includes('ta.bb(')) {
+      archetype = 'bb_reversion';
+    } else if (code.includes('ta.macd(')) {
+      archetype = 'macd_trend';
+    } else if (code.includes('ta.sma(') && !code.includes('ta.ema(')) {
+      archetype = 'sma_cross';
+    } else {
+      archetype = 'ema_rsi';
+    }
   }
 
   const hasErrors = diagnostics.some((d) => d.severity === 'error');
@@ -197,7 +332,7 @@ export function parsePineScript(code: string): PineParseResult {
     diagnostics.push({
       line: 1,
       severity: 'info',
-      message: `PineTS ${version} compilation succeeded (${params.length} input parameters bound).`,
+      message: `Pine deterministic subset ${version} verified (${params.length} inputs bound; constructs: ${compatibility.detectedConstructs.join(', ')}).`,
     });
   }
 
@@ -208,10 +343,13 @@ export function parsePineScript(code: string): PineParseResult {
     diagnostics,
     valid: !hasErrors,
     archetype,
+    compatibility,
   };
 }
 
 export interface StrategySignalResult {
+  supported: boolean;
+  unsupportedReason?: string;
   signals: ('long' | 'short' | 'close' | 'none')[];
   slPrices: (number | null)[];
   tpPrices: (number | null)[];
@@ -224,10 +362,27 @@ export function evaluatePineStrategyBars(
   params: Record<string, StrategyParamValue>
 ): StrategySignalResult {
   const parsed = parsePineScript(code);
+  const n = bars.length;
+
+  // Honest execution gate: NEVER silently substitute EMA crossover if unsupported
+  if (!parsed.compatibility.supported || parsed.archetype === 'unsupported') {
+    const first = parsed.compatibility.unsupportedConstructs[0];
+    const firstReason = first
+      ? `${first.feature} (line ${first.line}): ${first.reason}`
+      : 'Pine script contains syntax or indicators outside the deterministic subset.';
+    return {
+      supported: false,
+      unsupportedReason: firstReason,
+      signals: new Array(n).fill('none'),
+      slPrices: new Array(n).fill(null),
+      tpPrices: new Array(n).fill(null),
+      indicators: [],
+    };
+  }
+
   const closes = bars.map((b) => b.close);
   const highs = bars.map((b) => b.high);
   const lows = bars.map((b) => b.low);
-  const n = bars.length;
 
   const signals: ('long' | 'short' | 'close' | 'none')[] = new Array(n).fill('none');
   const slPrices: (number | null)[] = new Array(n).fill(null);
@@ -351,7 +506,6 @@ export function evaluatePineStrategyBars(
       }
     }
   } else {
-    // EMA or SMA Crossover + optional RSI filter (with positional fallback for custom names like lenA/lenB)
     let fastRaw = numMatch(['fastLen'], [/fast|short|len1|period1|lenA/i], Number.NaN);
     let slowRaw = numMatch(['slowLen'], [/slow|long|len2|period2|lenB/i], Number.NaN);
     const unusedInts = numericEntries.filter(([k, v]) => !claimed.has(k) && Number.isInteger(v));
@@ -403,5 +557,5 @@ export function evaluatePineStrategyBars(
     }
   }
 
-  return { signals, slPrices, tpPrices, indicators };
+  return { supported: true, signals, slPrices, tpPrices, indicators };
 }

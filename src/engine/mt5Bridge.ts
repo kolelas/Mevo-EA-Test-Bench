@@ -593,6 +593,7 @@ export function evaluateMql5StrategyBars(
   }
 
   return {
+    supported: true,
     signals,
     slPrices,
     tpPrices,

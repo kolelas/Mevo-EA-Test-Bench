@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Download,
   Pause,
   Play,
@@ -14,12 +15,14 @@ import {
   BacktestResult,
   DatasetInfo,
   ModellingMode,
+  Mt5TerminalStatus,
   StrategyDefinition,
   StrategyParamValue,
   Timeframe,
   TradeRecord,
 } from '../types/quant';
 import { exportReportCsv, exportReportHtml } from '../engine/backtestEngine';
+import { fetchMt5TerminalStatus } from '../engine/mt5Adapter';
 import {
   MODELLING_OPTIONS,
   modellingToSimulationMode,
@@ -66,6 +69,11 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   const [replayIndex, setReplayIndex] = useState<number | null>(null);
   const [replayPlaying, setReplayPlaying] = useState<boolean>(false);
   const [replaySpeed, setReplaySpeed] = useState<1 | 5 | 20>(5);
+  const [mt5Status, setMt5Status] = useState<Mt5TerminalStatus | null>(null);
+
+  useEffect(() => {
+    void fetchMt5TerminalStatus().then(setMt5Status);
+  }, []);
 
   const activeDataset =
     datasets.find((d) => d.symbol === config.symbol) || datasets[0];
@@ -301,6 +309,43 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Explicit Non-Execution / Unsupported Construct / Provenance Banners */}
+      {result && !result.executed && (
+        <div
+          data-testid="non-execution-banner"
+          className="rounded-2xl border border-rose-300 bg-rose-50 px-4 py-3 text-xs text-rose-900 flex items-start gap-2.5"
+        >
+          <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <div className="font-bold">
+              {result.executionBackend === 'mt5_not_performed'
+                ? 'TEST NOT PERFORMED — Native MetaTrader 5 Terminal Unavailable'
+                : 'PINE SCRIPT EXECUTION BLOCKED — Unsupported Syntax / Construct'}
+            </div>
+            <p className="text-rose-800">{result.nonExecutionReason}</p>
+          </div>
+        </div>
+      )}
+
+      {result && result.executed && (result.isSyntheticData || result.executionBackend === 'ts_research_approximation') && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2 text-[11px] text-amber-900 flex flex-wrap items-center justify-between gap-2">
+          <span>
+            Backend: <strong className="font-mono">{result.executionBackend}</strong> · Dataset:{' '}
+            <strong>
+              {result.isSyntheticData
+                ? 'SYNTHETIC SANDBOX (Non-Historical)'
+                : `${result.provenanceType.toUpperCase()} (${result.dataQuality.provider})`}
+            </strong>
+          </span>
+          {result.analytics.gridExposure?.isGridOrMartingale && (
+            <span className="font-mono font-semibold text-amber-800">
+              Max Margin Util: {result.analytics.gridExposure.maxMarginUtilizationPct.toFixed(1)}% ·
+              Stop-Outs: {result.analytics.gridExposure.stopOutEvents}
+            </span>
+          )}
+        </div>
+      )}
 
       {/* Main Hybrid Grid: Left (Dark Chart Spotlight + Crisp White Ledger) & Right (Crisp White Config Card) */}
       <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-4 min-h-0">
@@ -564,6 +609,38 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
               <div className="w-full bg-[#0F233C] text-cyan-200 rounded-lg px-2.5 py-2 truncate font-medium">
                 [{activeStrategy.engine.toUpperCase()}] {activeStrategy.name}
               </div>
+              {activeStrategy.engine === 'mt5' && (
+                <div className="mt-2 p-2.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2 text-[11px]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-800">MT5 Execution Adapter</span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full font-mono text-[10px] font-bold ${
+                        mt5Status?.available
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : 'bg-amber-100 text-amber-800'
+                      }`}
+                    >
+                      {mt5Status?.available ? 'TERMINAL READY' : 'UNAVAILABLE'}
+                    </span>
+                  </div>
+                  {mt5Status && !mt5Status.available && (
+                    <p className="text-slate-600 leading-snug">{mt5Status.reason}</p>
+                  )}
+                  <label className="flex items-start gap-2 text-slate-700 cursor-pointer pt-1">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(config.allowApproximateMt5Research)}
+                      onChange={(e) =>
+                        onUpdateConfig({ allowApproximateMt5Research: e.target.checked })
+                      }
+                      className="mt-0.5 h-3.5 w-3.5 accent-sky-600"
+                    />
+                    <span>
+                      Allow TS Research Approximation (explicitly labelled non-MT5 research estimate)
+                    </span>
+                  </label>
+                </div>
+              )}
             </div>
 
             <div className="grid grid-cols-2 gap-2">

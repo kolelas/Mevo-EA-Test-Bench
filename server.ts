@@ -1,20 +1,67 @@
 import 'dotenv/config';
 import express from 'express';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
 import { fileURLToPath } from 'url';
+import OpenAI from 'openai';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { normalizeGeminiPlanResponse, RawGeminiPlanPayload } from './src/engine/geminiDirector';
-import { parseCsvTicks, synthesizeTicksFromBars } from './src/engine/marketData';
+import {
+  parseCsvTicks,
+  synthesizeTicksFromBars,
+  validateAndNormalizeTicks,
+} from './src/engine/marketData';
 import { parseMt5HtmlReport } from './src/engine/mt5Bridge';
-import type { BacktestResult, StrategyParam } from './src/types/quant';
+import { parseSupervisorVerdictInput } from './src/engine/supervisor';
+import type {
+  BacktestResult,
+  Mt5ExecutionResponse,
+  Mt5TerminalStatus,
+  StrategyParam,
+  SupervisorReviewPackage,
+} from './src/types/quant';
+
+const execFileAsync = promisify(execFile);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = 3000;
+const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MB strict cap
 const DATA_DIR = path.join(__dirname, '.data');
 const BACKTESTS_FILE = path.join(DATA_DIR, 'backtests.json');
+const SUPERVISOR_LOGS_FILE = path.join(DATA_DIR, 'supervisor_logs.json');
+const MT5_SANDBOX_DIR = path.join(__dirname, '.mt5_sandbox');
+
+const ALLOWED_OPENAI_MODELS = ['gpt-4.1', 'gpt-4o', 'o4-mini', 'o3'] as const;
+type AllowedOpenAiModel = (typeof ALLOWED_OPENAI_MODELS)[number];
+
+const OPENAI_MODEL_PRICING_PER_1M: Record<
+  AllowedOpenAiModel,
+  { input: number; output: number }
+> = {
+  'gpt-4.1': { input: 2.0, output: 8.0 },
+  'gpt-4o': { input: 2.5, output: 10.0 },
+  'o4-mini': { input: 1.1, output: 4.4 },
+  o3: { input: 2.0, output: 8.0 },
+};
+
+interface SupervisorLogEntry {
+  id: string;
+  timestamp: string;
+  packageId: string;
+  model: string;
+  verdict: string | null;
+  promptTokens: number;
+  completionTokens: number;
+  estimatedCostUsd: number;
+  latencyMs: number;
+  status: 'ok' | 'error';
+  error?: string;
+}
 
 function ensureDataDir() {
   if (!fs.existsSync(DATA_DIR)) {
@@ -37,11 +84,114 @@ function readStoredBacktests(): BacktestResult[] {
 function writeStoredBacktests(items: BacktestResult[]) {
   try {
     ensureDataDir();
-    // Retain up to 20 recent backtest runs on disk
     fs.writeFileSync(BACKTESTS_FILE, JSON.stringify(items.slice(0, 20), null, 2), 'utf-8');
   } catch {
     // Non-fatal persistence error
   }
+}
+
+function readSupervisorLogs(): SupervisorLogEntry[] {
+  try {
+    ensureDataDir();
+    if (!fs.existsSync(SUPERVISOR_LOGS_FILE)) return [];
+    const raw = fs.readFileSync(SUPERVISOR_LOGS_FILE, 'utf-8');
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function appendSupervisorLog(entry: SupervisorLogEntry) {
+  try {
+    ensureDataDir();
+    const existing = readSupervisorLogs();
+    const next = [entry, ...existing].slice(0, 50);
+    fs.writeFileSync(SUPERVISOR_LOGS_FILE, JSON.stringify(next, null, 2), 'utf-8');
+  } catch {
+    // Non-fatal logging error
+  }
+}
+
+function getDailySpentUsd(logs: SupervisorLogEntry[]): number {
+  const todayUtc = new Date().toISOString().slice(0, 10);
+  return Number(
+    logs
+      .filter((l) => l.timestamp.slice(0, 10) === todayUtc)
+      .reduce((acc, l) => acc + (Number.isFinite(l.estimatedCostUsd) ? l.estimatedCostUsd : 0), 0)
+      .toFixed(6)
+  );
+}
+
+function serverSha256Hex(text: string): string {
+  return crypto.createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+function detectMt5Installation(): Mt5TerminalStatus {
+  const platform = process.platform;
+  const envPath = (process.env.MT5_TERMINAL_PATH || '').trim();
+
+  if (platform !== 'win32') {
+    if (envPath && fs.existsSync(envPath)) {
+      return {
+        available: false,
+        platform,
+        terminalPath: envPath,
+        metaEditorPath: null,
+        terminalVersion: null,
+        reason: `MT5 binary path configured (${envPath}), but host OS is ${platform}. Native MT5 terminal64.exe execution requires a Windows 10/11 worker.`,
+      };
+    }
+    return {
+      available: false,
+      platform,
+      terminalPath: null,
+      metaEditorPath: null,
+      terminalVersion: null,
+      reason: `Local MetaTrader 5 terminal64.exe is not available on this ${platform} runtime (MT5_TERMINAL_PATH unset). Use a Windows 10 local host with MT5 installed, import an MT5 HTML report, or explicitly enable Research Approximation mode.`,
+    };
+  }
+
+  const candidatePaths = [
+    envPath,
+    'C:\\Program Files\\MetaTrader 5\\terminal64.exe',
+    'C:\\Program Files (x86)\\MetaTrader 5\\terminal64.exe',
+  ].filter(Boolean);
+
+  for (const candidate of candidatePaths) {
+    if (fs.existsSync(candidate)) {
+      const dir = path.dirname(candidate);
+      const editorCandidate = path.join(dir, 'metaeditor64.exe');
+      return {
+        available: true,
+        platform,
+        terminalPath: candidate,
+        metaEditorPath: fs.existsSync(editorCandidate) ? editorCandidate : null,
+        terminalVersion: 'Windows MetaTrader 5 Local Installation',
+        reason: `Detected local MetaTrader 5 terminal at ${candidate}.`,
+      };
+    }
+  }
+
+  return {
+    available: false,
+    platform,
+    terminalPath: null,
+    metaEditorPath: null,
+    terminalVersion: null,
+    reason:
+      'Windows host detected, but MT5_TERMINAL_PATH was not set and terminal64.exe was not found in standard Program Files directories.',
+  };
+}
+
+function resolveSandboxedPath(runDir: string, filename: string): string {
+  const safeName = path.basename(filename).replace(/[^a-zA-Z0-9._-]/g, '_');
+  const full = path.resolve(runDir, safeName);
+  const resolvedRoot = path.resolve(MT5_SANDBOX_DIR);
+  if (!full.startsWith(resolvedRoot + path.sep)) {
+    throw new Error('Path traversal rejected in MT5 sandbox.');
+  }
+  return full;
 }
 
 async function startServer() {
@@ -52,24 +202,22 @@ async function startServer() {
     res.json({ status: 'ok', service: 'mevo-quant-lab', port: PORT });
   });
 
-  // Real public historical OHLCV + normalized tick sync (Binance data-api)
+  // Real public historical OHLCV + normalized tick sync (direct spot crypto feeds ONLY; never substitutes FX/Metals proxies)
   app.get('/api/market/live-klines', async (req, res) => {
     const rawSymbol = String(req.query.symbol || 'BTCUSDT').toUpperCase();
     const interval = String(req.query.interval || '1h');
     const limit = Math.min(500, Math.max(50, Number(req.query.limit) || 300));
 
-    const symbolMap: Record<string, { pair: string; spread: number }> = {
-      BTCUSDT: { pair: 'BTCUSDT', spread: 1.5 },
-      EURUSD: { pair: 'EURUSDT', spread: 0.00005 },
-      XAUUSD: { pair: 'PAXGUSDT', spread: 0.25 },
-      ETHUSDT: { pair: 'ETHUSDT', spread: 0.15 },
+    const symbolMap: Record<string, { pair: string; spread: number; pipSize: number }> = {
+      BTCUSDT: { pair: 'BTCUSDT', spread: 1.5, pipSize: 0.01 },
+      ETHUSDT: { pair: 'ETHUSDT', spread: 0.15, pipSize: 0.01 },
     };
 
     const mapping = symbolMap[rawSymbol];
     if (!mapping) {
       res.status(400).json({
         live: false,
-        error: `Symbol ${rawSymbol} is served from the local institutional tick archive (no public spot feed mapping).`,
+        error: `No direct public spot feed is configured for ${rawSymbol}. Cross-instrument proxy substitution (such as EURUSDT for EURUSD or PAXGUSDT for XAUUSD) is disabled to preserve historical data integrity. Upload a broker CSV or run via local MetaTrader 5.`,
       });
       return;
     }
@@ -97,20 +245,33 @@ async function startServer() {
         volume: Number(k[5]),
       }));
 
-      const ticks = synthesizeTicksFromBars(
+      const rawTicks = synthesizeTicksFromBars(
         bars,
         rawSymbol,
         `Binance Public (${mapping.pair})`,
         mapping.spread
       );
+      const validation = validateAndNormalizeTicks(rawTicks, 90 * 60_000);
 
       res.json({
         live: true,
         symbol: rawSymbol,
-        provider: `Binance Public Market Data (${mapping.pair})`,
+        provider: `Binance Public Spot Bars (${mapping.pair}, OHLC-expanded)`,
+        provenanceType: 'downloaded',
+        isSynthetic: false,
+        isIncomplete: true, // Partial sample slice (limit <= 500 bars)
         barCount: bars.length,
-        tickCount: ticks.length,
-        ticks,
+        tickCount: validation.ticks.length,
+        ticks: validation.ticks,
+        validation: {
+          gapsDetected: validation.gapsDetected,
+          duplicatesRemoved: validation.duplicatesRemoved,
+          missingPeriods: validation.missingPeriods,
+          spreadMinPips: Number((validation.spreadMinPrice / mapping.pipSize).toFixed(2)),
+          spreadMaxPips: Number((validation.spreadMaxPrice / mapping.pipSize).toFixed(2)),
+          avgSpreadPips: Number((validation.spreadAvgPrice / mapping.pipSize).toFixed(2)),
+          qualityScore: validation.qualityScore,
+        },
       });
     } catch (err) {
       clearTimeout(timer);
@@ -138,7 +299,13 @@ async function startServer() {
     res.status(201).json({ saved: true, id: item.id });
   });
 
-  app.delete('/api/backtests', (_req, res) => {
+  app.delete('/api/backtests', (req, res) => {
+    if (req.header('x-confirm-destructive') !== 'true') {
+      res.status(400).json({
+        error: 'Clearing all backtests requires X-Confirm-Destructive: true header.',
+      });
+      return;
+    }
     writeStoredBacktests([]);
     res.json({ cleared: true });
   });
@@ -152,6 +319,10 @@ async function startServer() {
 
   app.post('/api/mt5/parse-report', (req, res) => {
     const html = String(req.body?.html || '');
+    if (Buffer.byteLength(html, 'utf8') > MAX_UPLOAD_BYTES) {
+      res.status(413).json({ error: 'MT5 HTML report exceeds the 5 MB upload limit.' });
+      return;
+    }
     if (!html.trim()) {
       res.status(400).json({ error: 'Empty MT5 HTML report content' });
       return;
@@ -162,6 +333,10 @@ async function startServer() {
 
   app.post('/api/data/parse-csv', (req, res) => {
     const csv = String(req.body?.csv || '');
+    if (Buffer.byteLength(csv, 'utf8') > MAX_UPLOAD_BYTES) {
+      res.status(413).json({ error: 'CSV tick payload exceeds the 5 MB upload limit.' });
+      return;
+    }
     const symbol = String(req.body?.symbol || 'CUSTOM').toUpperCase();
     const provider = String(req.body?.provider || 'Uploaded CSV Feed');
     if (!csv.trim()) {
@@ -170,6 +345,327 @@ async function startServer() {
     }
     const summary = parseCsvTicks(csv, symbol, provider);
     res.json(summary);
+  });
+
+  // Real MetaTrader 5 Strategy Tester Adapter
+  app.get('/api/mt5/status', (_req, res) => {
+    res.json(detectMt5Installation());
+  });
+
+  app.post('/api/mt5/execute', async (req, res) => {
+    const body = req.body || {};
+    const code = String(body.code || '');
+    const setFileText = String(body.setFileText || '');
+    const strategyName = String(body.strategyName || 'ActiveEA').slice(0, 80);
+    const clientEaSha = String(body.eaSha256 || '');
+    const clientSetSha = String(body.setSha256 || '');
+    const eaSha256 = serverSha256Hex(code);
+    const setSha256 = serverSha256Hex(setFileText);
+
+    if ((clientEaSha && clientEaSha !== eaSha256) || (clientSetSha && clientSetSha !== setSha256)) {
+      res.status(400).json({
+        status: 'failed',
+        reason: 'SHA-256 integrity mismatch between client EA/.set payload and server adapter.',
+        terminalVersion: null,
+        brokerServer: null,
+        eaSha256,
+        setSha256,
+        verifiedParity: false,
+        trades: [],
+        summary: {},
+      } satisfies Mt5ExecutionResponse);
+      return;
+    }
+
+    if (/#import\s+["'][^"']*\.dll["']/i.test(code)) {
+      res.status(400).json({
+        status: 'failed',
+        reason: 'Security policy blocks MQL5 DLL imports (#import "*.dll") inside the Strategy Tester sandbox.',
+        terminalVersion: null,
+        brokerServer: null,
+        eaSha256,
+        setSha256,
+        verifiedParity: false,
+        trades: [],
+        summary: {},
+      } satisfies Mt5ExecutionResponse);
+      return;
+    }
+
+    const mt5Status = detectMt5Installation();
+    if (!mt5Status.available || !mt5Status.terminalPath) {
+      res.json({
+        status: 'not_performed',
+        reason: mt5Status.reason,
+        terminalVersion: mt5Status.terminalVersion,
+        brokerServer: null,
+        eaSha256,
+        setSha256,
+        verifiedParity: true,
+        trades: [],
+        summary: {},
+      } satisfies Mt5ExecutionResponse);
+      return;
+    }
+
+    // Windows local MT5 execution inside strictly confined .mt5_sandbox/<runId>
+    const runId = `run_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    const runDir = path.join(MT5_SANDBOX_DIR, runId);
+    try {
+      fs.mkdirSync(runDir, { recursive: true });
+      const safeStem = strategyName.replace(/[^a-zA-Z0-9_-]/g, '_') || 'MevoEA';
+      const mq5Path = resolveSandboxedPath(runDir, `${safeStem}.mq5`);
+      const setPath = resolveSandboxedPath(runDir, `${safeStem}.set`);
+      const reportPath = resolveSandboxedPath(runDir, `${safeStem}_report.htm`);
+      const iniPath = resolveSandboxedPath(runDir, `tester.ini`);
+
+      fs.writeFileSync(mq5Path, code, 'utf8');
+      fs.writeFileSync(setPath, setFileText, 'utf8');
+
+      const cfg = body.config || {};
+      const symbol = String(cfg.symbol || 'EURUSD').replace(/[^A-Z0-9._-]/gi, '');
+      const period = String(cfg.timeframe || 'H1').replace(/[^A-Z0-9]/gi, '');
+      const fromDate = String(cfg.dateFrom || '2026-09-01').replace(/-/g, '.');
+      const toDate = String(cfg.dateTo || '2026-10-10').replace(/-/g, '.');
+      const deposit = Math.max(100, Number(cfg.initialCapital) || 10000);
+
+      const iniContent = [
+        '[Tester]',
+        `Expert=${mq5Path}`,
+        `ExpertParameters=${setPath}`,
+        `Symbol=${symbol}`,
+        `Period=${period}`,
+        'Model=4',
+        `FromDate=${fromDate}`,
+        `ToDate=${toDate}`,
+        `Deposit=${deposit}`,
+        'Currency=USD',
+        `Report=${reportPath}`,
+        'ReplaceReport=1',
+        'ShutdownTerminal=1',
+        'Visual=0',
+      ].join('\r\n');
+      fs.writeFileSync(iniPath, iniContent, 'utf8');
+
+      if (mt5Status.metaEditorPath && fs.existsSync(mt5Status.metaEditorPath)) {
+        await execFileAsync(mt5Status.metaEditorPath, [`/compile:${mq5Path}`, '/log'], {
+          timeout: 30_000,
+        });
+      }
+
+      await execFileAsync(mt5Status.terminalPath, [`/config:${iniPath}`], {
+        timeout: 60_000,
+      });
+
+      if (!fs.existsSync(reportPath)) {
+        res.json({
+          status: 'not_performed',
+          reason:
+            'MT5 terminal exited without generating a Strategy Tester HTML report. Verify Expert path, historical symbol availability, and logged-in demo/offline terminal profile.',
+          terminalVersion: mt5Status.terminalVersion,
+          brokerServer: null,
+          eaSha256,
+          setSha256,
+          verifiedParity: true,
+          trades: [],
+          summary: {},
+        } satisfies Mt5ExecutionResponse);
+        return;
+      }
+
+      const reportHtml = fs.readFileSync(reportPath, 'utf8');
+      const parsed = parseMt5HtmlReport(reportHtml);
+      res.json({
+        status: 'executed',
+        reason: 'Executed natively via local Windows MetaTrader 5 terminal64.exe.',
+        terminalVersion: mt5Status.terminalVersion,
+        brokerServer: parsed.summary?.['Company'] || parsed.summary?.['Broker'] || null,
+        eaSha256,
+        setSha256,
+        verifiedParity: true,
+        trades: parsed.trades || [],
+        summary: parsed.summary || {},
+      } satisfies Mt5ExecutionResponse);
+    } catch (err) {
+      res.status(500).json({
+        status: 'failed',
+        reason: err instanceof Error ? err.message : 'MT5 subprocess execution failed.',
+        terminalVersion: mt5Status.terminalVersion,
+        brokerServer: null,
+        eaSha256,
+        setSha256,
+        verifiedParity: false,
+        trades: [],
+        summary: {},
+      } satisfies Mt5ExecutionResponse);
+    }
+  });
+
+  // Independent AI Supervisor (MODE B — OpenAI API server adapter; NEVER silently falls back to Gemini)
+  app.get('/api/supervisor/status', (_req, res) => {
+    const apiKey = (process.env.OPENAI_API_KEY || '').trim();
+    const configured = Boolean(apiKey && apiKey !== 'MY_OPENAI_API_KEY');
+    const rawDefaultModel = (process.env.OPENAI_SUPERVISOR_MODEL || 'gpt-4.1').trim();
+    const defaultModel = (ALLOWED_OPENAI_MODELS as readonly string[]).includes(rawDefaultModel)
+      ? rawDefaultModel
+      : 'gpt-4.1';
+    const dailyUsdCap = Math.max(0.1, Number(process.env.OPENAI_DAILY_USD_CAP) || 2.0);
+    const logs = readSupervisorLogs();
+
+    res.json({
+      configured,
+      defaultModel,
+      allowedModels: [...ALLOWED_OPENAI_MODELS],
+      dailyUsdCap,
+      spentUsdToday: getDailySpentUsd(logs),
+      recentLogCount: logs.length,
+    });
+  });
+
+  app.get('/api/supervisor/logs', (_req, res) => {
+    res.json({ items: readSupervisorLogs() });
+  });
+
+  app.post('/api/supervisor/review', async (req, res) => {
+    const apiKey = (process.env.OPENAI_API_KEY || '').trim();
+    if (!apiKey || apiKey === 'MY_OPENAI_API_KEY') {
+      res.status(503).json({
+        error:
+          'OPENAI_API_KEY is not configured on the server. Automated OpenAI supervision is unavailable (silent fallback to Gemini is prohibited). Use Mode A (ChatGPT Free Manual Review Package) or configure OPENAI_API_KEY in server secrets.',
+      });
+      return;
+    }
+
+    const body = req.body || {};
+    const requestedModel = String(
+      body.model || process.env.OPENAI_SUPERVISOR_MODEL || 'gpt-4.1'
+    ).trim();
+    if (!(ALLOWED_OPENAI_MODELS as readonly string[]).includes(requestedModel)) {
+      res.status(400).json({
+        error: `Unsupported supervisor model "${requestedModel}". Allowed models: ${ALLOWED_OPENAI_MODELS.join(', ')}.`,
+      });
+      return;
+    }
+    const model = requestedModel as AllowedOpenAiModel;
+    const maxTokens = Math.min(4000, Math.max(400, Number(body.maxTokens) || 1800));
+    const dailyUsdCap = Math.max(0.1, Number(process.env.OPENAI_DAILY_USD_CAP) || 2.0);
+    const logs = readSupervisorLogs();
+    const spentUsdToday = getDailySpentUsd(logs);
+
+    if (spentUsdToday >= dailyUsdCap) {
+      res.status(429).json({
+        error: `Daily OpenAI Supervisor spend cap ($${dailyUsdCap.toFixed(2)}) reached ($${spentUsdToday.toFixed(4)} spent today). Use Mode A (ChatGPT Free) or raise OPENAI_DAILY_USD_CAP.`,
+      });
+      return;
+    }
+
+    const pkg = body.reviewPackage as SupervisorReviewPackage | undefined;
+    if (!pkg || !pkg.packageId || !pkg.taskAndAcceptanceCriteria) {
+      res.status(400).json({ error: 'Valid reviewPackage payload is required.' });
+      return;
+    }
+
+    const systemPrompt = [
+      'You are ChatGPT, the independent read-only technical, quantitative, and software-quality supervisor for MEVO QUANT LAB.',
+      'Primary Builder: Gemini. Do not rewrite code directly. Critique rigorously for statistical integrity, look-ahead leakage, execution/spread/swap/margin accuracy, MT5/Pine honesty, security, and test sufficiency.',
+      'Return ONLY a strict JSON object with keys: packageId, verdict ("APPROVE" | "REQUEST_CHANGES" | "BLOCKED" | "INSUFFICIENT_EVIDENCE"), summary, and findings (array of { id, severity ("CRITICAL"|"HIGH"|"MEDIUM"|"LOW"), file, lines, description, whyItMatters, reproductionSteps, recommendedCorrection, requiredVerificationTest, resolved }).',
+      'Any unresolved CRITICAL or HIGH finding MUST NOT yield APPROVE.',
+    ].join('\n');
+
+    const userPrompt = JSON.stringify(
+      {
+        packageId: pkg.packageId,
+        phase: pkg.phase,
+        taskAndAcceptanceCriteria: pkg.taskAndAcceptanceCriteria.slice(0, 6000),
+        changedFiles: (pkg.changedFiles || []).slice(0, 40),
+        relevantFiles: (pkg.relevantFiles || [])
+          .slice(0, 8)
+          .map((f) => ({ path: f.path, excerpt: String(f.excerpt || '').slice(0, 4500) })),
+        codeDiffs: String(pkg.codeDiffs || '').slice(0, 6000),
+        testCommandsAndOutput: String(pkg.testCommandsAndOutput || '').slice(0, 4000),
+        quantitativeFormulas: pkg.quantitativeFormulas || [],
+        knownLimitationsAndDefects: pkg.knownLimitationsAndDefects || [],
+        questionsForSupervisor: pkg.questionsForSupervisor || [],
+      },
+      null,
+      2
+    );
+
+    const openai = new OpenAI({
+      apiKey,
+      timeout: 35_000,
+      maxRetries: 1,
+    });
+
+    const startedMs = Date.now();
+    try {
+      const isReasoningModel = model === 'o3' || model === 'o4-mini';
+      const completion = await openai.chat.completions.create({
+        model,
+        max_completion_tokens: maxTokens,
+        ...(isReasoningModel ? {} : { temperature: 0.1 }),
+        response_format: { type: 'json_object' },
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt },
+        ],
+      });
+
+      const latencyMs = Date.now() - startedMs;
+      const content = completion.choices[0]?.message?.content || '{}';
+      const promptTokens = completion.usage?.prompt_tokens ?? 0;
+      const completionTokens = completion.usage?.completion_tokens ?? 0;
+      const totalTokens = completion.usage?.total_tokens ?? promptTokens + completionTokens;
+      const pricing = OPENAI_MODEL_PRICING_PER_1M[model];
+      const estimatedCostUsd = Number(
+        (
+          (promptTokens / 1_000_000) * pricing.input +
+          (completionTokens / 1_000_000) * pricing.output
+        ).toFixed(6)
+      );
+
+      const verdict = parseSupervisorVerdictInput(content, {
+        fallbackPackageId: pkg.packageId,
+        mode: 'openai_api',
+        model,
+        tokenUsage: { promptTokens, completionTokens, totalTokens },
+        estimatedCostUsd,
+      });
+
+      appendSupervisorLog({
+        id: `sup_${Date.now().toString(36)}`,
+        timestamp: new Date().toISOString(),
+        packageId: pkg.packageId,
+        model,
+        verdict: verdict.verdict,
+        promptTokens,
+        completionTokens,
+        estimatedCostUsd,
+        latencyMs,
+        status: 'ok',
+      });
+
+      res.json(verdict);
+    } catch (err) {
+      const latencyMs = Date.now() - startedMs;
+      const message = err instanceof Error ? err.message : 'OpenAI supervisor call failed.';
+      appendSupervisorLog({
+        id: `sup_${Date.now().toString(36)}`,
+        timestamp: new Date().toISOString(),
+        packageId: pkg.packageId,
+        model,
+        verdict: null,
+        promptTokens: 0,
+        completionTokens: 0,
+        estimatedCostUsd: 0,
+        latencyMs,
+        status: 'error',
+        error: message.slice(0, 240),
+      });
+      res.status(502).json({
+        error: `OpenAI Supervisor failed (${message}). No silent fallback to Gemini was performed.`,
+      });
+    }
   });
 
   // Best free-tier Gemini AI model (gemini-4-hydrogen) taking control of EA parameter combinations

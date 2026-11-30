@@ -7,6 +7,7 @@ import {
   DatasetInfo,
   DirectionBreakdown,
   EquityPoint,
+  ExecutionBackendMode,
   ModellingMode,
   MonthlyReturn,
   OptimizationAlgorithm,
@@ -18,6 +19,7 @@ import {
   StrategyDefinition,
   StrategyParamValue,
   TickRecord,
+  Timeframe,
   TradeRecord,
 } from '../types/quant';
 import {
@@ -36,6 +38,21 @@ import {
 } from './mt5Bridge';
 import { evaluatePineStrategyBars } from './pineRuntime';
 import { sanitizeParamsToStrategy } from './genericOptimiser';
+import {
+  computeAdvancedQuantStats,
+  computeBarReturnSeries,
+  computeDeflatedSharpeRatio,
+  estimatePboFromTrialCurves,
+  periodsPerYearForTimeframe,
+} from './statistics';
+import { analyzeMarketRegimes } from './regimes';
+import {
+  computeOvernightSwapUsd,
+  computeRequiredMarginUsd,
+  evaluateBarGapOrTriggerExit,
+  resolveInstrumentSpec,
+  summarizeGridExposure,
+} from './executionModel';
 
 interface OpenPosition {
   direction: 'long' | 'short';
@@ -48,6 +65,8 @@ interface OpenPosition {
   commissionOpen: number;
   slippageOpen: number;
   spreadCost: number;
+  maeUsd: number;
+  mfeUsd: number;
 }
 
 function calcDirectionStats(trades: TradeRecord[]): DirectionBreakdown {
@@ -76,26 +95,14 @@ function calcDirectionStats(trades: TradeRecord[]): DirectionBreakdown {
   };
 }
 
-function calcSharpe(returns: number[]): number {
-  if (returns.length < 2) return 0;
-  const mean = returns.reduce((a, b) => a + b, 0) / returns.length;
+function calcBarSharpe(barReturns: number[], periodsPerYear: number): number {
+  if (barReturns.length < 2) return 0;
+  const mean = barReturns.reduce((a, b) => a + b, 0) / barReturns.length;
   const variance =
-    returns.reduce((acc, r) => acc + (r - mean) ** 2, 0) / (returns.length - 1);
+    barReturns.reduce((acc, r) => acc + (r - mean) ** 2, 0) / (barReturns.length - 1);
   const std = Math.sqrt(variance);
-  if (std === 0) return 0;
-  return (mean / std) * Math.sqrt(Math.min(252, returns.length));
-}
-
-function calcSortino(returns: number[]): number {
-  if (returns.length < 2) return 0;
-  const mean = returns.reduce((a, b) => a + b, 0) / returns.length;
-  const downside = returns.filter((r) => r < 0);
-  if (downside.length === 0) return mean > 0 ? 5.0 : 0;
-  const downVar =
-    downside.reduce((acc, r) => acc + r * r, 0) / Math.max(1, returns.length - 1);
-  const downDev = Math.sqrt(downVar);
-  if (downDev === 0) return 0;
-  return (mean / downDev) * Math.sqrt(Math.min(252, returns.length));
+  if (std <= 1e-12) return 0;
+  return (mean / std) * Math.sqrt(periodsPerYear);
 }
 
 export function computeBacktestAnalytics(
@@ -103,7 +110,10 @@ export function computeBacktestAnalytics(
   equityCurve: EquityPoint[],
   initialCapital: number,
   bars: Bar[],
-  strategyCode: string
+  strategyCode: string,
+  timeframe: Timeframe = 'H1',
+  is24x7 = false,
+  trialCount = 1
 ): BacktestAnalytics {
   let grossProfit = 0;
   let grossLoss = 0;
@@ -113,6 +123,7 @@ export function computeBacktestAnalytics(
   let totalCommission = 0;
   let totalSlippage = 0;
   let totalSpreadCost = 0;
+  let totalSwapCost = 0;
   let totalHoldingMinutes = 0;
 
   let curConsecWin = 0;
@@ -120,15 +131,13 @@ export function computeBacktestAnalytics(
   let maxConsecutiveWins = 0;
   let maxConsecutiveLosses = 0;
 
-  const tradeReturnsPct: number[] = [];
-
   for (const t of trades) {
     netProfit += t.netPnl;
     totalCommission += t.commission;
     totalSlippage += t.slippageCost;
     totalSpreadCost += t.spreadCost;
+    totalSwapCost += t.swapCost ?? 0;
     totalHoldingMinutes += t.holdingMinutes;
-    tradeReturnsPct.push(t.returnPct);
 
     if (t.netPnl > 0) {
       winningTrades++;
@@ -217,6 +226,21 @@ export function computeBacktestAnalytics(
       : 'No lookahead_on directives detected in strategy source.',
   ];
 
+  const periodsPerYear = periodsPerYearForTimeframe(timeframe, is24x7);
+  const splitIdx = Math.floor(equityCurve.length * 0.7);
+  const isBarReturns = computeBarReturnSeries(equityCurve.slice(0, Math.max(2, splitIdx)));
+  const oosBarReturns = computeBarReturnSeries(equityCurve.slice(Math.max(0, splitIdx - 1)));
+
+  const advancedStats = computeAdvancedQuantStats(
+    trades,
+    equityCurve,
+    initialCapital,
+    timeframe,
+    is24x7,
+    trialCount
+  );
+  const regimeAnalysis = analyzeMarketRegimes(bars, trades);
+
   return {
     netProfit,
     netProfitPct: initialCapital > 0 ? (netProfit / initialCapital) * 100 : 0,
@@ -234,8 +258,8 @@ export function computeBacktestAnalytics(
     avgWin,
     avgLoss,
     expectancy,
-    sharpeRatio: calcSharpe(tradeReturnsPct),
-    sortinoRatio: calcSortino(tradeReturnsPct),
+    sharpeRatio: advancedStats.sharpeBarAnnualized,
+    sortinoRatio: advancedStats.sortinoBarAnnualized,
     maxConsecutiveWins,
     maxConsecutiveLosses,
     avgHoldingMinutes: totalTrades > 0 ? totalHoldingMinutes / totalTrades : 0,
@@ -244,18 +268,21 @@ export function computeBacktestAnalytics(
     totalCommission,
     totalSlippage,
     totalSpreadCost,
+    totalSwapCost: Number(totalSwapCost.toFixed(2)),
     monthlyReturns,
     walkForward: {
       inSampleTrades: isTrades.length,
       inSampleNetProfit: isTrades.reduce((s, t) => s + t.netPnl, 0),
-      inSampleSharpe: calcSharpe(isTrades.map((t) => t.returnPct)),
+      inSampleSharpe: Number(calcBarSharpe(isBarReturns, periodsPerYear).toFixed(3)),
       outOfSampleTrades: oosTrades.length,
       outOfSampleNetProfit: oosTrades.reduce((s, t) => s + t.netPnl, 0),
-      outOfSampleSharpe: calcSharpe(oosTrades.map((t) => t.returnPct)),
+      outOfSampleSharpe: Number(calcBarSharpe(oosBarReturns, periodsPerYear).toFixed(3)),
       lookAheadWarning,
       repaintingRisk,
       notes,
     },
+    advancedStats,
+    regimeAnalysis,
   };
 }
 
@@ -288,11 +315,21 @@ export function runBacktest(
     simulationMode: modellingToSimulationMode(modelling),
   };
 
+  const spec = resolveInstrumentSpec(dataset);
+  const is24x7 = dataset.assetClass === 'Crypto';
+  const periodsPerYear = periodsPerYearForTimeframe(normalizedConfig.timeframe, is24x7);
+
   if (!skipLogs) {
     logs.push({
       timestamp: nowIso,
       level: 'info',
-      message: `Initialized ${normalizedConfig.engine === 'pine' ? 'PineTS v5/v6' : 'MT5 Native Sim'} job for ${normalizedConfig.symbol} (${normalizedConfig.timeframe}) · Modelling: ${modellingLabel}.`,
+      message: `Initialized ${
+        normalizedConfig.engine === 'pine'
+          ? 'PineTS Deterministic Subset'
+          : 'TS Research Approximation (MQL5 Proxy)'
+      } for ${normalizedConfig.symbol} (${normalizedConfig.timeframe}) · Data: ${
+        dataset.isSynthetic ? 'SYNTHETIC SANDBOX' : dataset.provider
+      } · Modelling: ${modellingLabel}.`,
     });
   }
 
@@ -347,10 +384,72 @@ export function runBacktest(
 
   const evalResult =
     gridSpec && gridSpec.isGridBot && !gridSpec.useTrendFilter && skipLogs
-      ? { signals: [] as ('long' | 'short' | 'close' | 'none')[], slPrices: [], tpPrices: [], indicators: [] }
+      ? {
+          supported: true,
+          signals: [] as ('long' | 'short' | 'close' | 'none')[],
+          slPrices: [] as (number | null)[],
+          tpPrices: [] as (number | null)[],
+          indicators: [],
+        }
       : normalizedConfig.engine === 'pine'
         ? evaluatePineStrategyBars(strategy.code, bars, normalizedConfig.params)
         : evaluateMql5StrategyBars(strategy.code, bars, normalizedConfig.params, indicatorCache);
+
+  // Honest execution gate for unsupported Pine Script features (no silent EMA crossover substitution)
+  if (normalizedConfig.engine === 'pine' && 'supported' in evalResult && evalResult.supported === false) {
+    const reason =
+      evalResult.unsupportedReason ||
+      'Pine script relies on features outside the deterministic subset.';
+    if (!skipLogs) {
+      logs.push({
+        timestamp: nowIso,
+        level: 'error',
+        message: `Execution blocked: ${reason}`,
+      });
+    }
+    const emptyAnalytics = computeBacktestAnalytics(
+      [],
+      [],
+      config.initialCapital,
+      bars,
+      strategy.code,
+      normalizedConfig.timeframe,
+      is24x7
+    );
+    const endWall = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    return {
+      id: skipLogs ? 'OPT-UNSUPPORTED' : `BT-BLOCKED-${Date.now().toString(36).toUpperCase()}`,
+      createdAt: skipLogs ? '' : new Date().toISOString(),
+      config: normalizedConfig,
+      engineVersion: 'PineTS Subset Gate (Unsupported Syntax)',
+      executionBackend: 'pine_unsupported',
+      executed: false,
+      nonExecutionReason: reason,
+      provenanceType: dataset.provenanceType,
+      isSyntheticData: dataset.isSynthetic,
+      dataQuality: {
+        provider: dataset.provider,
+        totalTicksProcessed: ticks.length,
+        validTicksPct: dataset.qualityScore,
+        gapsDetected: dataset.gapsDetected,
+        duplicatesRemoved: dataset.duplicatesRemoved,
+        isIncomplete: dataset.isIncomplete,
+      },
+      bars,
+      trades: [],
+      equityCurve: bars.map((b) => ({
+        time: b.time,
+        balance: config.initialCapital,
+        equity: config.initialCapital,
+        drawdownAbs: 0,
+        drawdownPct: 0,
+      })),
+      indicators: [],
+      analytics: emptyAnalytics,
+      executionTimeMs: Math.max(1, Math.round(endWall - startWall)),
+      logs,
+    };
+  }
 
   const trades: TradeRecord[] = [];
   const equityCurve: EquityPoint[] = [];
@@ -364,6 +463,7 @@ export function runBacktest(
 
   let balance = config.initialCapital;
   let peakEquity = config.initialCapital;
+  let prevBarEquity = config.initialCapital;
   let fastMaxDrawdown = 0;
   let fastMaxDrawdownPct = 0;
   let fastDdStartIdx = 0;
@@ -376,7 +476,13 @@ export function runBacktest(
   let fastGrossLoss = 0;
   let fastNetProfit = 0;
   let fastBestTradePnl = 0;
-  const fastReturns: number[] = [];
+  let fastSwapCost = 0;
+  const fastBarReturns: number[] = [];
+
+  let maxBasketLayers = 0;
+  let maxOpenLots = 0;
+  let maxMarginUsedUsd = 0;
+  let stopOutEvents = 0;
 
   let openPos: OpenPosition | null = null;
   let gridPositions: OpenPosition[] = [];
@@ -397,7 +503,15 @@ export function runBacktest(
     const totalComm = pos.commissionOpen + commissionClose;
     const slippageClose = priceToUsd(slippagePrice, pos.volume);
     const totalSlip = pos.slippageOpen + slippageClose;
-    const netPnl = grossPnl - totalComm - totalSlip;
+    const swapCost = computeOvernightSwapUsd(
+      pos.entryTime,
+      exitTime,
+      pos.direction,
+      pos.volume,
+      spec,
+      is24x7
+    );
+    const netPnl = grossPnl - totalComm - totalSlip - swapCost;
 
     const prevBalance = balance;
     balance += netPnl;
@@ -406,7 +520,7 @@ export function runBacktest(
     if (skipLogs) {
       fastTrades++;
       fastNetProfit += netPnl;
-      fastReturns.push(returnPct);
+      fastSwapCost += swapCost;
       if (netPnl > fastBestTradePnl) fastBestTradePnl = netPnl;
       if (netPnl > 0) {
         fastWinTrades++;
@@ -417,6 +531,9 @@ export function runBacktest(
       }
       return;
     }
+
+    const maePct = prevBalance > 0 ? Number(((pos.maeUsd / prevBalance) * 100).toFixed(3)) : 0;
+    const mfePct = prevBalance > 0 ? Number(((pos.mfeUsd / prevBalance) * 100).toFixed(3)) : 0;
 
     trades.push({
       id: `T-${String(tradeSeq++).padStart(4, '0')}`,
@@ -432,10 +549,15 @@ export function runBacktest(
       commission: totalComm,
       slippageCost: totalSlip,
       spreadCost: pos.spreadCost,
+      swapCost,
       netPnl,
       returnPct,
       holdingBars: Math.max(1, exitBarIndex - pos.entryBarIndex),
       holdingMinutes: Math.max(1, Math.round((exitTime - pos.entryTime) / 60_000)),
+      maeUsd: Number(pos.maeUsd.toFixed(2)),
+      mfeUsd: Number(pos.mfeUsd.toFixed(2)),
+      maePct,
+      mfePct,
       exitReason: reason,
       entryBarIndex: pos.entryBarIndex,
       exitBarIndex,
@@ -444,9 +566,11 @@ export function runBacktest(
           ? 'Stop Loss Hit'
           : reason === 'take_profit'
             ? 'Take Profit Hit'
-            : reason === 'end_of_test'
-              ? 'End of Horizon'
-              : 'Signal Reversal',
+            : reason === 'stop_out'
+              ? 'Margin Stop-Out Liquidation'
+              : reason === 'end_of_test'
+                ? 'End of Horizon'
+                : 'Signal Reversal',
     });
   };
 
@@ -475,6 +599,8 @@ export function runBacktest(
         commissionOpen: commOpen,
         slippageOpen: slipOpen,
         spreadCost,
+        maeUsd: 0,
+        mfeUsd: 0,
       });
     };
 
@@ -492,14 +618,26 @@ export function runBacktest(
       const spreadUsed =
         modelling === 'real_ticks' && bar.avgSpread > 0 ? bar.avgSpread : configuredSpreadPrice;
 
-      // 1. Check basket TP / SL and grid layering on intrabar price path
+      // 1. Check basket TP / SL and grid layering on intrabar price path (with gap fills)
       if (gridPositions.length > 0 && gridDir) {
         let totalVol = 0;
         let weightedSum = 0;
-        let deepestEntry = gridPositions[gridPositions.length - 1].entryPrice;
+        const deepestEntry = gridPositions[gridPositions.length - 1].entryPrice;
         for (const p of gridPositions) {
           totalVol += p.volume;
           weightedSum += p.entryPrice * p.volume;
+          const favPrice = p.direction === 'long' ? bar.high : bar.low + spreadUsed;
+          const advPrice = p.direction === 'long' ? bar.low : bar.high + spreadUsed;
+          const favUsd = priceToUsd(
+            p.direction === 'long' ? favPrice - p.entryPrice : p.entryPrice - favPrice,
+            p.volume
+          );
+          const advUsd = priceToUsd(
+            p.direction === 'long' ? p.entryPrice - advPrice : advPrice - p.entryPrice,
+            p.volume
+          );
+          if (favUsd > p.mfeUsd) p.mfeUsd = favUsd;
+          if (advUsd > p.maeUsd) p.maeUsd = advUsd;
         }
         const avgEntry = weightedSum / Math.max(0.01, totalVol);
         const tpPrice = gridDir === 'long' ? avgEntry + tpDist : avgEntry - tpDist;
@@ -510,15 +648,20 @@ export function runBacktest(
               : gridPositions[0].entryPrice + slDist
             : null;
 
-        const barBest = gridDir === 'long' ? bar.high : bar.low + spreadUsed;
-        const barWorst = gridDir === 'long' ? bar.low : bar.high + spreadUsed;
+        const gapOrTrigger = evaluateBarGapOrTriggerExit(
+          gridDir,
+          {
+            open: gridDir === 'long' ? bar.open : bar.open + spreadUsed,
+            high: gridDir === 'long' ? bar.high : bar.high + spreadUsed,
+            low: gridDir === 'long' ? bar.low : bar.low + spreadUsed,
+          },
+          slPrice,
+          tpPrice
+        );
 
-        if (slPrice !== null && ((gridDir === 'long' && barWorst <= slPrice) || (gridDir === 'short' && barBest >= slPrice))) {
-          closeAllGrid(slPrice, spreadUsed, bar.time, i, 'stop_loss');
-        } else if ((gridDir === 'long' && bar.high >= tpPrice) || (gridDir === 'short' && bar.low + spreadUsed <= tpPrice)) {
-          closeAllGrid(tpPrice, spreadUsed, bar.time, i, 'take_profit');
+        if (gapOrTrigger) {
+          closeAllGrid(gapOrTrigger.exitPrice, spreadUsed, bar.time, i, gapOrTrigger.reason);
         } else if (gridPositions.length < gridSpec.maxOrders) {
-          // Add averaging grid layer if price retraced by gridStepPrice
           if (gridDir === 'long' && bar.low <= deepestEntry - stepPrice) {
             const trigger = Math.min(bar.open, deepestEntry - stepPrice);
             openGridLayer('long', trigger, bar.time, i, spreadUsed);
@@ -529,14 +672,13 @@ export function runBacktest(
         }
       }
 
-      // 2. Open initial basket when flat
-      if (gridPositions.length === 0) {
+      // 2. Open initial basket when flat (only if margin allows)
+      if (gridPositions.length === 0 && balance > 0) {
         const sig = evalResult.signals[i];
         let nextDir: 'long' | 'short' | null = null;
         if (sig === 'long' && gridSpec.allowLong) nextDir = 'long';
         else if (sig === 'short' && gridSpec.allowShort) nextDir = 'short';
         else if (!gridSpec.useTrendFilter) {
-          // Mean-reversion / bidirectional grid initiates on bar direction / range breakout
           const prevClose = bars[i - 1]?.close ?? bar.open;
           if (bar.close <= prevClose && gridSpec.allowLong) nextDir = 'long';
           else if (bar.close > prevClose && gridSpec.allowShort) nextDir = 'short';
@@ -550,13 +692,32 @@ export function runBacktest(
         }
       }
 
-      // 3. Mark-to-market floating basket drawdown
+      // 3. Mark-to-market floating basket drawdown & margin stop-out enforcement
       let unrealized = 0;
+      let openLots = 0;
+      let usedMargin = 0;
       for (const p of gridPositions) {
         const diff = p.direction === 'long' ? bar.close - p.entryPrice : p.entryPrice - (bar.close + spreadUsed);
         unrealized += priceToUsd(diff, p.volume);
+        openLots += p.volume;
+        usedMargin += computeRequiredMarginUsd(p.volume, bar.close, spec, normalizedConfig.symbol);
       }
-      const equity = balance + unrealized;
+      if (gridPositions.length > maxBasketLayers) maxBasketLayers = gridPositions.length;
+      if (openLots > maxOpenLots) maxOpenLots = openLots;
+      if (usedMargin > maxMarginUsedUsd) maxMarginUsedUsd = usedMargin;
+
+      let equity = balance + unrealized;
+      if (gridPositions.length > 0 && usedMargin > 0 && (equity / usedMargin) * 100 <= spec.stopOutLevelPct) {
+        stopOutEvents++;
+        closeAllGrid(bar.close, spreadUsed, bar.time, i, 'stop_out');
+        equity = balance;
+      }
+
+      if (prevBarEquity > 0) {
+        fastBarReturns.push((equity - prevBarEquity) / prevBarEquity);
+      }
+      prevBarEquity = equity;
+
       if (equity >= peakEquity) {
         peakEquity = equity;
         fastDdStartIdx = i;
@@ -589,100 +750,118 @@ export function runBacktest(
     for (let i = 0; i < bars.length; i++) {
       const bar = bars[i];
 
-      // 1. Intrabar SL/TP checking according to Modelling mode
+      // 1. Intrabar MAE/MFE + Gap-Fill + SL/TP checking according to Modelling mode
       if (openPos) {
-        if (modelling === 'real_ticks' || modelling === 'every_tick') {
-          const askBounds = precomputedAskBounds?.get(bar.time);
-          const mayHitInTicks =
-            openPos.direction === 'long'
-              ? (openPos.sl !== null && bar.low <= openPos.sl) ||
-                (openPos.tp !== null && bar.high >= openPos.tp)
-              : askBounds
-                ? (openPos.sl !== null && askBounds.maxAsk >= openPos.sl) ||
-                  (openPos.tp !== null && askBounds.minAsk <= openPos.tp)
-                : true;
+        const favPrice = openPos.direction === 'long' ? bar.high : bar.low;
+        const advPrice = openPos.direction === 'long' ? bar.low : bar.high;
+        const favUsd = priceToUsd(
+          openPos.direction === 'long' ? favPrice - openPos.entryPrice : openPos.entryPrice - favPrice,
+          openPos.volume
+        );
+        const advUsd = priceToUsd(
+          openPos.direction === 'long' ? openPos.entryPrice - advPrice : advPrice - openPos.entryPrice,
+          openPos.volume
+        );
+        if (favUsd > openPos.mfeUsd) openPos.mfeUsd = favUsd;
+        if (advUsd > openPos.maeUsd) openPos.maeUsd = advUsd;
 
-          if (mayHitInTicks) {
-            const barTicks = ticksByBar.get(bar.time) || [];
-            for (const tick of barTicks) {
-              if (!openPos) break;
-              const checkPrice = openPos.direction === 'long' ? tick.bid : tick.ask;
-              if (openPos.sl !== null) {
-                const hitSl =
-                  openPos.direction === 'long'
-                    ? checkPrice <= openPos.sl
-                    : checkPrice >= openPos.sl;
-                if (hitSl) {
-                  const fillExit =
+        if (modelling === 'real_ticks' || modelling === 'every_tick') {
+          // Check bar-open gap first so discontinuous price jumps fill at bar.open rather than idealized level
+          const openGapHit = evaluateBarGapOrTriggerExit(
+            openPos.direction,
+            { open: bar.open, high: bar.open, low: bar.open },
+            openPos.sl,
+            openPos.tp
+          );
+          if (openGapHit) {
+            const fillExit =
+              openGapHit.reason === 'stop_loss'
+                ? openPos.direction === 'long'
+                  ? openGapHit.exitPrice - slippagePrice
+                  : openGapHit.exitPrice + slippagePrice
+                : openGapHit.exitPrice;
+            closePosition(openPos, fillExit, bar.time, i, openGapHit.reason);
+            openPos = null;
+          } else {
+            const askBounds = precomputedAskBounds?.get(bar.time);
+            const mayHitInTicks =
+              openPos.direction === 'long'
+                ? (openPos.sl !== null && bar.low <= openPos.sl) ||
+                  (openPos.tp !== null && bar.high >= openPos.tp)
+                : askBounds
+                  ? (openPos.sl !== null && askBounds.maxAsk >= openPos.sl) ||
+                    (openPos.tp !== null && askBounds.minAsk <= openPos.tp)
+                  : true;
+
+            if (mayHitInTicks) {
+              const barTicks = ticksByBar.get(bar.time) || [];
+              for (const tick of barTicks) {
+                if (!openPos) break;
+                const checkPrice = openPos.direction === 'long' ? tick.bid : tick.ask;
+                if (openPos.sl !== null) {
+                  const hitSl =
                     openPos.direction === 'long'
-                      ? openPos.sl - slippagePrice
-                      : openPos.sl + slippagePrice;
-                  closePosition(openPos, fillExit, tick.timestampUtc, i, 'stop_loss');
-                  openPos = null;
-                  break;
+                      ? checkPrice <= openPos.sl
+                      : checkPrice >= openPos.sl;
+                  if (hitSl) {
+                    const fillExit =
+                      openPos.direction === 'long'
+                        ? openPos.sl - slippagePrice
+                        : openPos.sl + slippagePrice;
+                    closePosition(openPos, fillExit, tick.timestampUtc, i, 'stop_loss');
+                    openPos = null;
+                    break;
+                  }
                 }
-              }
-              if (openPos && openPos.tp !== null) {
-                const hitTp =
-                  openPos.direction === 'long'
-                    ? checkPrice >= openPos.tp
-                    : checkPrice <= openPos.tp;
-                if (hitTp) {
-                  closePosition(openPos, openPos.tp, tick.timestampUtc, i, 'take_profit');
-                  openPos = null;
-                  break;
+                if (openPos && openPos.tp !== null) {
+                  const hitTp =
+                    openPos.direction === 'long'
+                      ? checkPrice >= openPos.tp
+                      : checkPrice <= openPos.tp;
+                  if (hitTp) {
+                    closePosition(openPos, openPos.tp, tick.timestampUtc, i, 'take_profit');
+                    openPos = null;
+                    break;
+                  }
                 }
               }
             }
           }
         } else if (modelling === 'open_prices') {
-          if (openPos.sl !== null) {
-            const hitSl =
-              openPos.direction === 'long' ? bar.open <= openPos.sl : bar.open >= openPos.sl;
-            if (hitSl) {
-              const fillExit =
-                openPos.direction === 'long'
-                  ? bar.open - slippagePrice
-                  : bar.open + slippagePrice;
-              closePosition(openPos, fillExit, bar.time, i, 'stop_loss');
-              openPos = null;
-            }
-          }
-          if (openPos && openPos.tp !== null) {
-            const hitTp =
-              openPos.direction === 'long' ? bar.open >= openPos.tp : bar.open <= openPos.tp;
-            if (hitTp) {
-              closePosition(openPos, bar.open, bar.time, i, 'take_profit');
-              openPos = null;
-            }
+          const hit = evaluateBarGapOrTriggerExit(
+            openPos.direction,
+            { open: bar.open, high: bar.open, low: bar.open },
+            openPos.sl,
+            openPos.tp
+          );
+          if (hit) {
+            const fillExit =
+              hit.reason === 'stop_loss'
+                ? openPos.direction === 'long'
+                  ? hit.exitPrice - slippagePrice
+                  : hit.exitPrice + slippagePrice
+                : hit.exitPrice;
+            closePosition(openPos, fillExit, bar.time, i, hit.reason);
+            openPos = null;
           }
         } else {
-          if (openPos.sl !== null) {
-            const hitSl =
-              openPos.direction === 'long' ? bar.low <= openPos.sl : bar.high >= openPos.sl;
-            if (hitSl) {
-              const fillExit =
-                openPos.direction === 'long'
-                  ? openPos.sl - slippagePrice
-                  : openPos.sl + slippagePrice;
-              closePosition(openPos, fillExit, bar.time, i, 'stop_loss');
-              openPos = null;
-            }
-          }
-          if (openPos && openPos.tp !== null) {
-            const hitTp =
-              openPos.direction === 'long' ? bar.high >= openPos.tp : bar.low <= openPos.tp;
-            if (hitTp) {
-              closePosition(openPos, openPos.tp, bar.time, i, 'take_profit');
-              openPos = null;
-            }
+          const hit = evaluateBarGapOrTriggerExit(openPos.direction, bar, openPos.sl, openPos.tp);
+          if (hit) {
+            const fillExit =
+              hit.reason === 'stop_loss'
+                ? openPos.direction === 'long'
+                  ? hit.exitPrice - slippagePrice
+                  : hit.exitPrice + slippagePrice
+                : hit.exitPrice;
+            closePosition(openPos, fillExit, bar.time, i, hit.reason);
+            openPos = null;
           }
         }
       }
 
       // 2. Strategy signals
       const sig = evalResult.signals[i];
-      if (sig === 'long' || sig === 'short') {
+      if ((sig === 'long' || sig === 'short') && balance > 0) {
         const execBasePrice = modelling === 'open_prices' ? bar.open : bar.close;
         const spreadUsed =
           modelling === 'real_ticks' && bar.avgSpread > 0
@@ -718,20 +897,39 @@ export function runBacktest(
             commissionOpen: commOpen,
             slippageOpen: slipOpen,
             spreadCost,
+            maeUsd: 0,
+            mfeUsd: 0,
           };
         }
       }
 
-      // 3. Mark-to-market equity snapshot
+      // 3. Mark-to-market equity snapshot & margin stop-out enforcement
       let unrealized = 0;
+      let usedMargin = 0;
       if (openPos) {
         const diff =
           openPos.direction === 'long'
             ? bar.close - openPos.entryPrice
             : openPos.entryPrice - bar.close;
         unrealized = priceToUsd(diff, openPos.volume);
+        if (openPos.volume > maxOpenLots) maxOpenLots = openPos.volume;
+        if (maxBasketLayers < 1) maxBasketLayers = 1;
+        usedMargin = computeRequiredMarginUsd(openPos.volume, bar.close, spec, normalizedConfig.symbol);
+        if (usedMargin > maxMarginUsedUsd) maxMarginUsedUsd = usedMargin;
       }
-      const equity = balance + unrealized;
+      let equity = balance + unrealized;
+      if (openPos && usedMargin > 0 && (equity / usedMargin) * 100 <= spec.stopOutLevelPct) {
+        stopOutEvents++;
+        closePosition(openPos, bar.close, bar.time, i, 'stop_out');
+        openPos = null;
+        equity = balance;
+      }
+
+      if (prevBarEquity > 0) {
+        fastBarReturns.push((equity - prevBarEquity) / prevBarEquity);
+      }
+      prevBarEquity = equity;
+
       if (equity >= peakEquity) {
         peakEquity = equity;
         fastDdStartIdx = i;
@@ -768,10 +966,22 @@ export function runBacktest(
     }
   }
 
+  const gridExposure = summarizeGridExposure(
+    Boolean(gridSpec && gridSpec.isGridBot),
+    maxBasketLayers,
+    maxOpenLots,
+    maxMarginUsedUsd,
+    config.initialCapital,
+    stopOutEvents,
+    spec
+  );
+
   let analytics: BacktestAnalytics;
   if (skipLogs) {
     const profitFactor =
       fastGrossLoss > 0 ? fastGrossProfit / fastGrossLoss : fastGrossProfit > 0 ? 99.99 : 0;
+    const fastSharpe = calcBarSharpe(fastBarReturns, periodsPerYear);
+    const fastDsr = computeDeflatedSharpeRatio(fastBarReturns, 1);
     analytics = {
       netProfit: fastNetProfit,
       netProfitPct: config.initialCapital > 0 ? (fastNetProfit / config.initialCapital) * 100 : 0,
@@ -789,7 +999,7 @@ export function runBacktest(
       avgWin: fastWinTrades > 0 ? fastGrossProfit / fastWinTrades : 0,
       avgLoss: fastLossTrades > 0 ? fastGrossLoss / fastLossTrades : 0,
       expectancy: fastTrades > 0 ? fastNetProfit / fastTrades : 0,
-      sharpeRatio: calcSharpe(fastReturns),
+      sharpeRatio: Number(fastSharpe.toFixed(3)),
       sortinoRatio: 0,
       maxConsecutiveWins: 0,
       maxConsecutiveLosses: 0,
@@ -799,6 +1009,7 @@ export function runBacktest(
       totalCommission: 0,
       totalSlippage: 0,
       totalSpreadCost: 0,
+      totalSwapCost: Number(fastSwapCost.toFixed(2)),
       monthlyReturns: [],
       walkForward: {
         inSampleTrades: 0,
@@ -811,17 +1022,30 @@ export function runBacktest(
         repaintingRisk: 'low',
         notes: [],
       },
+      gridExposure,
       bestTradePnl: fastBestTradePnl,
-    } as BacktestAnalytics & { bestTradePnl?: number };
+      fastBarReturns,
+      fastDsr,
+    } as BacktestAnalytics & {
+      bestTradePnl?: number;
+      fastBarReturns?: number[];
+      fastDsr?: number;
+    };
   } else {
     analytics = computeBacktestAnalytics(
       trades,
       equityCurve,
       config.initialCapital,
       bars,
-      strategy.code
+      strategy.code,
+      normalizedConfig.timeframe,
+      is24x7
     );
+    analytics.gridExposure = gridExposure;
   }
+
+  const executionBackend: ExecutionBackendMode =
+    normalizedConfig.engine === 'pine' ? 'pine_deterministic' : 'ts_research_approximation';
 
   const endWall = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const executionTimeMs = Math.max(1, Math.round(endWall - startWall));
@@ -830,13 +1054,13 @@ export function runBacktest(
     logs.push({
       timestamp: new Date().toISOString(),
       level: 'info',
-      message: `Completed ${modellingLabel} simulation of ${bars.length} bars (${
+      message: `Completed ${modellingLabel} simulation [${executionBackend}] of ${bars.length} bars (${
         modelling === 'real_ticks'
           ? `${ticks.length.toLocaleString()} real ticks`
           : modelling === 'every_tick'
             ? `${(bars.length * 4).toLocaleString()} synth ticks`
             : 'bar-indexed'
-      }) in ${executionTimeMs}ms -> ${trades.length} closed trades.`,
+      }) in ${executionTimeMs}ms -> ${trades.length} closed trades (Swap $${analytics.totalSwapCost.toFixed(2)}, Stop-outs ${stopOutEvents}).`,
     });
   }
 
@@ -845,13 +1069,20 @@ export function runBacktest(
     createdAt: skipLogs ? '' : new Date().toISOString(),
     config: normalizedConfig,
     engineVersion:
-      normalizedConfig.engine === 'pine' ? 'PineTS Runtime v5/v6 (Web)' : 'MT5 Tester Bridge v5.0',
+      normalizedConfig.engine === 'pine'
+        ? 'PineTS Deterministic Subset (Web)'
+        : 'TS Research Approximation (MQL5 Proxy — Not MT5 Terminal)',
+    executionBackend,
+    executed: true,
+    provenanceType: dataset.provenanceType,
+    isSyntheticData: dataset.isSynthetic,
     dataQuality: {
       provider: dataset.provider,
       totalTicksProcessed: ticks.length,
       validTicksPct: dataset.qualityScore,
       gapsDetected: dataset.gapsDetected,
       duplicatesRemoved: dataset.duplicatesRemoved,
+      isIncomplete: dataset.isIncomplete,
     },
     bars,
     trades,
@@ -1122,7 +1353,11 @@ function buildOptimisationRun(
   criterion: OptimizationCriterion = 'complex_max',
   generation?: number
 ): OptimisationRun {
-  let bestTradePnl = (res.analytics as BacktestAnalytics & { bestTradePnl?: number }).bestTradePnl ?? 0;
+  const ext = res.analytics as BacktestAnalytics & {
+    bestTradePnl?: number;
+    fastDsr?: number;
+  };
+  let bestTradePnl = ext.bestTradePnl ?? 0;
   if (bestTradePnl === 0 && res.trades.length > 0) {
     for (const t of res.trades) {
       if (t.netPnl > bestTradePnl) bestTradePnl = t.netPnl;
@@ -1151,6 +1386,7 @@ function buildOptimisationRun(
     complexScore,
     totalTrades: a.totalTrades,
   };
+  const dsr = a.advancedStats?.deflatedSharpeRatio ?? ext.fastDsr ?? 0;
   return {
     id: `OPT-${String(passNumber).padStart(4, '0')}`,
     passNumber,
@@ -1164,6 +1400,7 @@ function buildOptimisationRun(
     profitFactor: a.profitFactor,
     winRate: a.winRate,
     sharpeRatio: a.sharpeRatio,
+    deflatedSharpeRatio: dsr,
     recoveryFactor,
     expectedPayoff: a.expectancy,
     complexScore,
@@ -1171,6 +1408,7 @@ function buildOptimisationRun(
     totalTrades: a.totalTrades,
     winningTrades: a.winningTrades,
     bestTradePnl,
+    isOverfitWarning: a.totalTrades < 20 || (dsr > 0 && dsr < 0.5),
   };
 }
 
@@ -1512,6 +1750,35 @@ export function runOptimisationSearch(
 
   runs.sort((a, b) => b.criterionScore - a.criterionScore);
   const top10ByProfitToDrawdown = extractTop10ByProfitToDrawdown(runs);
+
+  // Re-evaluate Deflated Sharpe Ratio (DSR) & PBO across top trial candidates accounting for multiple-testing count N
+  let pboEstimatePct: number | null = null;
+  if (runs.length >= 4 && precomputedBars.length >= 20) {
+    const topSample = runs.slice(0, Math.min(20, runs.length));
+    const trialCurves: number[][] = [];
+    for (const r of topSample) {
+      const checkRes = runBacktest(
+        strategy,
+        dataset,
+        ticks,
+        { ...cleanConfig, params: r.params },
+        precomputedBars,
+        precomputedTicksByBar,
+        precomputedAskBounds,
+        true,
+        indicatorCache
+      );
+      const barRets =
+        (checkRes.analytics as BacktestAnalytics & { fastBarReturns?: number[] }).fastBarReturns || [];
+      if (barRets.length > 5) {
+        r.deflatedSharpeRatio = computeDeflatedSharpeRatio(barRets, runs.length);
+        r.isOverfitWarning = r.totalTrades < 20 || r.deflatedSharpeRatio < 0.5;
+        trialCurves.push(barRets);
+      }
+    }
+    pboEstimatePct = estimatePboFromTrialCurves(trialCurves);
+  }
+
   const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
   return {
@@ -1525,6 +1792,7 @@ export function runOptimisationSearch(
     profitableCount,
     stoppedEarly,
     foundProfitable,
+    pboEstimatePct,
     elapsedMs: Math.max(1, Math.round(t1 - t0)),
   };
 }
@@ -1848,6 +2116,34 @@ export async function runOptimisationSearchAsync(
 
   runs.sort((a, b) => b.criterionScore - a.criterionScore);
   const top10ByProfitToDrawdown = extractTop10ByProfitToDrawdown(runs);
+
+  let pboEstimatePct: number | null = null;
+  if (runs.length >= 4 && precomputedBars.length >= 20) {
+    const topSample = runs.slice(0, Math.min(20, runs.length));
+    const trialCurves: number[][] = [];
+    for (const r of topSample) {
+      const checkRes = runBacktest(
+        strategy,
+        dataset,
+        ticks,
+        { ...cleanConfig, params: r.params },
+        precomputedBars,
+        precomputedTicksByBar,
+        precomputedAskBounds,
+        true,
+        indicatorCache
+      );
+      const barRets =
+        (checkRes.analytics as BacktestAnalytics & { fastBarReturns?: number[] }).fastBarReturns || [];
+      if (barRets.length > 5) {
+        r.deflatedSharpeRatio = computeDeflatedSharpeRatio(barRets, runs.length);
+        r.isOverfitWarning = r.totalTrades < 20 || r.deflatedSharpeRatio < 0.5;
+        trialCurves.push(barRets);
+      }
+    }
+    pboEstimatePct = estimatePboFromTrialCurves(trialCurves);
+  }
+
   const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
   return {
@@ -1861,6 +2157,7 @@ export async function runOptimisationSearchAsync(
     profitableCount,
     stoppedEarly,
     foundProfitable,
+    pboEstimatePct,
     elapsedMs: Math.max(1, Math.round(t1 - t0)),
   };
 }

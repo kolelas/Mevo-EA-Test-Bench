@@ -8,8 +8,15 @@ import {
   ShieldAlert,
   Sparkles,
 } from 'lucide-react';
-import { BacktestResult, StrategyDefinition } from '../types/quant';
+import {
+  BacktestResult,
+  DatasetInfo,
+  StrategyDefinition,
+  TickRecord,
+  WalkForwardReport,
+} from '../types/quant';
 import { exportReportCsv, exportReportHtml } from '../engine/backtestEngine';
+import { axesConfigToOptimisationAxes, buildGenericAxesConfig } from '../engine/genericOptimiser';
 import { getModellingLabel, resolveModellingMode } from '../engine/mt5Bridge';
 import {
   buildFullMt5ReportFromBacktest,
@@ -19,6 +26,7 @@ import {
 } from '../engine/mt5ReportSummary';
 import { PRESET_DATASETS } from '../engine/presets';
 import { generateMt5SetFile } from '../engine/strategyImport';
+import { runWalkForwardValidation } from '../engine/walkForward';
 import { D3EquityChart } from './D3EquityChart';
 import { MonteCarloPanel } from './MonteCarloPanel';
 import { Mt5FullReportView } from './Mt5FullReportView';
@@ -26,6 +34,8 @@ import { Mt5FullReportView } from './Mt5FullReportView';
 interface AnalyticsViewProps {
   result: BacktestResult | null;
   strategy?: StrategyDefinition;
+  dataset?: DatasetInfo;
+  activeTicks?: TickRecord[];
   preferBenchmarkReport?: boolean;
   onGoToWorkspace: () => void;
 }
@@ -36,6 +46,8 @@ type ReportSource = 'uploaded_mt5' | 'active_backtest';
 export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   result,
   strategy,
+  dataset,
+  activeTicks,
   preferBenchmarkReport = true,
   onGoToWorkspace,
 }) => {
@@ -43,6 +55,12 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   const [reportSource, setReportSource] = useState<ReportSource>(
     preferBenchmarkReport || !result ? 'uploaded_mt5' : 'active_backtest'
   );
+  const [wfMode, setWfMode] = useState<'rolling' | 'anchored'>('rolling');
+  const [wfReport, setWfReport] = useState<WalkForwardReport | null>(null);
+
+  useEffect(() => {
+    setWfReport(null);
+  }, [result?.id, strategy?.id]);
 
   useEffect(() => {
     if (!preferBenchmarkReport && result) {
@@ -61,6 +79,30 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     }
     return EXACT_MT5_UPLOADED_REPORT;
   }, [effectiveSource, result]);
+
+  const handleRunWalkForward = (modeOverride?: 'rolling' | 'anchored') => {
+    if (!result || !strategy || !activeTicks || activeTicks.length < 120) return;
+    const targetMode = modeOverride ?? wfMode;
+    const targetDs =
+      dataset ||
+      PRESET_DATASETS.find((d) => d.symbol === result.config.symbol) ||
+      PRESET_DATASETS[0];
+    const axes = axesConfigToOptimisationAxes(buildGenericAxesConfig(strategy, 'standard')).slice(0, 4);
+    const report = runWalkForwardValidation(
+      strategy,
+      targetDs,
+      activeTicks,
+      result.config,
+      axes,
+      {
+        mode: targetMode,
+        foldCount: 3,
+        holdoutPct: 15,
+        maxCombinationsPerFold: 24,
+      }
+    );
+    setWfReport(report);
+  };
 
   const simpleSummary = useMemo(
     () => buildNonTechnicalSummary(activeReport),
@@ -127,17 +169,17 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+        <div className="flex flex-wrap items-center gap-2.5 min-w-0 max-w-full">
           {/* Audience Mode Segmented Control */}
           <div
-            className="inline-flex items-center p-0.5 bg-slate-100 border border-slate-200 rounded-full text-xs"
+            className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 border border-slate-200 rounded-2xl sm:rounded-full text-xs max-w-full"
             role="group"
             aria-label="Report complexity mode"
           >
             <button
               type="button"
               onClick={() => setAudienceMode('simple')}
-              className={`px-3.5 py-1.5 rounded-full font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+              className={`px-3 py-1.5 rounded-full font-semibold transition-colors whitespace-nowrap cursor-pointer ${
                 audienceMode === 'simple'
                   ? 'bg-[#0F233C] text-cyan-300'
                   : 'text-slate-600 hover:text-slate-900'
@@ -148,7 +190,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             <button
               type="button"
               onClick={() => setAudienceMode('technical')}
-              className={`px-3.5 py-1.5 rounded-full font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+              className={`px-3 py-1.5 rounded-full font-semibold transition-colors whitespace-nowrap cursor-pointer ${
                 audienceMode === 'technical'
                   ? 'bg-[#0F233C] text-cyan-300'
                   : 'text-slate-600 hover:text-slate-900'
@@ -159,7 +201,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
           </div>
 
           {/* Report Source Selector */}
-          <div className="inline-flex items-center p-0.5 bg-slate-100 border border-slate-200 rounded-full text-xs">
+          <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 border border-slate-200 rounded-2xl sm:rounded-full text-xs max-w-full">
             <button
               type="button"
               onClick={() => setReportSource('uploaded_mt5')}
@@ -484,39 +526,307 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                 />
               </section>
 
+              {/* Agent 6 Statistical Audit */}
+              {result.analytics.advancedStats && (
+                <section className="card-white-bento rounded-2xl p-5 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-900">
+                        Agent 6 — Statistical &amp; Risk-Adjusted Edge Audit
+                      </h3>
+                      <p className="text-xs text-slate-500">
+                        Bar-level annualized risk metrics, distribution moments, Bayesian win-rate CI, and Deflated Sharpe Ratio.
+                      </p>
+                    </div>
+                    <span
+                      className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border ${
+                        result.analytics.advancedStats.sampleSizeAdequacy === 'adequate'
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                          : result.analytics.advancedStats.sampleSizeAdequacy === 'marginal'
+                            ? 'bg-amber-50 border-amber-200 text-amber-800'
+                            : 'bg-rose-50 border-rose-200 text-rose-800'
+                      }`}
+                    >
+                      Sample Adequacy: {result.analytics.advancedStats.sampleSizeAdequacy.toUpperCase()} ({result.analytics.totalTrades} trades)
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3 text-xs">
+                    {[
+                      {
+                        label: 'Bar Sharpe / Sortino',
+                        val: `${result.analytics.advancedStats.sharpeBarAnnualized.toFixed(2)} / ${result.analytics.advancedStats.sortinoBarAnnualized.toFixed(2)}`,
+                      },
+                      {
+                        label: 'Deflated Sharpe (DSR)',
+                        val: `${(result.analytics.advancedStats.deflatedSharpeRatio * 100).toFixed(1)}%`,
+                      },
+                      {
+                        label: 'Calmar / Ulcer Idx',
+                        val: `${result.analytics.advancedStats.calmarRatio.toFixed(2)} / ${result.analytics.advancedStats.ulcerIndex.toFixed(2)}`,
+                      },
+                      {
+                        label: 'Skew / Excess Kurt',
+                        val: `${result.analytics.advancedStats.skewness.toFixed(2)} / ${result.analytics.advancedStats.excessKurtosis.toFixed(2)}`,
+                      },
+                      {
+                        label: 't-Stat / p-Value',
+                        val: `${result.analytics.advancedStats.tStatistic.toFixed(2)} / ${result.analytics.advancedStats.pValueApprox.toFixed(3)}`,
+                      },
+                      {
+                        label: 'Bayesian Win 95% CI',
+                        val: `${result.analytics.advancedStats.bayesianWinRateCi95[0].toFixed(1)}–${result.analytics.advancedStats.bayesianWinRateCi95[1].toFixed(1)}%`,
+                      },
+                      {
+                        label: 'Avg MAE / MFE ($)',
+                        val: `-$${result.analytics.advancedStats.avgMaeUsd.toFixed(2)} / +$${result.analytics.advancedStats.avgMfeUsd.toFixed(2)}`,
+                      },
+                      {
+                        label: 'Lag-1 Autocorr',
+                        val: result.analytics.advancedStats.tradeAutocorrelationLag1.toFixed(3),
+                      },
+                      {
+                        label: 'Excl. Top Outlier Net',
+                        val: `$${result.analytics.advancedStats.outlierRemovedNetProfit.toFixed(2)}`,
+                      },
+                      {
+                        label: 'Equity Fit R²',
+                        val: result.analytics.advancedStats.returnConsistencyR2.toFixed(3),
+                      },
+                      {
+                        label: 'Total Swaps ($)',
+                        val: `$${result.analytics.totalSwapCost.toFixed(2)}`,
+                      },
+                      {
+                        label: 'Stop-Out Events',
+                        val: String(result.analytics.gridExposure?.stopOutEvents ?? 0),
+                      },
+                    ].map((item) => (
+                      <div key={item.label} className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+                        <div className="text-[11px] text-slate-500">{item.label}</div>
+                        <div className="font-mono tabular-nums font-bold text-slate-900 mt-0.5">
+                          {item.val}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              )}
+
+              {/* Objective Market Regime Breakdown */}
+              {result.analytics.regimeAnalysis && (
+                <section className="card-white-bento rounded-2xl p-5 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-900">
+                        Historical Market Regime Classification (Descriptive)
+                      </h3>
+                      <p className="text-xs text-slate-500">
+                        {result.analytics.regimeAnalysis.disclaimer}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 text-xs font-mono tabular-nums">
+                      <span className="px-2.5 py-1 rounded-full bg-slate-100 border border-slate-200 text-slate-800">
+                        Hurst H: {result.analytics.regimeAnalysis.hurstExponent.toFixed(2)}
+                      </span>
+                      <span className="px-2.5 py-1 rounded-full bg-slate-100 border border-slate-200 text-slate-800">
+                        Avg ADX: {result.analytics.regimeAnalysis.avgAdx.toFixed(1)}
+                      </span>
+                      <span className="px-2.5 py-1 rounded-full bg-slate-100 border border-slate-200 text-slate-800">
+                        Vol Cluster: {result.analytics.regimeAnalysis.volatilityClusteringScore.toFixed(2)}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead>
+                        <tr className="border-b border-slate-200 text-slate-600 bg-slate-50">
+                          <th className="py-2 px-3 font-semibold">Regime</th>
+                          <th className="py-2 px-3 font-semibold text-right">Bar Share</th>
+                          <th className="py-2 px-3 font-semibold text-right">Trades</th>
+                          <th className="py-2 px-3 font-semibold text-right">Win %</th>
+                          <th className="py-2 px-3 font-semibold text-right">Profit Factor</th>
+                          <th className="py-2 px-3 font-semibold text-right">Net PnL</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200 font-mono tabular-nums">
+                        {result.analytics.regimeAnalysis.breakdowns.map((row) => (
+                          <tr key={row.regime}>
+                            <td className="py-2 px-3 font-sans font-semibold text-slate-800">
+                              {row.label}
+                            </td>
+                            <td className="py-2 px-3 text-right text-slate-600">
+                              {row.barSharePct.toFixed(1)}% ({row.barCount})
+                            </td>
+                            <td className="py-2 px-3 text-right text-slate-800">{row.trades}</td>
+                            <td className="py-2 px-3 text-right text-slate-800">
+                              {row.winRate.toFixed(1)}%
+                            </td>
+                            <td className="py-2 px-3 text-right text-slate-800">
+                              {row.profitFactor.toFixed(2)}
+                            </td>
+                            <td
+                              className={`py-2 px-3 text-right font-bold ${
+                                row.netProfit >= 0 ? 'text-emerald-700' : 'text-rose-600'
+                              }`}
+                            >
+                              {row.netProfit >= 0 ? '+' : '-'}${Math.abs(row.netProfit).toFixed(2)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </section>
+              )}
+
+              {/* Chronological Walk-Forward Validation (Zero-Leakage Anchored / Rolling) */}
               <section className="card-white-bento rounded-2xl p-5 space-y-4">
-                <h3 className="text-sm font-bold text-slate-900">
-                  Robustness &amp; Walk-Forward Audit
-                </h3>
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
-                  <div className="flex items-center justify-between p-3.5 bg-slate-50 border border-slate-200 rounded-xl">
-                    <span className="text-slate-600">In-Sample (70%) Net / Sharpe</span>
-                    <span className="font-mono tabular-nums font-semibold text-slate-900">
-                      ${result.analytics.walkForward.inSampleNetProfit.toFixed(2)} ·{' '}
-                      {result.analytics.walkForward.inSampleSharpe.toFixed(2)}
-                    </span>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-900">
+                      Chronological Walk-Forward Validation (Zero Future Leakage)
+                    </h3>
+                    <p className="text-xs text-slate-500">
+                      Splits history into training folds (optimize params strictly on past ticks) + untouched out-of-sample test &amp; holdout slices.
+                    </p>
                   </div>
-                  <div className="flex items-center justify-between p-3.5 bg-slate-50 border border-slate-200 rounded-xl">
-                    <span className="text-slate-600">Out-of-Sample (30%) Net / Sharpe</span>
-                    <span className="font-mono tabular-nums font-semibold text-slate-900">
-                      ${result.analytics.walkForward.outOfSampleNetProfit.toFixed(2)} ·{' '}
-                      {result.analytics.walkForward.outOfSampleSharpe.toFixed(2)}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between p-3.5 bg-slate-50 border border-slate-200 rounded-xl">
-                    <span className="text-slate-600">Repainting / Look-Ahead Risk</span>
-                    <span className="font-bold text-sky-700">
-                      {result.analytics.walkForward.repaintingRisk.toUpperCase()}
-                    </span>
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <div className="inline-flex items-center p-0.5 bg-slate-100 border border-slate-200 rounded-full">
+                      {(['rolling', 'anchored'] as const).map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          onClick={() => {
+                            setWfMode(m);
+                            if (wfReport) handleRunWalkForward(m);
+                          }}
+                          className={`px-3 py-1 rounded-full font-semibold capitalize cursor-pointer ${
+                            wfMode === m
+                              ? 'bg-[#0F233C] text-cyan-300'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          {m}
+                        </button>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={!strategy || !activeTicks || activeTicks.length < 120}
+                      onClick={() => handleRunWalkForward()}
+                      className="px-4 py-1.5 rounded-full text-xs font-semibold text-white bg-sky-700 hover:bg-sky-600 disabled:opacity-45 cursor-pointer"
+                    >
+                      Run 3-Fold Walk-Forward Audit
+                    </button>
                   </div>
                 </div>
+
+                {!wfReport ? (
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+                    <div className="flex items-center justify-between p-3.5 bg-slate-50 border border-slate-200 rounded-xl">
+                      <span className="text-slate-600">Baseline IS Split (70%)</span>
+                      <span className="font-mono tabular-nums font-semibold text-slate-900">
+                        ${result.analytics.walkForward.inSampleNetProfit.toFixed(2)} ·{' '}
+                        {result.analytics.walkForward.inSampleSharpe.toFixed(2)} SR
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between p-3.5 bg-slate-50 border border-slate-200 rounded-xl">
+                      <span className="text-slate-600">Baseline OOS Split (30%)</span>
+                      <span className="font-mono tabular-nums font-semibold text-slate-900">
+                        ${result.analytics.walkForward.outOfSampleNetProfit.toFixed(2)} ·{' '}
+                        {result.analytics.walkForward.outOfSampleSharpe.toFixed(2)} SR
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between p-3.5 bg-slate-50 border border-slate-200 rounded-xl">
+                      <span className="text-slate-600">Look-Ahead Risk</span>
+                      <span className="font-bold text-sky-700">
+                        {result.analytics.walkForward.repaintingRisk.toUpperCase()}
+                      </span>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap items-center gap-3 text-xs font-mono">
+                      <span
+                        className={`px-2.5 py-1 rounded-full font-semibold ${
+                          wfReport.zeroLeakageVerified
+                            ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                            : 'bg-rose-50 text-rose-800 border border-rose-200'
+                        }`}
+                      >
+                        {wfReport.zeroLeakageVerified
+                          ? 'ZERO LEAKAGE VERIFIED (trainMaxTs < testMinTs)'
+                          : 'CHRONOLOGICAL OVERLAP WARNING'}
+                      </span>
+                      <span className="px-2.5 py-1 rounded-full bg-slate-100 text-slate-800">
+                        Param Stability: {wfReport.parameterStabilityScore.toFixed(1)}%
+                      </span>
+                      <span className="px-2.5 py-1 rounded-full bg-slate-100 text-slate-800">
+                        Combined OOS: ${wfReport.combinedOosNetProfit.toFixed(2)} ({wfReport.combinedOosTrades} trades)
+                      </span>
+                      <span className="px-2.5 py-1 rounded-full bg-sky-50 border border-sky-200 text-sky-800">
+                        Untouched Holdout ({wfReport.holdoutFrom}→{wfReport.holdoutTo}): $
+                        {wfReport.holdoutNetProfit.toFixed(2)} ({wfReport.holdoutTrades} trades)
+                      </span>
+                    </div>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-xs font-mono tabular-nums">
+                        <thead>
+                          <tr className="border-b border-slate-200 text-slate-600 bg-slate-50">
+                            <th className="py-2 px-3">Fold</th>
+                            <th className="py-2 px-3">Train Window</th>
+                            <th className="py-2 px-3">OOS Test Window</th>
+                            <th className="py-2 px-3 text-right">Train Net</th>
+                            <th className="py-2 px-3 text-right">OOS Trades</th>
+                            <th className="py-2 px-3 text-right">OOS Sharpe</th>
+                            <th className="py-2 px-3 text-right">OOS Max DD</th>
+                            <th className="py-2 px-3 text-right">OOS Net</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200">
+                          {wfReport.folds.map((f) => (
+                            <tr key={f.foldIndex}>
+                              <td className="py-2 px-3 font-bold text-slate-900">#{f.foldIndex}</td>
+                              <td className="py-2 px-3 text-slate-600">
+                                {f.trainFrom} → {f.trainTo}
+                              </td>
+                              <td className="py-2 px-3 text-slate-800">
+                                {f.testFrom} → {f.testTo}
+                              </td>
+                              <td className="py-2 px-3 text-right text-slate-700">
+                                ${f.trainNetProfit.toFixed(2)}
+                              </td>
+                              <td className="py-2 px-3 text-right text-slate-700">{f.testTrades}</td>
+                              <td className="py-2 px-3 text-right text-slate-700">
+                                {f.testSharpe.toFixed(2)}
+                              </td>
+                              <td className="py-2 px-3 text-right text-rose-600">
+                                -{f.testMaxDrawdownPct.toFixed(2)}%
+                              </td>
+                              <td
+                                className={`py-2 px-3 text-right font-bold ${
+                                  f.testNetProfit >= 0 ? 'text-emerald-700' : 'text-rose-600'
+                                }`}
+                              >
+                                {f.testNetProfit >= 0 ? '+' : '-'}${Math.abs(f.testNetProfit).toFixed(2)}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                    <p className="text-[11px] text-slate-500">{wfReport.methodologyNote}</p>
+                  </div>
+                )}
               </section>
 
               <MonteCarloPanel
                 trades={result.trades}
                 initialCapital={result.config.initialCapital}
                 title={`Monte Carlo Stress & Probability Simulation — ${result.config.strategyName}`}
-                subtitle={`Resampling ${result.trades.length} closed trades across ${result.config.symbol} ${result.config.timeframe} to quantify drawdown tail risk and profit stability.`}
+                subtitle={`Simulating ${result.trades.length} closed trades across ${result.config.symbol} ${result.config.timeframe} with 7 resampling/stress modes.`}
               />
             </>
           )}

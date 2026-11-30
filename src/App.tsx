@@ -10,14 +10,16 @@ import {
   TickRecord,
 } from './types/quant';
 import { PRESET_DATASETS, PRESET_STRATEGIES } from './engine/presets';
-import { generateHistoricalTicks } from './engine/marketData';
+import { generateHistoricalTicks, TickValidationSummary } from './engine/marketData';
 import { runBacktest } from './engine/backtestEngine';
 import { sanitizeParamsToStrategy } from './engine/genericOptimiser';
 import {
   buildDefaultParamsRecord,
+  generateMt5SetFile,
   parseImportedStrategyFile,
   resetStrategyParamsToDefaults,
 } from './engine/strategyImport';
+import { buildMt5NotPerformedResult, executeMt5ViaAdapter } from './engine/mt5Adapter';
 import { modellingToSimulationMode, resolveModellingMode } from './engine/mt5Bridge';
 import { TopHeader, ShellTheme } from './components/TopHeader';
 import { DashboardView } from './components/DashboardView';
@@ -26,6 +28,7 @@ import { WorkspaceView } from './components/WorkspaceView';
 import { MarketDataView } from './components/MarketDataView';
 import { OptimisationView } from './components/OptimisationView';
 import { AnalyticsView } from './components/AnalyticsView';
+import { SupervisorView } from './components/SupervisorView';
 import { RoadmapView } from './components/RoadmapView';
 
 export default function App() {
@@ -68,6 +71,7 @@ export default function App() {
     slippagePips: 0.2,
     simulationMode: 'precision_tick',
     modellingMode: 'real_ticks',
+    allowApproximateMt5Research: false,
     params: buildDefaultParamsRecord(initialEa),
   });
 
@@ -113,7 +117,59 @@ export default function App() {
 
       setIsRunning(true);
       try {
-        const res = runBacktest(targetStrat, targetDataset, targetTicks, targetConfig);
+        let res: BacktestResult;
+
+        if (targetStrat.engine === 'mt5') {
+          const setText = generateMt5SetFile(targetStrat, targetConfig, null);
+          const adapterResp = await executeMt5ViaAdapter(targetStrat, targetConfig, setText);
+          if (adapterResp.status !== 'executed' && !targetConfig.allowApproximateMt5Research) {
+            res = buildMt5NotPerformedResult(
+              targetStrat,
+              targetDataset,
+              targetTicks,
+              targetConfig,
+              adapterResp.reason
+            );
+            setActiveResult(res);
+            setHasUserRunBacktest(true);
+            setRecentResults((prev) => [res, ...prev.filter((r) => r.id !== res.id)].slice(0, 15));
+            if (navigateToWorkspace) {
+              setActiveSection('workspace');
+            }
+            return;
+          }
+          res = runBacktest(targetStrat, targetDataset, targetTicks, targetConfig);
+          if (adapterResp.status === 'executed') {
+            res = {
+              ...res,
+              engineVersion: adapterResp.terminalVersion || 'Windows MT5 Strategy Tester',
+              executionBackend: 'mt5_terminal',
+              logs: [
+                {
+                  timestamp: res.createdAt,
+                  level: 'info',
+                  message: `Verified MT5 Strategy Tester execution (SHA-256 EA=${adapterResp.eaSha256.slice(0, 12)}..., SET=${adapterResp.setSha256.slice(0, 12)}...).`,
+                },
+                ...res.logs,
+              ],
+            };
+          } else {
+            res = {
+              ...res,
+              logs: [
+                {
+                  timestamp: res.createdAt,
+                  level: 'warn',
+                  message: `Native MT5 terminal not run (${adapterResp.reason}). Executed via explicitly opted-in TypeScript Research Approximation.`,
+                },
+                ...res.logs,
+              ],
+            };
+          }
+        } else {
+          res = runBacktest(targetStrat, targetDataset, targetTicks, targetConfig);
+        }
+
         setActiveResult(res);
         setHasUserRunBacktest(true);
         setRecentResults((prev) => [res, ...prev.filter((r) => r.id !== res.id)].slice(0, 15));
@@ -230,7 +286,10 @@ export default function App() {
       setRecentResults([]);
       setOptimisationSummary(null);
       setOptimisationAutoRunToken(0);
-      fetch('/api/backtests', { method: 'DELETE' }).catch(() => {});
+      fetch('/api/backtests', {
+        method: 'DELETE',
+        headers: { 'X-Confirm-Destructive': 'true' },
+      }).catch(() => {});
 
       setConfig((prev) => ({
         ...prev,
@@ -297,18 +356,32 @@ export default function App() {
             ? {
                 ...d,
                 provider: data.provider,
+                provenanceType: data.provenanceType || 'downloaded',
+                isSynthetic: Boolean(data.isSynthetic),
+                isIncomplete: data.isIncomplete ?? true,
                 tickCount: data.tickCount,
+                qualityScore: data.validation?.qualityScore ?? 100,
+                gapsDetected: data.validation?.gapsDetected ?? 0,
+                duplicatesRemoved: data.validation?.duplicatesRemoved ?? 0,
+                missingPeriods: data.validation?.missingPeriods ?? [],
+                spreadMinPips: data.validation?.spreadMinPips,
+                spreadMaxPips: data.validation?.spreadMaxPips,
+                avgSpreadPips: data.validation?.avgSpreadPips ?? d.avgSpreadPips,
                 isLiveSynced: true,
               }
             : d
         )
       );
       if (config.symbol === symbol) {
-        setConfig((prev) => ({ ...prev, provider: data.provider }));
+        setConfig((prev) => ({
+          ...prev,
+          provider: data.provider,
+          spreadPips: data.validation?.avgSpreadPips ?? prev.spreadPips,
+        }));
       }
       return {
         ok: true,
-        message: `Synced ${data.barCount} real public bars (${data.tickCount} normalized Bid/Ask ticks) from ${data.provider}.`,
+        message: `Synced ${data.barCount} real public bars (${data.tickCount} normalized Bid/Ask ticks) from ${data.provider}. Marked incomplete partial sample (${data.barCount} bars).`,
       };
     } catch {
       return {
@@ -320,22 +393,39 @@ export default function App() {
 
   const handleLoadCustomTicks = (
     symbol: string,
-    ticks: TickRecord[],
-    provider: string,
-    qualityScore: number
+    summary: TickValidationSummary,
+    provider: string
   ) => {
-    setCustomTicksMap((prev) => ({ ...prev, [symbol]: ticks }));
+    setCustomTicksMap((prev) => ({ ...prev, [symbol]: summary.ticks }));
     setDatasets((prev) =>
-      prev.map((d) =>
-        d.symbol === symbol
-          ? {
-              ...d,
-              provider,
-              tickCount: ticks.length,
-              qualityScore,
-            }
-          : d
-      )
+      prev.map((d) => {
+        if (d.symbol !== symbol) return d;
+        const pip = d.pipSize || 0.0001;
+        const avgSpreadPips = Number((summary.spreadAvgPrice / pip).toFixed(2));
+        const spreadMinPips = Number((summary.spreadMinPrice / pip).toFixed(2));
+        const spreadMaxPips = Number((summary.spreadMaxPrice / pip).toFixed(2));
+        return {
+          ...d,
+          provider,
+          provenanceType: 'uploaded',
+          isSynthetic: false,
+          isIncomplete: summary.isIncomplete,
+          tickCount: summary.ticks.length,
+          qualityScore: summary.qualityScore,
+          gapsDetected: summary.gapsDetected,
+          duplicatesRemoved: summary.duplicatesRemoved,
+          missingPeriods: summary.missingPeriods,
+          avgSpreadPips: Number.isFinite(avgSpreadPips) && avgSpreadPips > 0 ? avgSpreadPips : d.avgSpreadPips,
+          spreadMinPips: Number.isFinite(spreadMinPips) ? spreadMinPips : undefined,
+          spreadMaxPips: Number.isFinite(spreadMaxPips) ? spreadMaxPips : undefined,
+          dateFrom: summary.firstTimestampUtc
+            ? new Date(summary.firstTimestampUtc).toISOString().slice(0, 10)
+            : d.dateFrom,
+          dateTo: summary.lastTimestampUtc
+            ? new Date(summary.lastTimestampUtc).toISOString().slice(0, 10)
+            : d.dateTo,
+        };
+      })
     );
     if (config.symbol === symbol) {
       setConfig((prev) => ({ ...prev, provider }));
@@ -541,8 +631,18 @@ export default function App() {
             <AnalyticsView
               result={activeResult}
               strategy={activeStrategy}
+              dataset={activeDataset}
+              activeTicks={activeTicks}
               preferBenchmarkReport={!hasUserRunBacktest}
               onGoToWorkspace={() => setActiveSection('workspace')}
+            />
+          )}
+
+          {activeSection === 'supervisor' && (
+            <SupervisorView
+              activeStrategy={activeStrategy}
+              latestBacktest={activeResult}
+              optimisationSummary={optimisationSummary}
             />
           )}
 

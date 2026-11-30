@@ -27,6 +27,7 @@ const NAV_ITEMS: { id: AppSection; label: string }[] = [
   { id: 'market-data', label: 'Market Data' },
   { id: 'optimisation', label: 'Optimisation' },
   { id: 'analytics', label: 'Analytics' },
+  { id: 'supervisor', label: 'Supervisor' },
   { id: 'roadmap', label: 'Roadmap' },
 ];
 
@@ -111,7 +112,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
         {/* Center: Horizontal Pill Navigation matching the 3-panel photo */}
         <nav
           aria-label="Primary sections"
-          className="hidden xl:flex items-center gap-1.5 overflow-x-auto"
+          className="hidden xl:flex items-center gap-1 2xl:gap-1.5 min-w-0"
         >
           {NAV_ITEMS.map((item) => {
             const active = activeSection === item.id;
@@ -120,7 +121,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
                 key={item.id}
                 type="button"
                 onClick={() => onSelectSection(item.id)}
-                className={`px-3.5 py-1.5 rounded-full text-xs font-medium whitespace-nowrap transition-all cursor-pointer border ${
+                className={`px-2.5 2xl:px-3.5 py-1.5 rounded-full text-xs font-medium whitespace-nowrap transition-all cursor-pointer border ${
                   active
                     ? isLightHeader
                       ? 'bg-sky-50 border-sky-400 text-sky-700 shadow-xs'
@@ -137,9 +138,9 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
         </nav>
 
         {/* Right: Active EA Context + Primary CTA */}
-        <div className="flex items-center gap-3 shrink-0">
+        <div className="flex items-center gap-2.5 shrink-0">
           <div
-            className={`hidden md:flex items-center gap-2 text-xs px-3 py-1.5 rounded-full border max-w-[300px] ${
+            className={`hidden md:flex items-center gap-2 text-xs px-2.5 2xl:px-3 py-1.5 rounded-full border max-w-[185px] 2xl:max-w-[270px] ${
               isLightHeader
                 ? 'bg-slate-50 border-slate-200 text-slate-600'
                 : 'bg-[#081525]/80 border-white/10 text-slate-300'

@@ -1,6 +1,7 @@
 import {
   Bar,
   DatasetInfo,
+  MissingPeriodGap,
   TickQualityStatus,
   TickRecord,
   Timeframe,
@@ -43,18 +44,29 @@ export interface TickValidationSummary {
   duplicatesRemoved: number;
   badQuotesRemoved: number;
   gapsDetected: number;
+  missingPeriods: MissingPeriodGap[];
+  firstTimestampUtc: number | null;
+  lastTimestampUtc: number | null;
+  spreadMinPrice: number;
+  spreadMaxPrice: number;
+  spreadAvgPrice: number;
+  isIncomplete: boolean;
   qualityScore: number;
 }
 
 export function validateAndNormalizeTicks(
   rawTicks: Omit<TickRecord, 'qualityStatus'>[],
-  expectedMaxGapMs = 10 * 60_000
+  expectedMaxGapMs = 15 * 60_000
 ): TickValidationSummary {
   const sorted = [...rawTicks].sort((a, b) => a.timestampUtc - b.timestampUtc);
   const cleaned: TickRecord[] = [];
+  const missingPeriods: MissingPeriodGap[] = [];
   let duplicatesRemoved = 0;
   let badQuotesRemoved = 0;
   let gapsDetected = 0;
+  let spreadMinPrice = Infinity;
+  let spreadMaxPrice = 0;
+  let spreadSum = 0;
 
   let prevTs = -1;
   let prevBid = -1;
@@ -82,7 +94,17 @@ export function validateAndNormalizeTicks(
     if (prevTs > 0 && t.timestampUtc - prevTs > expectedMaxGapMs) {
       gapsDetected++;
       status = 'gap_detected';
+      missingPeriods.push({
+        fromUtc: prevTs,
+        toUtc: t.timestampUtc,
+        durationMinutes: Number(((t.timestampUtc - prevTs) / 60_000).toFixed(1)),
+      });
     }
+
+    const spread = Math.max(0, t.ask - t.bid);
+    if (spread < spreadMinPrice) spreadMinPrice = spread;
+    if (spread > spreadMaxPrice) spreadMaxPrice = spread;
+    spreadSum += spread;
 
     cleaned.push({
       ...t,
@@ -99,8 +121,11 @@ export function validateAndNormalizeTicks(
   const issueCount = duplicatesRemoved + badQuotesRemoved + gapsDetected;
   const qualityScore =
     totalInput === 0
-      ? 100
-      : Math.max(0, Math.min(100, Number((((totalInput - issueCount) / totalInput) * 100).toFixed(2))));
+      ? 0
+      : Math.max(
+          0,
+          Math.min(100, Number((((totalInput - issueCount) / totalInput) * 100).toFixed(2)))
+        );
 
   return {
     ticks: cleaned,
@@ -109,6 +134,13 @@ export function validateAndNormalizeTicks(
     duplicatesRemoved,
     badQuotesRemoved,
     gapsDetected,
+    missingPeriods,
+    firstTimestampUtc: cleaned.length > 0 ? cleaned[0].timestampUtc : null,
+    lastTimestampUtc: cleaned.length > 0 ? cleaned[cleaned.length - 1].timestampUtc : null,
+    spreadMinPrice: Number.isFinite(spreadMinPrice) ? spreadMinPrice : 0,
+    spreadMaxPrice,
+    spreadAvgPrice: validCount > 0 ? spreadSum / validCount : 0,
+    isIncomplete: validCount === 0 || gapsDetected > 0,
     qualityScore,
   };
 }
@@ -182,6 +214,11 @@ export function aggregateTicksToBars(
   return bars;
 }
 
+/**
+ * Generates deterministic SYNTHETIC price series for software development &
+ * unit-testing ONLY. Explicitly tagged as SYNTHETIC_SIMULATOR — never
+ * attributed to real brokers or presented as historical market evidence.
+ */
 export function generateHistoricalTicks(
   dataset: DatasetInfo,
   dateFrom: string,
@@ -193,21 +230,19 @@ export function generateHistoricalTicks(
   const safeStart = Number.isFinite(startMs) ? startMs : Date.parse('2026-09-01T00:00:00.000Z');
   const safeEnd = Number.isFinite(endMs) && endMs > safeStart ? endMs : safeStart + 14 * 86_400_000;
 
-  // Cover 100% of the user-defined dateFrom..dateTo horizon evenly while keeping memory & browser speed bounded
   const spanMs = Math.max(86_400_000, safeEnd - safeStart);
   const totalHours = Math.max(24, spanMs / 3_600_000);
   const desiredCount = Math.max(800, Math.floor(totalHours * ticksPerBarEstimate));
   const count = Math.min(35_000, desiredCount);
   const stepMs = Math.max(1_000, Math.floor(spanMs / Math.max(1, count - 1)));
 
-  const rng = mulberry32(hashString(`${dataset.symbol}:${dataset.provider}:${dateFrom}`));
+  const rng = mulberry32(hashString(`${dataset.symbol}:SYNTHETIC:${dateFrom}`));
   const ticks: TickRecord[] = [];
 
   let price = dataset.basePrice;
   const vol = dataset.volatility;
   const baseSpread = dataset.avgSpreadPips * dataset.pipSize;
 
-  // Multi-regime drift cycles so trend, breakout, and mean-reversion strategies produce realistic trades
   let regimeDrift = 0;
   for (let i = 0; i < count; i++) {
     if (i % 140 === 0) {
@@ -215,7 +250,6 @@ export function generateHistoricalTicks(
       regimeDrift = cycle * vol * 0.32;
     }
 
-    // Box-Muller normal shock
     const u1 = Math.max(1e-7, rng());
     const u2 = rng();
     const z = Math.sqrt(-2.0 * Math.log(u1)) * Math.cos(2.0 * Math.PI * u2);
@@ -224,7 +258,7 @@ export function generateHistoricalTicks(
     price = Math.max(dataset.pipSize * 10, price + shock);
 
     const spreadJitter = baseSpread * (0.75 + rng() * 0.65);
-    const decimals = dataset.pipSize < 0.001 ? 5 : dataset.pipSize < 0.1 ? 2 : 2;
+    const decimals = dataset.pipSize < 0.001 ? 5 : 2;
     const bid = Number(price.toFixed(decimals));
     const ask = Number((bid + spreadJitter).toFixed(decimals));
 
@@ -235,8 +269,8 @@ export function generateHistoricalTicks(
       ask,
       last: bid,
       volume: Number((0.5 + rng() * 14.5).toFixed(2)),
-      flags: i % 4 === 0 ? 'BID_ASK_LAST' : 'BID_ASK',
-      source: dataset.provider,
+      flags: 'SYNTHETIC_BID_ASK',
+      source: 'MEVO Synthetic Test Simulator (Non-Historical)',
       qualityStatus: 'valid',
     });
   }
@@ -253,7 +287,6 @@ export function synthesizeTicksFromBars(
   const ticks: TickRecord[] = [];
   const decimals = spreadValue < 0.001 ? 5 : 2;
   for (const bar of bars) {
-    // 4-point intrabar path preserving exact OHLC extremes: Open -> (Low or High) -> (High or Low) -> Close
     const bullFirst = bar.close >= bar.open;
     const path = bullFirst
       ? [bar.open, bar.low, bar.high, bar.close]
@@ -291,7 +324,7 @@ export function parseCsvTicks(
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    if (i === 0 && /[a-zA-Z]/.test(line.split(',')[0])) {
+    if (i === 0 && /[a-zA-Z]/.test(line.split(/[,;\t]/)[0])) {
       continue; // Header row
     }
     const parts = line.split(/[,;\t]/).map((p) => p.trim());
@@ -316,7 +349,7 @@ export function parseCsvTicks(
       ask,
       last: Number.isFinite(last) ? last : bid,
       volume: Number.isFinite(volume) ? volume : 1.0,
-      flags: 'CSV_IMPORT',
+      flags: 'CSV_UPLOADED_BID_ASK',
       source: provider,
     });
   }

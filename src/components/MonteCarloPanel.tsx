@@ -4,7 +4,7 @@ import { MonteCarloMode, MonteCarloResult, TradeRecord } from '../types/quant';
 import { runMonteCarloSimulation } from '../engine/monteCarlo';
 
 interface MonteCarloPanelProps {
-  trades: Pick<TradeRecord, 'netPnl'>[];
+  trades: Pick<TradeRecord, 'netPnl' | 'spreadCost' | 'slippageCost'>[];
   initialCapital: number;
   title?: string;
   subtitle?: string;
@@ -13,18 +13,38 @@ interface MonteCarloPanelProps {
 const MODE_LABELS: { value: MonteCarloMode; label: string; hint: string }[] = [
   {
     value: 'bootstrap',
-    label: 'Bootstrap Resample',
+    label: 'Bootstrap Resample (IID)',
     hint: 'Resamples trades with replacement to test profit stability & tail intervals.',
   },
   {
+    value: 'block_bootstrap',
+    label: 'Block Bootstrap (Serial Clusters)',
+    hint: 'Circular fixed-length block resampling preserving multi-trade streak clustering.',
+  },
+  {
+    value: 'stationary_bootstrap',
+    label: 'Stationary Bootstrap (Politis-Romano)',
+    hint: 'Random geometric block lengths capturing variable win/loss cluster durations.',
+  },
+  {
     value: 'permutation',
-    label: 'Order Permutation',
+    label: 'Order Permutation (Exact Sequence)',
     hint: 'Shuffles exact realized trade order to expose sequence drawdown clusters.',
   },
   {
     value: 'execution_stress',
-    label: 'Execution Stress',
-    hint: 'Injects spread/slippage shocks and missed fills across randomized paths.',
+    label: 'Execution Stress (Spread/Slip/Skips)',
+    hint: 'Injects spread multipliers, slippage shocks, and missed fills across paths.',
+  },
+  {
+    value: 'parameter_uncertainty',
+    label: 'Parameter Uncertainty (Edge Perturbation)',
+    hint: 'Degrades and perturbs trade expectancy to stress parameter sensitivity.',
+  },
+  {
+    value: 'regime_stress',
+    label: 'Regime Stress (Adverse Tail Weighting)',
+    hint: 'Overweights losing and volatile trades to stress adverse market regimes.',
   },
 ];
 
@@ -173,7 +193,7 @@ export const MonteCarloPanel: React.FC<MonteCarloPanelProps> = ({
       className="card-white-bento rounded-2xl overflow-hidden"
     >
       {/* Dark Spotlight Header */}
-      <div className="bg-[#0F233C] px-5 py-4 text-white flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+      <div className="bg-[#0F233C] px-5 py-4 text-white flex flex-col xl:flex-row xl:items-center justify-between gap-3">
         <div className="space-y-0.5">
           <div className="flex flex-wrap items-center gap-2">
             <Activity className="w-4 h-4 text-cyan-300 shrink-0" />
@@ -188,28 +208,24 @@ export const MonteCarloPanel: React.FC<MonteCarloPanelProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 text-xs">
-          <div className="inline-flex items-center p-0.5 bg-[#081627] border border-cyan-400/20 rounded-full">
+          <select
+            aria-label="Monte Carlo simulation mode"
+            value={mode}
+            onChange={(e) => setMode(e.target.value as MonteCarloMode)}
+            className="bg-[#081627] border border-cyan-400/30 rounded-full px-3 py-1.5 text-xs font-medium text-cyan-200 cursor-pointer"
+          >
             {MODE_LABELS.map((m) => (
-              <button
-                key={m.value}
-                type="button"
-                onClick={() => setMode(m.value)}
-                className={`px-2.5 py-1 rounded-full transition-colors cursor-pointer whitespace-nowrap ${
-                  mode === m.value
-                    ? 'bg-gradient-to-r from-teal-300 to-cyan-400 text-[#051220] font-semibold'
-                    : 'text-slate-300 hover:text-white'
-                }`}
-              >
+              <option key={m.value} value={m.value}>
                 {m.label}
-              </button>
+              </option>
             ))}
-          </div>
+          </select>
 
           <select
             aria-label="Monte Carlo iterations"
             value={iterations}
             onChange={(e) => setIterations(Number(e.target.value))}
-            className="bg-[#081627] border border-cyan-400/25 rounded-full px-2.5 py-1 text-xs font-mono text-cyan-200 cursor-pointer"
+            className="bg-[#081627] border border-cyan-400/25 rounded-full px-2.5 py-1.5 text-xs font-mono text-cyan-200 cursor-pointer"
           >
             {ITERATION_CHOICES.map((it) => (
               <option key={it} value={it}>
@@ -222,11 +238,11 @@ export const MonteCarloPanel: React.FC<MonteCarloPanelProps> = ({
             aria-label="Monte Carlo ruin drawdown threshold"
             value={ruinThresholdPct}
             onChange={(e) => setRuinThresholdPct(Number(e.target.value))}
-            className="bg-[#081627] border border-cyan-400/25 rounded-full px-2.5 py-1 text-xs font-mono text-slate-200 cursor-pointer"
+            className="bg-[#081627] border border-cyan-400/25 rounded-full px-2.5 py-1.5 text-xs font-mono text-slate-200 cursor-pointer"
           >
             {RUIN_CHOICES.map((r) => (
               <option key={r} value={r}>
-                Ruin ≥ {r}% DD
+                DD Breach ≥ {r}%
               </option>
             ))}
           </select>
@@ -234,7 +250,7 @@ export const MonteCarloPanel: React.FC<MonteCarloPanelProps> = ({
           <button
             type="button"
             onClick={() => setSeedNonce((s) => s + 1)}
-            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-white/10 hover:bg-white/20 text-white border border-white/15 cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-white/10 hover:bg-white/20 text-white border border-white/15 cursor-pointer"
           >
             <RefreshCw className="w-3 h-3" />
             <span>Resample</span>
@@ -317,21 +333,21 @@ export const MonteCarloPanel: React.FC<MonteCarloPanelProps> = ({
             <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
               <div className="text-[11px] font-medium text-slate-500 flex items-center gap-1">
                 <ShieldAlert className="w-3.5 h-3.5 text-amber-600" />
-                <span>Risk of Ruin (≥{ruinThresholdPct}% DD)</span>
+                <span>DD Breach (≥{ruinThresholdPct}% DD)</span>
               </div>
               <div
                 className={`text-base font-bold font-mono tabular-nums mt-1 ${
-                  mcResult.riskOfRuinPct <= 2
+                  mcResult.drawdownBreachProbabilityPct <= 2
                     ? 'text-emerald-700'
-                    : mcResult.riskOfRuinPct <= 10
+                    : mcResult.drawdownBreachProbabilityPct <= 10
                       ? 'text-amber-600'
                       : 'text-rose-600'
                 }`}
               >
-                {mcResult.riskOfRuinPct.toFixed(1)}%
+                {mcResult.drawdownBreachProbabilityPct.toFixed(1)}%
               </div>
               <div className="text-[11px] text-slate-500 font-mono tabular-nums mt-0.5">
-                Worst DD: -{mcResult.worstMaxDrawdownPct.toFixed(2)}%
+                Actual Ruin (≤10% Cap): {mcResult.actualRuinProbabilityPct.toFixed(1)}%
               </div>
             </div>
           </div>
@@ -463,7 +479,7 @@ export const MonteCarloPanel: React.FC<MonteCarloPanelProps> = ({
                   Simulated Net Profit Distribution
                 </h4>
                 <p className="text-[11px] text-slate-500 mt-0.5">
-                  Spread across {mcResult.iterations.toLocaleString()} Monte Carlo outcomes
+                  Spread across {mcResult.iterations.toLocaleString()} Monte Carlo outcomes · Worst DD -{mcResult.worstMaxDrawdownPct.toFixed(2)}%
                 </p>
               </div>
 
@@ -497,6 +513,26 @@ export const MonteCarloPanel: React.FC<MonteCarloPanelProps> = ({
                 <span>Mean: {mcResult.meanNetProfit >= 0 ? '+' : '-'}${Math.abs(Math.round(mcResult.meanNetProfit))}</span>
                 <span>Max: +${Math.round(mcResult.maxNetProfit)}</span>
               </div>
+            </div>
+          </div>
+
+          {/* Assumptions & Non-Predictive Limitations */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded-xl p-3.5">
+            <div className="space-y-1">
+              <div className="font-bold text-slate-800">Simulation Assumptions</div>
+              <ul className="space-y-0.5 list-disc list-inside">
+                {mcResult.assumptions.map((a, idx) => (
+                  <li key={idx}>{a}</li>
+                ))}
+              </ul>
+            </div>
+            <div className="space-y-1">
+              <div className="font-bold text-slate-800">Statistical Limitations</div>
+              <ul className="space-y-0.5 list-disc list-inside">
+                {mcResult.limitations.map((l, idx) => (
+                  <li key={idx}>{l}</li>
+                ))}
+              </ul>
             </div>
           </div>
         </div>

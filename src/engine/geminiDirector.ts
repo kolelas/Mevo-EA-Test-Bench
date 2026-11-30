@@ -152,6 +152,7 @@ export function normalizeGeminiPlanResponse(
 
   return {
     model,
+    hypothesisStatus: 'research_hypothesis_untested',
     strategyDiagnosis: String(
       raw.strategyDiagnosis || 'Parameter space structured strictly from active EA inputs.'
     ).trim(),

@@ -15,7 +15,14 @@ export type OptimizationAlgorithm =
   | 'slow_complete'
   | 'disabled';
 
-export type MonteCarloMode = 'bootstrap' | 'permutation' | 'execution_stress';
+export type MonteCarloMode =
+  | 'bootstrap'
+  | 'block_bootstrap'
+  | 'stationary_bootstrap'
+  | 'permutation'
+  | 'execution_stress'
+  | 'parameter_uncertainty'
+  | 'regime_stress';
 
 export type OptimizationCriterion =
   | 'profit_to_drawdown_max'
@@ -31,6 +38,26 @@ export type Timeframe = 'M1' | 'M5' | 'M15' | 'M30' | 'H1' | 'H4' | 'D1';
 
 export type TickQualityStatus = 'valid' | 'duplicate_skipped' | 'bad_quote' | 'gap_detected';
 
+export type DatasetProvenanceType = 'synthetic' | 'downloaded' | 'uploaded';
+
+export interface MissingPeriodGap {
+  fromUtc: number;
+  toUtc: number;
+  durationMinutes: number;
+}
+
+export interface InstrumentSpec {
+  contractSize: number;
+  tickSize: number;
+  tickValue: number;
+  pipSize: number;
+  marginLeverage: number;
+  stopOutLevelPct: number;
+  swapLongPerLot: number;
+  swapShortPerLot: number;
+  accountCurrency: string;
+}
+
 export interface TickRecord {
   timestampUtc: number; // Unix ms UTC
   symbol: string;
@@ -39,7 +66,7 @@ export interface TickRecord {
   last?: number;
   volume: number;
   flags: string; // e.g. 'BID_ASK', 'TRADE', 'SYNC'
-  source: string; // Broker / provider provenance
+  source: string; // Single provenance label
   qualityStatus: TickQualityStatus;
 }
 
@@ -75,6 +102,18 @@ export interface StrategyDiagnostic {
   message: string;
 }
 
+export interface PineUnsupportedFeature {
+  line: number;
+  feature: string;
+  reason: string;
+}
+
+export interface PineCompatibilityReport {
+  supported: boolean;
+  detectedConstructs: string[];
+  unsupportedConstructs: PineUnsupportedFeature[];
+}
+
 export interface StrategyDefinition {
   id: string;
   name: string;
@@ -86,6 +125,7 @@ export interface StrategyDefinition {
   compiledValid: boolean;
   diagnostics: StrategyDiagnostic[];
   usesDll?: boolean;
+  pineCompatibility?: PineCompatibilityReport;
 }
 
 export interface TradeRecord {
@@ -102,11 +142,16 @@ export interface TradeRecord {
   commission: number;
   slippageCost: number;
   spreadCost: number;
+  swapCost?: number;
   netPnl: number;
   returnPct: number;
   holdingBars: number;
   holdingMinutes: number;
-  exitReason: 'signal' | 'stop_loss' | 'take_profit' | 'end_of_test';
+  maeUsd?: number;
+  mfeUsd?: number;
+  maePct?: number;
+  mfePct?: number;
+  exitReason: 'signal' | 'stop_loss' | 'take_profit' | 'stop_out' | 'end_of_test';
   entryBarIndex: number;
   exitBarIndex: number;
   comment: string;
@@ -128,6 +173,13 @@ export interface IndicatorSeries {
   values: (number | null)[];
 }
 
+export type ExecutionBackendMode =
+  | 'pine_deterministic'
+  | 'pine_unsupported'
+  | 'mt5_terminal'
+  | 'mt5_not_performed'
+  | 'ts_research_approximation';
+
 export interface BacktestConfig {
   strategyId: string;
   strategyName: string;
@@ -144,6 +196,7 @@ export interface BacktestConfig {
   slippagePips: number;
   simulationMode: SimulationMode;
   modellingMode?: ModellingMode;
+  allowApproximateMt5Research?: boolean; // Must be explicitly opted-in; never silent
   params: Record<string, StrategyParamValue>;
 }
 
@@ -162,6 +215,40 @@ export interface MonthlyReturn {
   returnPct: number;
 }
 
+export interface WalkForwardFoldResult {
+  foldIndex: number;
+  trainFrom: string;
+  trainTo: string;
+  testFrom: string;
+  testTo: string;
+  trainBars: number;
+  testBars: number;
+  selectedParams: Record<string, StrategyParamValue>;
+  trainNetProfit: number;
+  trainSharpe: number;
+  testTrades: number;
+  testNetProfit: number;
+  testSharpe: number;
+  testMaxDrawdownPct: number;
+}
+
+export interface WalkForwardReport {
+  mode: 'anchored' | 'rolling';
+  folds: WalkForwardFoldResult[];
+  holdoutFrom: string;
+  holdoutTo: string;
+  holdoutTrades: number;
+  holdoutNetProfit: number;
+  holdoutSharpe: number;
+  combinedOosTrades: number;
+  combinedOosNetProfit: number;
+  combinedOosSharpe: number;
+  combinedOosMaxDrawdownPct: number;
+  parameterStabilityScore: number;
+  zeroLeakageVerified: boolean;
+  methodologyNote: string;
+}
+
 export interface WalkForwardSummary {
   inSampleTrades: number;
   inSampleNetProfit: number;
@@ -172,6 +259,76 @@ export interface WalkForwardSummary {
   lookAheadWarning: boolean;
   repaintingRisk: 'low' | 'moderate' | 'high';
   notes: string[];
+}
+
+export type MarketRegimeLabel =
+  | 'trending_low_vol'
+  | 'trending_high_vol'
+  | 'ranging_low_vol'
+  | 'ranging_high_vol';
+
+export interface RegimeBreakdownRow {
+  regime: MarketRegimeLabel;
+  label: string;
+  barCount: number;
+  barSharePct: number;
+  trades: number;
+  winRate: number;
+  netProfit: number;
+  profitFactor: number;
+}
+
+export interface MarketRegimeAnalysis {
+  dominantRegime: MarketRegimeLabel;
+  hurstExponent: number;
+  avgAdx: number;
+  avgAtrPct: number;
+  volatilityClusteringScore: number;
+  breakdowns: RegimeBreakdownRow[];
+  disclaimer: string;
+}
+
+export interface GridExposureMetrics {
+  isGridOrMartingale: boolean;
+  maxBasketLayers: number;
+  maxOpenLots: number;
+  maxMarginUsedUsd: number;
+  maxMarginUtilizationPct: number;
+  stopOutEvents: number;
+  adverseMoveToStopOutPips: number | null;
+  safetyWarning: string;
+}
+
+export interface AdvancedQuantStats {
+  barReturnMeanPct: number;
+  barReturnMedianPct: number;
+  barReturnStdDevPct: number;
+  barReturnVariance: number;
+  skewness: number;
+  excessKurtosis: number;
+  ci95MeanLowerPct: number;
+  ci95MeanUpperPct: number;
+  tStatistic: number;
+  pValueApprox: number;
+  sharpeBarAnnualized: number;
+  sortinoBarAnnualized: number;
+  calmarRatio: number;
+  recoveryFactor: number;
+  ulcerIndex: number;
+  returnConsistencyR2: number;
+  tradeAutocorrelationLag1: number;
+  outlierRemovedNetProfit: number;
+  outlierRemovedProfitFactor: number;
+  avgMaeUsd: number;
+  avgMfeUsd: number;
+  maxMaeUsd: number;
+  maxMfeUsd: number;
+  bayesianWinRateMeanPct: number;
+  bayesianWinRateCi95: [number, number];
+  deflatedSharpeRatio: number;
+  pboEstimatePct: number | null;
+  sampleSizeAdequacy: 'insufficient' | 'marginal' | 'adequate';
+  methodologyNotes: string[];
 }
 
 export interface BacktestAnalytics {
@@ -201,8 +358,12 @@ export interface BacktestAnalytics {
   totalCommission: number;
   totalSlippage: number;
   totalSpreadCost: number;
+  totalSwapCost: number;
   monthlyReturns: MonthlyReturn[];
   walkForward: WalkForwardSummary;
+  advancedStats?: AdvancedQuantStats;
+  regimeAnalysis?: MarketRegimeAnalysis;
+  gridExposure?: GridExposureMetrics;
 }
 
 export interface BacktestLogEntry {
@@ -216,12 +377,18 @@ export interface BacktestResult {
   createdAt: string;
   config: BacktestConfig;
   engineVersion: string;
+  executionBackend: ExecutionBackendMode;
+  executed: boolean;
+  nonExecutionReason?: string;
+  provenanceType: DatasetProvenanceType;
+  isSyntheticData: boolean;
   dataQuality: {
     provider: string;
     totalTicksProcessed: number;
     validTicksPct: number;
     gapsDetected: number;
     duplicatesRemoved: number;
+    isIncomplete: boolean;
   };
   bars: Bar[];
   trades: TradeRecord[];
@@ -236,6 +403,9 @@ export interface DatasetInfo {
   symbol: string;
   name: string;
   assetClass: 'Forex' | 'Commodities' | 'Crypto' | 'Indices';
+  provenanceType: DatasetProvenanceType;
+  isSynthetic: boolean;
+  isIncomplete: boolean;
   provider: string;
   licenseNote: string;
   tickCount: number;
@@ -244,11 +414,15 @@ export interface DatasetInfo {
   qualityScore: number;
   gapsDetected: number;
   duplicatesRemoved: number;
+  missingPeriods?: MissingPeriodGap[];
   avgSpreadPips: number;
+  spreadMinPips?: number;
+  spreadMaxPips?: number;
   pipSize: number;
   contractSize: number;
   basePrice: number;
   volatility: number;
+  instrumentSpec: InstrumentSpec;
   isLiveSynced?: boolean;
 }
 
@@ -283,6 +457,8 @@ export interface OptimisationRun {
   profitFactor: number;
   winRate: number;
   sharpeRatio: number;
+  deflatedSharpeRatio?: number;
+  neighborhoodStability?: number;
   recoveryFactor: number;
   expectedPayoff: number;
   complexScore: number;
@@ -290,6 +466,7 @@ export interface OptimisationRun {
   totalTrades: number;
   winningTrades: number;
   bestTradePnl: number;
+  isOverfitWarning?: boolean;
 }
 
 export interface OptimisationSearchOptions {
@@ -315,6 +492,7 @@ export interface OptimisationSearchSummary {
   profitableCount: number;
   stoppedEarly: boolean;
   foundProfitable: boolean;
+  pboEstimatePct?: number | null;
   elapsedMs: number;
 }
 
@@ -330,6 +508,7 @@ export interface GeminiAxisDirective {
 
 export interface GeminiCombinationPlan {
   model: string;
+  hypothesisStatus: 'research_hypothesis_untested' | 'deterministically_tested';
   strategyDiagnosis: string;
   rationale: string;
   axisDirectives: GeminiAxisDirective[];
@@ -346,6 +525,9 @@ export interface MonteCarloSimulationOptions {
   ruinThresholdPct?: number;
   stressNoisePct?: number;
   skipProbabilityPct?: number;
+  blockLength?: number;
+  spreadMultiplier?: number;
+  slippageShockPips?: number;
   seed?: number;
 }
 
@@ -386,13 +568,91 @@ export interface MonteCarloResult {
   p99MaxDrawdownPct: number;
   worstMaxDrawdownPct: number;
   profitProbabilityPct: number;
+  lossProbabilityPct: number;
+  drawdownBreachProbabilityPct: number;
+  actualRuinProbabilityPct: number;
   riskOfRuinPct: number;
   medianReturnToDdRatio: number;
   percentileBands: MonteCarloPercentilePoint[];
   sampledPaths: number[][];
   profitHistogram: MonteCarloHistogramBin[];
   drawdownHistogram: MonteCarloHistogramBin[];
+  assumptions: string[];
+  limitations: string[];
   elapsedMs: number;
+}
+
+export interface Mt5TerminalStatus {
+  available: boolean;
+  platform: string;
+  terminalPath: string | null;
+  metaEditorPath: string | null;
+  terminalVersion: string | null;
+  reason: string;
+}
+
+export interface Mt5ExecutionResponse {
+  status: 'executed' | 'not_performed' | 'failed';
+  reason: string;
+  terminalVersion: string | null;
+  brokerServer: string | null;
+  eaSha256: string;
+  setSha256: string;
+  verifiedParity: boolean;
+  trades: TradeRecord[];
+  summary: Record<string, string>;
+}
+
+export type SupervisorVerdictCode =
+  | 'APPROVE'
+  | 'REQUEST_CHANGES'
+  | 'BLOCKED'
+  | 'INSUFFICIENT_EVIDENCE';
+
+export type SupervisorSeverity = 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW';
+
+export interface SupervisorFinding {
+  id: string;
+  severity: SupervisorSeverity;
+  file: string;
+  lines: string;
+  description: string;
+  whyItMatters: string;
+  reproductionSteps: string;
+  recommendedCorrection: string;
+  requiredVerificationTest: string;
+  resolved?: boolean;
+}
+
+export interface SupervisorVerdict {
+  packageId: string;
+  mode: 'manual_chatgpt_free' | 'openai_api';
+  isAutomaticallySupervised: boolean;
+  model: string;
+  verdict: SupervisorVerdictCode;
+  summary: string;
+  findings: SupervisorFinding[];
+  reviewedAt: string;
+  tokenUsage?: {
+    promptTokens: number;
+    completionTokens: number;
+    totalTokens: number;
+  };
+  estimatedCostUsd?: number;
+}
+
+export interface SupervisorReviewPackage {
+  packageId: string;
+  createdAt: string;
+  phase: string;
+  taskAndAcceptanceCriteria: string;
+  changedFiles: string[];
+  relevantFiles: { path: string; excerpt: string }[];
+  codeDiffs: string;
+  testCommandsAndOutput: string;
+  quantitativeFormulas: string[];
+  knownLimitationsAndDefects: string[];
+  questionsForSupervisor: string[];
 }
 
 export type AppSection =
@@ -402,4 +662,5 @@ export type AppSection =
   | 'market-data'
   | 'optimisation'
   | 'analytics'
+  | 'supervisor'
   | 'roadmap';
