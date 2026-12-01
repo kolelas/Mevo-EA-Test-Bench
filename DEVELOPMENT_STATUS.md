@@ -1,65 +1,71 @@
-# MEVO QUANT LAB — DEVELOPMENT & DUAL-AI SUPERVISION STATUS
+# MEVO QUANT LAB — CLOUD-FIRST REMEDIATION & INTEGRATION STATUS
 
 **Primary Builder:** Gemini  
 **Independent Supervisor:** ChatGPT (Mode A: Manual Review Package / Mode B: OpenAI API Adapter)  
 **Quantitative Authority:** Agent 6 — Quantitative Researcher  
-**Last Updated:** 2026-11-30  
+**Runtime Environment:** Hosted Cloud Web Container (Linux) — Local Windows 10 MT5 PC Not Connected  
+**Last Updated:** 2026-12-01  
 
 ---
 
-## PHASE 1 — Repository & Architecture Audit
-- **Status:** `VERIFIED`
-- **Files Audited:** `src/types/quant.ts`, `src/engine/presets.ts`, `src/engine/marketData.ts`, `src/engine/mt5Bridge.ts`, `src/engine/pineRuntime.ts`, `src/engine/backtestEngine.ts`, `src/engine/monteCarlo.ts`, `server.ts`, `src/App.tsx`, `src/components/MarketDataView.tsx`, `src/components/AnalyticsView.tsx`, `src/components/WorkspaceView.tsx`.
-- **Audit Findings Logged for Remediation:** All 7 findings identified in Phase 1 have been addressed across Phases 2–9 below.
-- **Supervisor Verdict:** `READY_FOR_INDEPENDENT_CHATGPT_REVIEW` (Mode A `.md`/`.json` Review Package generator live in Supervisor tab).
+## A. VERIFIED WORKING NOW (HOSTED CLOUD)
+
+These capabilities execute deterministically inside the hosted cloud workspace with zero local Windows agent or paid external supervisor keys required:
+
+1. **Deterministic Strategy Backtesting (`src/engine/backtestEngine.ts`, `src/engine/pineRuntime.ts`, `src/engine/executionModel.ts`)**
+   - Deterministic Pine Script v5 subset verification (`auditPineCompatibility()`) with explicit `pine_unsupported` rejection rather than silent fallback.
+   - Full MQL5 EA input extraction (`mql5Parser.ts`), `tester.ini` generation, and optional user-opted-in `ts_research_approximation` research runs (never disguised as native MT5 execution).
+   - Realistic FX/Metals/Crypto/Index contract sizing (`USDJPY` pip/margin math, overnight rollover swaps with Wednesday 3x multiplier, discontinuous bar-open SL/TP gap fills, Bid/Ask spread accounting, and forced `stop_out` liquidation).
+
+2. **Historical Market Data Provenance & Audit (`src/engine/marketData.ts`, `src/engine/presets.ts`, `src/components/MarketDataView.tsx`)**
+   - Strict separation between `synthetic` sandbox presets, `downloaded` OHLC-derived Spot bars (Binance Spot public Klines for `BTCUSDT`/`ETHUSDT`), and `uploaded` authentic broker Bid/Ask CSV feeds.
+   - Cross-instrument proxy rejection (`EURUSD` / `XAUUSD` live-sync rejected cleanly with HTTP `400` rather than substituting `EURUSDT` / `PAXGUSDT`).
+   - Gap detection, duplicate filtering, spread min/avg/max computation, and 5 MB CSV upload guards.
+
+3. **Agent 6 Quantitative Statistics & Causal Regimes (`src/engine/statistics.ts`, `src/engine/regimes.ts`, `src/components/AnalyticsView.tsx`)**
+   - Equally spaced bar-level Sharpe, Sortino, Calmar, Ulcer Index, skewness, excess kurtosis, IID and Newey-West HAC t-statistics/p-values, Bayesian Beta win-rate CI, and Bailey & López de Prado Deflated Sharpe Ratio (DSR) with disclosed variance provenance (`single_run`, `empirical_trials`, `fallback_disclosed`).
+   - True multi-partition CSCV PBO across symmetric combinatorial splits, explicitly separated Descriptive Historical vs Validated out-of-sample notes, and strictly causal prior-only expanding ATR% / ADX(14) regime classification.
+
+4. **7-Mode Monte Carlo & Chronological Walk-Forward (`src/engine/monteCarlo.ts`, `src/engine/walkForward.ts`, `src/components/MonteCarloPanel.tsx`)**
+   - Seeded deterministic `bootstrap`, `block_bootstrap`, `stationary_bootstrap`, `permutation`, `execution_stress`, `parameter_uncertainty` (edge perturbation), and `regime_stress` (causal regime weighting) modes, explicitly separating drawdown breach probability from actual account ruin (`<= 10%` equity).
+   - Chronological rolling/anchored Walk-Forward Optimization (`trainEndTs < testStartTs` verified) with causal indicator warmup bars, untouched holdout slice, and `INSUFFICIENT_DATA` guardrails.
+
+5. **Multi-Thousand Sweep Optimisation & Gemini Combination Director (`src/components/OptimisationView.tsx`, `server.ts`)**
+   - Deduplicated seeded parameter grid sweeps up to thousands of runs with DSR & CSCV PBO overfitting checks.
+   - Server-proxied Gemini combination suggestions labeled `Research Hypothesis (Untested Until Swept)` until executed.
+
+6. **MT5 HTML Report Import & Reconciled Deal Verification (`src/engine/mt5Adapter.ts`, `server.ts`)**
+   - `POST /api/mt5/parse-report` parses real exported MetaTrader 5 Strategy Tester HTML reports, pairs `in` + `out` deals by position ID, reconciles commission/swap/profit, and rejects orphan or incomplete reports cleanly.
+
+7. **Mode A ChatGPT Independent Supervision (`src/engine/supervisor.ts`, `src/components/SupervisorView.tsx`)**
+   - Real `/api/supervisor/git-context` inspection (truthfully reports `UNAVAILABLE` when `.git` is absent in hosted runtime).
+   - Cryptographic SHA-256 / package-hash & commit binding on imported ChatGPT verdicts (`MATCHED` / `MISMATCH` / `UNBOUND`), strips untrusted `resolved: true` claims on import, and auto-blocks `APPROVE` when any `CRITICAL`/`HIGH` finding remains open.
+
+8. **Persistence & Security Guards (`server.ts`, `src/engine/storage.ts`)**
+   - Local `.data/` persistence for strategy library & backtest ledger, 512 KB JSON / 5 MB CSV payload guards (`HTTP 413`), `#import "*.dll"` sandbox rejection, and `X-Confirm-Destructive: true` check on ledger deletion.
 
 ---
 
-## PHASE 2 — Historical Market Data Integrity
-- **Status:** `VERIFIED`
-- **Implemented Files:** `src/types/quant.ts`, `src/engine/presets.ts`, `src/engine/marketData.ts`, `server.ts`, `src/components/MarketDataView.tsx`, `src/components/DashboardView.tsx`, `src/App.tsx`
-- **Verified Outcomes:** Separated `synthetic`, `downloaded`, and `uploaded` datasets; stripped all unsupported Dukascopy/LMAX/IC Markets claims and fabricated multi-million tick counts from synthetic presets; disabled `EURUSDT`->`EURUSD` & `PAXGUSDT`->`XAUUSD` cross-instrument substitutions in `/api/market/live-klines` (returns HTTP 400 with explicit explanation); added spread min/avg/max pips and `missingPeriods` gap inspection.
+## B. PREPARED INTEGRATION CONTRACTS (NOT CONNECTED / NOT CONFIGURED)
 
-## PHASE 3 — Genuine MT5 Strategy Tester Integration
-- **Status:** `VERIFIED`
-- **Implemented Files:** `src/engine/mt5Bridge.ts`, `src/engine/mt5Adapter.ts`, `server.ts`, `src/components/WorkspaceView.tsx`, `src/App.tsx`
-- **Verified Outcomes:** Implemented `GET /api/mt5/status` (`detectMt5Installation`) and `POST /api/mt5/execute` (SHA-256 verification, `#import "*.dll"` block, `.mt5_sandbox/<runId>/` path confinement, `execFile` without shell interpolation); added explicit `TEST NOT PERFORMED` non-execution state (`buildMt5NotPerformedResult`) when Windows `terminal64.exe` is unavailable; added explicit opt-in checkbox (`Allow TS Research Approximation`) so TypeScript approximations are never disguised as native MT5 execution.
+1. **Windows MetaTrader 5 Local Agent (`GET /api/mt5/status`, `POST /api/mt5/execute`)**
+   - **Current Cloud State:** `MT5 Native Execution: NOT CONNECTED — Local Agent Required.`
+   - Hosted cloud backend explicitly refuses to execute `terminal64.exe` or substitute TypeScript simulations for native MT5 runs (`status: "not_performed"`, `verifiedParity: false`).
+   - Architecture is prepared via modular `Mt5ExecutionBackend` contract (`src/engine/mt5Bridge.ts`) and `/api/integrations/status` readiness registry for future pairing with an outbound-connecting Windows PC Agent.
 
-## PHASE 4 — Pine Script Execution Integrity
-- **Status:** `VERIFIED`
-- **Implemented Files:** `src/engine/pineRuntime.ts`, `src/engine/backtestEngine.ts`, `src/components/StrategyLabView.tsx`
-- **Verified Outcomes:** Implemented `auditPineCompatibility()` detecting unsupported constructs (`request.security()`, `ta.supertrend()`, `ta.stoch()`, `ta.ichimoku`, `ta.vwap`, `ta.dmi()`, collections, `varip`, `strategy.order()`, `for`/`while`, user `=>` functions, non-standard entry topologies) with exact line numbers; `runBacktest()` returns `executionBackend: 'pine_unsupported'` and `executed: false` instead of silent EMA crossover substitution.
+2. **OpenAI Mode B Automated Supervisor (`GET /api/supervisor/status`, `POST /api/supervisor/review`)**
+   - **Current State:** `NOT_CONFIGURED` unless `OPENAI_API_KEY` is provided in server secrets (`Mode A` manual supervision active without keys). Zero silent Gemini fallback.
 
-## PHASE 5 — Agent 6 Financial, Statistical & Market Regime Engine
-- **Status:** `VERIFIED`
-- **Implemented Files:** `src/engine/statistics.ts`, `src/engine/regimes.ts`, `src/engine/backtestEngine.ts`, `src/components/AnalyticsView.tsx`
-- **Verified Outcomes:** Replaced trade-count Sharpe scaling with equally spaced bar-level returns annualized by `sqrt(periodsPerYear)`; added Sortino, Calmar, Ulcer Index, skewness, excess kurtosis, 95% CI, t-stat/p-value, lag-1 autocorrelation, top-5% outlier removal, Bayesian Beta(1+W, 1+L) win-rate CI, Bailey & Lopez de Prado Deflated Sharpe Ratio (DSR), CSCV PBO estimate, and objective 4-regime classification (ATR%, ADX, Hurst exponent, volatility clustering).
+3. **Institutional Tick Data Provider (`GET /api/integrations/status`)**
+   - **Current State:** `NOT_CONNECTED` (ready for future broker/vendor connector without changing strategy or statistical pipelines).
 
-## PHASE 6 — Rebuilt Monte Carlo & Genuine Walk-Forward Validation
-- **Status:** `VERIFIED`
-- **Implemented Files:** `src/engine/monteCarlo.ts`, `src/engine/walkForward.ts`, `src/components/MonteCarloPanel.tsx`, `src/components/AnalyticsView.tsx`
-- **Verified Outcomes:** Implemented all 7 deterministic Monte Carlo modes (`bootstrap`, `block_bootstrap`, `stationary_bootstrap`, `permutation`, `execution_stress`, `parameter_uncertainty`, `regime_stress`), explicitly separated `drawdownBreachProbabilityPct` from `actualRuinProbabilityPct` (<=10% capital), and exposed simulation assumptions/limitations; implemented chronological rolling & anchored Walk-Forward Optimization (`trainMaxTs < testMinTs` verified + untouched holdout slice + parameter stability score).
+---
 
-## PHASE 7 — Optimisation & Overfitting Controls
-- **Status:** `VERIFIED`
-- **Implemented Files:** `src/engine/backtestEngine.ts`, `src/components/OptimisationView.tsx`
-- **Verified Outcomes:** Added DSR and PBO overfitting metrics across ranked sweep results, enforced seeded reproducibility and deduplication, and explicitly labelled Gemini AI suggestions as `Research Hypothesis (Untested Until Swept)` prior to execution.
+## C. UNTESTED ON LOCAL WINDOWS PC
 
-## PHASE 8 — Execution Cost & Risk Modelling (Incl. Grid/Martingale)
-- **Status:** `VERIFIED`
-- **Implemented Files:** `src/engine/executionModel.ts`, `src/engine/backtestEngine.ts`
-- **Verified Outcomes:** Implemented instrument `contractSize`/`tickSize`/`tickValue`/`marginLeverage`/`stopOutLevelPct` modeling, overnight rollover swaps with Wednesday 3x FX/metals multiplier, discontinuous bar-open gap fills for SL/TP, forced `stop_out` margin liquidation, and `gridExposure` metrics including adverse pips-to-stop-out.
-
-## PHASE 9 — ChatGPT Dual-AI Supervisor (Mode A + Mode B) & Security Hardening
-- **Status:** `VERIFIED`
-- **Implemented Files:** `src/engine/supervisor.ts`, `src/components/SupervisorView.tsx`, `src/components/TopHeader.tsx`, `server.ts`, `.env.example`
-- **Verified Outcomes:**
-  - **Mode A (ChatGPT Free Manual Supervision):** Generates 8-section `.md` and `.json` Review Packages and enforces structured verdict JSON rules (`APPROVE` with unresolved `CRITICAL`/`HIGH` findings automatically blocks to `BLOCKED`, `isAutomaticallySupervised: false`).
-  - **Mode B (Server-Side OpenAI Adapter):** `GET /api/supervisor/status`, `GET /api/supervisor/logs`, `POST /api/supervisor/review` using strict server-side `OPENAI_API_KEY`, allowlisted models (`gpt-4.1`, `gpt-4o`, `o4-mini`, `o3`), daily USD spend cap, 35s timeout / 1 retry, sanitized logging (`.data/supervisor_logs.json`), and zero silent Gemini fallback.
-  - **Security Hardening:** 5 MB upload limits (`413`), `X-Confirm-Destructive: true` required for `DELETE /api/backtests`, MT5 sandbox path confinement, and zero client-exposed secrets.
-
-## PHASE 10 — Automated Regression Suite & Verification
-- **Status:** `VERIFIED`
-- **Test Files:** `src/engine/engine.test.ts` (23 tests), `src/engine/quantFoundation.test.ts` (9 tests) — **32/32 tests passing** via `npx --yes tsx --test src/engine/engine.test.ts src/engine/quantFoundation.test.ts`.
-- **Build & Type Checks:** `npm run lint` (`tsc --noEmit`) clean; `npm run build` (`vite build`) clean.
-- **Runtime Notes:** Local Windows MetaTrader 5 execution requires a Windows 10 host with `terminal64.exe` configured (`MT5_TERMINAL_PATH`); automated OpenAI Mode B reviews require `OPENAI_API_KEY` in server environment (Mode A manual ChatGPT supervision works out of the box with zero API keys).
+- Actual `terminal64.exe` / MetaEditor compilation, `.ex5` artifact hash matching, and automated Windows Strategy Tester execution have **not** been tested on the user's Windows 10 PC inside this hosted cloud environment.
+- Verified automated cloud checks after final code changes:
+  - `npx --yes tsx --test src/engine/engine.test.ts src/engine/quantFoundation.test.ts` — **40/40 passed**
+  - `npm run lint` (`tsc --noEmit`) — **0 errors**
+  - `npm run build` (`vite build`) — **clean build**
+  - Browser verification via headless Chromium (`playwright-cli`) across Dashboard, Strategy Lab, Workspace (MT5 `TEST NOT PERFORMED` & `NOT CONNECTED`), Market Data, Analytics (Agent 6 + 3-Fold Walk-Forward + Monte Carlo), and Supervisor (`Mode A` + `Mode B` inactive state).

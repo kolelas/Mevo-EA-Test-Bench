@@ -9,6 +9,7 @@ coverage/
 .data/
 .mt5_sandbox/
 .playwright-cli/
+.aistudio/
 *.set
 *.ex5
 *report*.htm

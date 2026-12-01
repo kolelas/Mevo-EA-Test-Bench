@@ -1,14 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  analyzeTimestampSpacing,
   computeAdvancedQuantStats,
   computeBarReturnSeries,
   computeDeflatedSharpeRatio,
+  computeDeflatedSharpeRatioDetailed,
   estimatePboFromTrialCurves,
   periodsPerYearForTimeframe,
 } from './statistics';
 import {
   computeOvernightSwapUsd,
+  computePriceDeltaToUsd,
   computeRequiredMarginUsd,
   evaluateBarGapOrTriggerExit,
   summarizeGridExposure,
@@ -16,6 +19,11 @@ import {
 import { analyzeMarketRegimes, classifyBarRegimes } from './regimes';
 import { auditPineCompatibility, parsePineScript } from './pineRuntime';
 import { buildMt5NotPerformedResult, sha256Hex } from './mt5Adapter';
+import {
+  buildNotConnectedMt5PairingStatus,
+  validateMt5BridgeResponseEnvelope,
+} from './mt5BridgeContract';
+import { buildServerIntegrationsStatus } from './providerContracts';
 import { runMonteCarloSimulation } from './monteCarlo';
 import { runWalkForwardValidation } from './walkForward';
 import {
@@ -32,7 +40,7 @@ import {
   axesConfigToOptimisationAxes,
   buildGenericAxesConfig,
 } from './genericOptimiser';
-import { EquityPoint, MonteCarloMode, TradeRecord } from '../types/quant';
+import { Bar, EquityPoint, InstrumentSpec, MonteCarloMode, TradeRecord } from '../types/quant';
 
 function makeDummyTrade(
   id: string,
@@ -131,23 +139,26 @@ test('Known-answer bar-level Sharpe, Sortino, Ulcer Index, DSR, and PBO mathemat
   const dsr500 = computeDeflatedSharpeRatio(barReturns, 500);
   assert.ok(dsr500 < dsr1, `Expected DSR(500)=${dsr500} < DSR(1)=${dsr1}`);
 
-  // PBO estimation across 4 trial return curves (length 20 each, non-zero std dev):
-  // Create a deliberate overfit curve where first half strongly outperforms and second half collapses
-  const overfitCurve = [
-    0.024, 0.018, 0.026, 0.015, 0.022, 0.019, 0.025, 0.017, 0.021, 0.023,
-    -0.025, -0.018, -0.03, -0.021, -0.024, -0.019, -0.027, -0.022, -0.026, -0.02,
-  ];
-  const steadyCurveA = Array.from({ length: 20 }, (_, i) => (i % 2 === 0 ? 0.006 : 0.004));
-  const steadyCurveB = Array.from({ length: 20 }, (_, i) => (i % 2 === 0 ? 0.005 : 0.003));
-  const steadyCurveC = Array.from({ length: 20 }, (_, i) => (i % 2 === 0 ? 0.004 : 0.002));
+  // Genuine multi-partition CSCV PBO estimation across 4 trial curves (length 24 -> S=6, 20 C(6,3) splits):
+  // Trials 0..2 mirror overfit across alternating blocks (strong when a regime subset lands in IS, negative OOS)
+  // while Trial 3 has weak steady mean ~0, causing IS-winners to rank below OOS median in >=50% of splits.
+  const blockVal = (posBlocks: number[], idx: number) => {
+    const blk = Math.floor(idx / 4);
+    const jitter = idx % 2 === 0 ? 0.001 : -0.001;
+    return (posBlocks.includes(blk) ? 0.018 : -0.018) + jitter;
+  };
+  const overfitA = Array.from({ length: 24 }, (_, i) => blockVal([0, 1, 2], i));
+  const overfitB = Array.from({ length: 24 }, (_, i) => blockVal([3, 4, 5], i));
+  const overfitC = Array.from({ length: 24 }, (_, i) => blockVal([0, 2, 4], i));
+  const overfitD = Array.from({ length: 24 }, (_, i) => blockVal([1, 3, 5], i));
   const pbo = estimatePboFromTrialCurves([
-    overfitCurve,
-    steadyCurveA,
-    steadyCurveB,
-    steadyCurveC,
+    overfitA,
+    overfitB,
+    overfitC,
+    overfitD,
   ]);
   assert.notEqual(pbo, null);
-  assert.ok((pbo ?? 0) >= 50, `Expected elevated PBO on overfit curve, got ${pbo}`);
+  assert.ok((pbo ?? 0) >= 50, `Expected elevated CSCV PBO on anti-correlated regime-overfit curves, got ${pbo}`);
 });
 
 test('Execution realism: triple Wednesday swap, discontinuous open gap-fills, margin & stop-out summary', () => {
@@ -502,4 +513,364 @@ test('ChatGPT Supervisor Mode A builds 8-section review package and blocks relea
   });
   assert.equal(parsedApproved.verdict, 'APPROVE');
   assert.equal(parsedApproved.isAutomaticallySupervised, false);
+});
+
+test('Causal regime classifier has zero future bar leakage when later bars spike wildly', () => {
+  const ds = PRESET_DATASETS[0];
+  const ticks = generateHistoricalTicks(ds, '2026-09-01', '2026-09-20');
+  const strat = PRESET_STRATEGIES.find((s) => s.engine === 'pine')!;
+  const res = runBacktest(strat, ds, ticks, {
+    strategyId: strat.id,
+    strategyName: strat.name,
+    engine: strat.engine,
+    symbol: ds.symbol,
+    provider: ds.provider,
+    timeframe: 'H1',
+    dateFrom: '2026-09-01',
+    dateTo: '2026-09-20',
+    initialCapital: 10_000,
+    lotSize: 0.1,
+    commissionPerLot: 3.5,
+    spreadPips: 0.4,
+    slippagePips: 0.2,
+    simulationMode: 'quick_ohlc',
+    params: buildDefaultParamsRecord(strat),
+  });
+
+  const cut = Math.floor(res.bars.length * 0.6);
+  const originalRegimes = classifyBarRegimes(res.bars).barRegimes;
+  const mutatedBars: Bar[] = res.bars.map((b, idx) =>
+    idx > cut
+      ? {
+          ...b,
+          high: b.high * 1.4,
+          low: b.low * 0.65,
+          close: b.close * (idx % 2 === 0 ? 1.15 : 0.85),
+        }
+      : b
+  );
+  const mutatedRegimes = classifyBarRegimes(mutatedBars).barRegimes;
+  for (let i = 0; i <= cut; i++) {
+    assert.equal(
+      mutatedRegimes[i],
+      originalRegimes[i],
+      `Future bar mutation leaked into historical bar ${i} regime classification`
+    );
+  }
+});
+
+test('CSCV PBO, DSR variance sources, timestamp spacing, and Newey-West HAC stats work accurately', () => {
+  // Multi-partition CSCV (len >= 64 -> S=8 -> 70 symmetric splits)
+  const makeCurve = (bias: number, amp: number, phase: number) =>
+    Array.from({ length: 72 }, (_, i) => bias + Math.sin(i * 0.45 + phase) * amp);
+
+  const pbo = estimatePboFromTrialCurves([
+    makeCurve(0.002, 0.008, 0),
+    makeCurve(0.001, 0.009, 1.1),
+    makeCurve(-0.001, 0.01, 2.2),
+    makeCurve(0.003, 0.004, 0.5),
+  ]);
+  assert.ok(pbo !== null && pbo >= 0 && pbo <= 100);
+
+  const baseTs = Date.parse('2026-09-01T00:00:00Z');
+  let curEq = 10_000;
+  const eq: EquityPoint[] = Array.from({ length: 40 }, (_, i) => {
+    if (i > 0) {
+      curEq *= 1 + (i % 2 === 0 ? 0.0055 : -0.0025);
+    }
+    return {
+      time: baseTs + i * 3600_000,
+      balance: Number(curEq.toFixed(2)),
+      equity: Number(curEq.toFixed(2)),
+      drawdownAbs: 0,
+      drawdownPct: 0,
+    };
+  });
+  const rets = computeBarReturnSeries(eq);
+  const singleDsr = computeDeflatedSharpeRatioDetailed(rets, 1);
+  assert.equal(singleDsr.varianceSource, 'single_run');
+  assert.equal(singleDsr.varianceUsed, 0);
+
+  const empDsr = computeDeflatedSharpeRatioDetailed(rets, 30, {
+    trialSharpes: [0.05, 0.12, -0.08, 0.2, 0.01],
+  });
+  assert.equal(empDsr.varianceSource, 'empirical_trials');
+  assert.ok(empDsr.varianceUsed > 0);
+  assert.ok(empDsr.dsr <= singleDsr.dsr);
+
+  const fallbackDsr = computeDeflatedSharpeRatioDetailed(rets, 30);
+  assert.equal(fallbackDsr.varianceSource, 'fallback_disclosed');
+
+  const spacing = analyzeTimestampSpacing(eq, 'H1', false);
+  assert.equal(spacing.missingBarIntervals, 0);
+  assert.equal(spacing.isRegular, true);
+
+  const adv = computeAdvancedQuantStats(
+    [makeDummyTrade('H1', 25, 1, 3), makeDummyTrade('H2', -10, 5, 7)],
+    eq,
+    10_000,
+    'H1',
+    false,
+    10,
+    {
+      trialSharpes: [0.1, 0.2, 0.05, -0.05],
+    }
+  );
+  assert.ok(typeof adv.hacTStatistic === 'number' && Number.isFinite(adv.hacTStatistic));
+  assert.ok(typeof adv.hacPValueApprox === 'number' && adv.hacPValueApprox >= 0 && adv.hacPValueApprox <= 1);
+  assert.equal(adv.dsrTrialVarianceSource, 'empirical_trials');
+  assert.ok(adv.descriptiveVsValidatedNotes && adv.descriptiveVsValidatedNotes.validated.length >= 2);
+});
+
+test('Currency conversion handles USD-base (USDJPY) margin & PnL and customizable rollover swap hours', () => {
+  const usdjpySpec: InstrumentSpec = {
+    contractSize: 100_000,
+    tickSize: 0.001,
+    tickValue: 6.67,
+    pipSize: 0.01,
+    marginLeverage: 100,
+    stopOutLevelPct: 50,
+    swapLongPerLot: -5,
+    swapShortPerLot: 1.5,
+    accountCurrency: 'USD',
+    baseCurrency: 'USD',
+    quoteCurrency: 'JPY',
+    tripleSwapDay: 3,
+    rolloverHourUtc: 22,
+    swapType: 'usd_per_lot',
+  };
+
+  // USDJPY margin for 1 lot at price 150 must be $100,000 / 100 = $1,000 (not 150 * $1,000!)
+  const margin = computeRequiredMarginUsd(1, 150, usdjpySpec, 'USDJPY');
+  assert.equal(Math.round(margin), 1000);
+
+  // Price delta +1.50 JPY on 1 lot at 150 JPY/USD = 150,000 JPY / 150 = $1,000
+  const pnlUsd = computePriceDeltaToUsd(1.5, 1, 150, usdjpySpec, 'USDJPY');
+  assert.equal(Math.round(pnlUsd), 1000);
+
+  // Rollover hour 22:00 UTC crossed on Tuesday 21:30 -> Tuesday 22:30 UTC (1 rollover day)
+  const tue2130 = Date.parse('2026-09-08T21:30:00Z');
+  const tue2230 = Date.parse('2026-09-08T22:30:00Z');
+  const rolloverSwap = computeOvernightSwapUsd(tue2130, tue2230, 'long', 1.0, usdjpySpec, false, 150);
+  assert.equal(rolloverSwap, 5);
+});
+
+test('Short positions mark MAE/MFE against Ask (+ spread) rather than Bid', () => {
+  const ds = PRESET_DATASETS[0];
+  const baseTs = Date.parse('2026-09-01T00:00:00Z');
+  const ticks = Array.from({ length: 120 }, (_, i) => {
+    const bid = i < 60 ? 1.09 + i * 0.0001 : 1.096 - (i - 60) * 0.0002;
+    return {
+      timestampUtc: baseTs + i * 1800_000,
+      symbol: ds.symbol,
+      bid,
+      ask: bid + 0.002, // intentionally wide 20-pip spread
+      last: bid,
+      volume: 100,
+      flags: 'BID|ASK',
+      source: 'Test',
+      qualityStatus: 'valid' as const,
+    };
+  });
+  const pineShortStrategy = parseImportedStrategyFile(
+    'short_test.pine',
+    `//@version=5\nstrategy("Short Ask Test")\nfast = ta.ema(close, 3)\nslow = ta.ema(close, 12)\nif ta.crossunder(fast, slow)\n  strategy.entry("Short", strategy.short)\nif ta.crossover(fast, slow)\n  strategy.close_all()`
+  );
+  const resWide = runBacktest(pineShortStrategy, ds, ticks, {
+    strategyId: pineShortStrategy.id,
+    strategyName: pineShortStrategy.name,
+    engine: 'pine',
+    symbol: ds.symbol,
+    provider: 'Test',
+    timeframe: 'H1',
+    dateFrom: '2026-09-01',
+    dateTo: '2026-09-04',
+    initialCapital: 10_000,
+    lotSize: 0.1,
+    commissionPerLot: 0,
+    spreadPips: 20,
+    slippagePips: 0,
+    simulationMode: 'quick_ohlc',
+    params: {},
+  });
+  const resNarrow = runBacktest(pineShortStrategy, ds, ticks, {
+    strategyId: pineShortStrategy.id,
+    strategyName: pineShortStrategy.name,
+    engine: 'pine',
+    symbol: ds.symbol,
+    provider: 'Test',
+    timeframe: 'H1',
+    dateFrom: '2026-09-01',
+    dateTo: '2026-09-04',
+    initialCapital: 10_000,
+    lotSize: 0.1,
+    commissionPerLot: 0,
+    spreadPips: 0.2,
+    slippagePips: 0,
+    simulationMode: 'quick_ohlc',
+    params: {},
+  });
+  assert.ok(resWide.trades.some((t) => t.direction === 'short'));
+  const wideShort = resWide.trades.find((t) => t.direction === 'short')!;
+  const narrowShort = resNarrow.trades.find((t) => t.direction === 'short')!;
+  assert.ok((wideShort.maeUsd ?? 0) >= (narrowShort.maeUsd ?? 0));
+  assert.ok(wideShort.netPnl < narrowShort.netPnl);
+});
+
+test('Walk-Forward flags INSUFFICIENT_DATA below 120 ticks and warms up OOS folds without trade leakage', () => {
+  const strat = PRESET_STRATEGIES.find((s) => s.engine === 'pine')!;
+  const ds = PRESET_DATASETS[0];
+  const tinyTicks = generateHistoricalTicks(ds, '2026-09-01', '2026-09-02').slice(0, 60);
+  const cfg = {
+    strategyId: strat.id,
+    strategyName: strat.name,
+    engine: strat.engine,
+    symbol: ds.symbol,
+    provider: ds.provider,
+    timeframe: 'H1' as const,
+    dateFrom: '2026-09-01',
+    dateTo: '2026-09-02',
+    initialCapital: 10_000,
+    lotSize: 0.1,
+    commissionPerLot: 3.5,
+    spreadPips: 0.4,
+    slippagePips: 0.2,
+    simulationMode: 'quick_ohlc' as const,
+    params: buildDefaultParamsRecord(strat),
+  };
+
+  const badWf = runWalkForwardValidation(strat, ds, tinyTicks, cfg, [], { mode: 'rolling' });
+  assert.equal(badWf.status, 'INSUFFICIENT_DATA');
+  assert.equal(badWf.zeroLeakageVerified, false);
+
+  const fullTicks = generateHistoricalTicks(ds, '2026-09-01', '2026-10-15');
+  const axes = axesConfigToOptimisationAxes(buildGenericAxesConfig(strat, 'standard')).slice(0, 1);
+  const okWf = runWalkForwardValidation(strat, ds, fullTicks, cfg, axes, {
+    mode: 'rolling',
+    foldCount: 3,
+    holdoutPct: 15,
+    maxCombinationsPerFold: 12,
+  });
+  assert.equal(okWf.status, 'OK');
+  assert.equal(okWf.zeroLeakageVerified, true);
+  assert.ok(okWf.folds.every((f) => f.trainEndTs < f.testStartTs && (f.warmupBarsUsed ?? 0) > 0));
+  assert.ok(okWf.holdoutStartTs >= okWf.folds[okWf.folds.length - 1].testEndTs);
+});
+
+test('Monte Carlo regime_stress accepts causal tradeRegimes & parameter_uncertainty discloses heuristic assumption', () => {
+  const trades = [
+    makeDummyTrade('MC1', 120, 1, 3),
+    makeDummyTrade('MC2', -80, 4, 6),
+    makeDummyTrade('MC3', 95, 7, 9),
+    makeDummyTrade('MC4', -60, 10, 12),
+    makeDummyTrade('MC5', 110, 13, 15),
+  ];
+  const mcParam = runMonteCarloSimulation(trades, 10_000, {
+    mode: 'parameter_uncertainty',
+    iterations: 100,
+  });
+  assert.ok(mcParam.assumptions.some((a) => a.includes('NOT Parameter Re-Backtest')));
+
+  const mcRegime = runMonteCarloSimulation(trades, 10_000, {
+    mode: 'regime_stress',
+    iterations: 100,
+    tradeRegimes: [
+      'trending_low_vol',
+      'ranging_high_vol',
+      'trending_low_vol',
+      'ranging_high_vol',
+      'trending_high_vol',
+    ],
+  });
+  assert.ok(mcRegime.assumptions.some((a) => a.includes('Causal Regime-Conditioned Stress')));
+});
+
+test('Supervisor binding detects commit/hash MISMATCH and strips pre-resolved JSON claims', () => {
+  const pkg = buildSupervisorReviewPackage({
+    phase: 'Cloud-First Binding Test',
+    gitCommitSha: 'abcdef123456',
+    diffAvailable: true,
+    taskAndAcceptanceCriteria: 'Verify binding',
+    changedFiles: ['src/engine/supervisor.ts'],
+    relevantFiles: [],
+    codeDiffs: '+ test',
+    testCommandsAndOutput: 'ok',
+    knownLimitationsAndDefects: [],
+    questionsForSupervisor: [],
+  });
+  assert.ok(pkg.reviewPackageHash.startsWith('pkg_'));
+
+  const staleApprove = JSON.stringify({
+    packageId: pkg.packageId,
+    commitSha: '999999999999',
+    reviewPackageHash: 'pkg_wronghash',
+    verdict: 'APPROVE',
+    summary: 'Stale approve attempt',
+    findings: [
+      {
+        id: 'F-900',
+        severity: 'LOW',
+        file: 'server.ts',
+        lines: '1-5',
+        description: 'Note',
+        resolved: true,
+      },
+    ],
+  });
+
+  const parsed = parseSupervisorVerdictInput(staleApprove, {
+    fallbackPackageId: pkg.packageId,
+    expectedCommitSha: pkg.gitCommitSha,
+    expectedReviewPackageHash: pkg.reviewPackageHash,
+    mode: 'manual_chatgpt_free',
+    model: 'chatgpt-free',
+  });
+  assert.equal(parsed.bindingStatus, 'MISMATCH');
+  assert.equal(parsed.verdict, 'REQUEST_CHANGES');
+  assert.equal(parsed.findings[0].resolved, false);
+  assert.equal(parsed.findings[0].importedResolvedClaimed, true);
+});
+
+test('Cloud MT5 bridge contract and provider status remain honestly disconnected when unconfigured', () => {
+  const pairing = buildNotConnectedMt5PairingStatus({
+    platform: 'linux',
+    localPathConfigured: false,
+    pairingSecretConfigured: false,
+  });
+  assert.equal(pairing.canExecuteNatively, false);
+  assert.equal(pairing.connectionState, 'NOT_PAIRED');
+  assert.ok(pairing.statusBanner.includes('NOT CONNECTED'));
+
+  const invalidEnvelope = validateMt5BridgeResponseEnvelope({
+    trades: [],
+    compilation: {
+      status: 'not_run',
+      ex5Path: null,
+      ex5Exists: false,
+      mq5Sha256: 'abc',
+      ex5Sha256: null,
+      logExcerpt: '',
+      errors: 0,
+      warnings: 0,
+    },
+    execution: {
+      status: 'not_performed',
+      exitCode: null,
+      reportGenerated: false,
+    },
+  });
+  assert.equal(invalidEnvelope.valid, false);
+
+  const status = buildServerIntegrationsStatus({
+    platform: 'linux',
+    openAiConfigured: false,
+    openAiSpentToday: 0,
+    openAiDailyCap: 2,
+    geminiConfigured: false,
+    mt5AgentConnected: false,
+  });
+  assert.equal(status.environment, 'cloud_hosted_linux');
+  assert.equal(status.providers.find((p) => p.id === 'mt5_local_agent')?.state, 'NOT_CONNECTED');
+  assert.equal(status.providers.find((p) => p.id === 'gemini_director')?.state, 'NOT_CONFIGURED');
+  assert.equal(status.providers.find((p) => p.id === 'openai_supervisor')?.state, 'NOT_CONFIGURED');
 });

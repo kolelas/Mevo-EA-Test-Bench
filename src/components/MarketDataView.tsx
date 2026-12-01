@@ -1,7 +1,8 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, RefreshCw, Upload } from 'lucide-react';
 import { DatasetInfo, TickRecord } from '../types/quant';
 import { parseCsvTicks, TickValidationSummary } from '../engine/marketData';
+import type { IntegrationSystemStatus } from '../engine/providerContracts';
 
 interface MarketDataViewProps {
   datasets: DatasetInfo[];
@@ -34,7 +35,17 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
 }) => {
   const [syncing, setSyncing] = useState(false);
   const [statusMessage, setStatusMessage] = useState<{ text: string; ok: boolean } | null>(null);
+  const [integrations, setIntegrations] = useState<IntegrationSystemStatus | null>(null);
   const csvInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    fetch('/api/integrations/status')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: IntegrationSystemStatus | null) => {
+        if (d) setIntegrations(d);
+      })
+      .catch(() => {});
+  }, []);
 
   const selectedDataset =
     datasets.find((d) => d.symbol === selectedSymbol) || datasets[0];
@@ -83,8 +94,26 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
             Historical Market Data &amp; Tick Provenance Centre
           </h2>
           <p className="text-xs text-slate-300 max-w-2xl">
-            Synthetic, downloaded, and uploaded CSV feeds are strictly separated. Cross-instrument proxies (such as EURUSDT or PAXGUSDT) are disabled. Incomplete archives and session gaps are flagged transparently.
+            Synthetic, OHLC-derived Spot bars, and uploaded CSV broker tick feeds are strictly separated. Cross-instrument proxies (such as EURUSDT or PAXGUSDT) are disabled.
           </p>
+          {integrations && (
+            <div className="flex flex-wrap items-center gap-2 pt-1 text-[10px] font-mono">
+              {integrations.providers
+                .filter((p) => p.category === 'market_data')
+                .map((p) => (
+                  <span
+                    key={p.id}
+                    className={`px-2 py-0.5 rounded-full border ${
+                      p.state === 'READY'
+                        ? 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200'
+                        : 'bg-amber-500/15 border-amber-400/35 text-amber-200'
+                    }`}
+                  >
+                    {p.label}: {p.state}
+                  </span>
+                ))}
+            </div>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -168,7 +197,7 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
                   ds.provenanceType === 'uploaded'
                     ? 'Uploaded CSV'
                     : ds.provenanceType === 'downloaded'
-                      ? 'Downloaded Spot'
+                      ? 'OHLC-Derived Spot'
                       : 'Synthetic Sandbox';
 
                 return (

@@ -48,6 +48,7 @@ import {
 import { analyzeMarketRegimes } from './regimes';
 import {
   computeOvernightSwapUsd,
+  computePriceDeltaToUsd,
   computeRequiredMarginUsd,
   evaluateBarGapOrTriggerExit,
   resolveInstrumentSpec,
@@ -300,7 +301,8 @@ export function runBacktest(
   precomputedTicksByBar?: Map<number, TickRecord[]>,
   precomputedAskBounds?: Map<number, BarAskBounds>,
   skipLogs = false,
-  indicatorCache?: IndicatorCache
+  indicatorCache?: IndicatorCache,
+  evalWindow?: { startTs: number; endTs: number }
 ): BacktestResult {
   const startWall = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const logs: BacktestLogEntry[] = [];
@@ -454,9 +456,9 @@ export function runBacktest(
   const trades: TradeRecord[] = [];
   const equityCurve: EquityPoint[] = [];
 
-  const pipValPerLot = dataset.contractSize * dataset.pipSize;
-  const priceToUsd = (priceDiff: number, lots: number) =>
-    (priceDiff / dataset.pipSize) * pipValPerLot * lots;
+  const referenceMid = bars[0]?.close || dataset.basePrice || 1;
+  const priceToUsd = (priceDiff: number, lots: number, refPrice = referenceMid) =>
+    computePriceDeltaToUsd(priceDiff, lots, refPrice, spec, normalizedConfig.symbol);
 
   const slippagePrice = config.slippagePips * dataset.pipSize;
   const configuredSpreadPrice = config.spreadPips * dataset.pipSize;
@@ -498,10 +500,10 @@ export function runBacktest(
   ) => {
     const rawDiff =
       pos.direction === 'long' ? exitPrice - pos.entryPrice : pos.entryPrice - exitPrice;
-    const grossPnl = priceToUsd(rawDiff, pos.volume);
+    const grossPnl = priceToUsd(rawDiff, pos.volume, exitPrice);
     const commissionClose = config.commissionPerLot * pos.volume * 0.5;
     const totalComm = pos.commissionOpen + commissionClose;
-    const slippageClose = priceToUsd(slippagePrice, pos.volume);
+    const slippageClose = priceToUsd(slippagePrice, pos.volume, exitPrice);
     const totalSlip = pos.slippageOpen + slippageClose;
     const swapCost = computeOvernightSwapUsd(
       pos.entryTime,
@@ -509,7 +511,8 @@ export function runBacktest(
       pos.direction,
       pos.volume,
       spec,
-      is24x7
+      is24x7,
+      exitPrice
     );
     const netPnl = grossPnl - totalComm - totalSlip - swapCost;
 
@@ -615,6 +618,11 @@ export function runBacktest(
 
     for (let i = warmup; i < bars.length; i++) {
       const bar = bars[i];
+      const inScoreWindow =
+        !evalWindow || (bar.time >= evalWindow.startTs && bar.time <= evalWindow.endTs);
+      if (evalWindow && bar.time < evalWindow.startTs) {
+        continue;
+      }
       const spreadUsed =
         modelling === 'real_ticks' && bar.avgSpread > 0 ? bar.avgSpread : configuredSpreadPrice;
 
@@ -630,11 +638,13 @@ export function runBacktest(
           const advPrice = p.direction === 'long' ? bar.low : bar.high + spreadUsed;
           const favUsd = priceToUsd(
             p.direction === 'long' ? favPrice - p.entryPrice : p.entryPrice - favPrice,
-            p.volume
+            p.volume,
+            favPrice
           );
           const advUsd = priceToUsd(
             p.direction === 'long' ? p.entryPrice - advPrice : advPrice - p.entryPrice,
-            p.volume
+            p.volume,
+            advPrice
           );
           if (favUsd > p.mfeUsd) p.mfeUsd = favUsd;
           if (advUsd > p.maeUsd) p.maeUsd = advUsd;
@@ -672,8 +682,8 @@ export function runBacktest(
         }
       }
 
-      // 2. Open initial basket when flat (only if margin allows)
-      if (gridPositions.length === 0 && balance > 0) {
+      // 2. Open initial basket when flat (only if margin allows and inside evalWindow)
+      if (gridPositions.length === 0 && balance > 0 && inScoreWindow) {
         const sig = evalResult.signals[i];
         let nextDir: 'long' | 'short' | null = null;
         if (sig === 'long' && gridSpec.allowLong) nextDir = 'long';
@@ -698,7 +708,7 @@ export function runBacktest(
       let usedMargin = 0;
       for (const p of gridPositions) {
         const diff = p.direction === 'long' ? bar.close - p.entryPrice : p.entryPrice - (bar.close + spreadUsed);
-        unrealized += priceToUsd(diff, p.volume);
+        unrealized += priceToUsd(diff, p.volume, bar.close);
         openLots += p.volume;
         usedMargin += computeRequiredMarginUsd(p.volume, bar.close, spec, normalizedConfig.symbol);
       }
@@ -749,27 +759,40 @@ export function runBacktest(
   } else {
     for (let i = 0; i < bars.length; i++) {
       const bar = bars[i];
+      if (evalWindow && bar.time < evalWindow.startTs) {
+        continue;
+      }
+      const inScoreWindow =
+        !evalWindow || (bar.time >= evalWindow.startTs && bar.time <= evalWindow.endTs);
+      const spreadUsed =
+        modelling === 'real_ticks' && bar.avgSpread > 0
+          ? bar.avgSpread
+          : configuredSpreadPrice;
 
-      // 1. Intrabar MAE/MFE + Gap-Fill + SL/TP checking according to Modelling mode
+      // 1. Intrabar MAE/MFE + Gap-Fill + SL/TP checking using executable Bid (long) / Ask (short)
       if (openPos) {
-        const favPrice = openPos.direction === 'long' ? bar.high : bar.low;
-        const advPrice = openPos.direction === 'long' ? bar.low : bar.high;
+        const favPrice = openPos.direction === 'long' ? bar.high : bar.low + spreadUsed;
+        const advPrice = openPos.direction === 'long' ? bar.low : bar.high + spreadUsed;
         const favUsd = priceToUsd(
           openPos.direction === 'long' ? favPrice - openPos.entryPrice : openPos.entryPrice - favPrice,
-          openPos.volume
+          openPos.volume,
+          favPrice
         );
         const advUsd = priceToUsd(
           openPos.direction === 'long' ? openPos.entryPrice - advPrice : advPrice - openPos.entryPrice,
-          openPos.volume
+          openPos.volume,
+          advPrice
         );
         if (favUsd > openPos.mfeUsd) openPos.mfeUsd = favUsd;
         if (advUsd > openPos.maeUsd) openPos.maeUsd = advUsd;
 
+        const execOpenQuote = openPos.direction === 'long' ? bar.open : bar.open + spreadUsed;
+
         if (modelling === 'real_ticks' || modelling === 'every_tick') {
-          // Check bar-open gap first so discontinuous price jumps fill at bar.open rather than idealized level
+          // Check bar-open gap first so discontinuous price jumps fill at executable quote rather than idealized level
           const openGapHit = evaluateBarGapOrTriggerExit(
             openPos.direction,
-            { open: bar.open, high: bar.open, low: bar.open },
+            { open: execOpenQuote, high: execOpenQuote, low: execOpenQuote },
             openPos.sl,
             openPos.tp
           );
@@ -830,7 +853,7 @@ export function runBacktest(
         } else if (modelling === 'open_prices') {
           const hit = evaluateBarGapOrTriggerExit(
             openPos.direction,
-            { open: bar.open, high: bar.open, low: bar.open },
+            { open: execOpenQuote, high: execOpenQuote, low: execOpenQuote },
             openPos.sl,
             openPos.tp
           );
@@ -845,7 +868,16 @@ export function runBacktest(
             openPos = null;
           }
         } else {
-          const hit = evaluateBarGapOrTriggerExit(openPos.direction, bar, openPos.sl, openPos.tp);
+          const hit = evaluateBarGapOrTriggerExit(
+            openPos.direction,
+            {
+              open: execOpenQuote,
+              high: openPos.direction === 'long' ? bar.high : bar.high + spreadUsed,
+              low: openPos.direction === 'long' ? bar.low : bar.low + spreadUsed,
+            },
+            openPos.sl,
+            openPos.tp
+          );
           if (hit) {
             const fillExit =
               hit.reason === 'stop_loss'
@@ -861,12 +893,8 @@ export function runBacktest(
 
       // 2. Strategy signals
       const sig = evalResult.signals[i];
-      if ((sig === 'long' || sig === 'short') && balance > 0) {
+      if ((sig === 'long' || sig === 'short') && balance > 0 && inScoreWindow) {
         const execBasePrice = modelling === 'open_prices' ? bar.open : bar.close;
-        const spreadUsed =
-          modelling === 'real_ticks' && bar.avgSpread > 0
-            ? bar.avgSpread
-            : configuredSpreadPrice;
 
         if (openPos && openPos.direction !== sig) {
           const exitPrice: number =
@@ -883,8 +911,8 @@ export function runBacktest(
               ? execBasePrice + spreadUsed + slippagePrice
               : execBasePrice - slippagePrice;
           const commOpen: number = config.commissionPerLot * config.lotSize * 0.5;
-          const slipOpen: number = priceToUsd(slippagePrice, config.lotSize);
-          const spreadCost: number = priceToUsd(spreadUsed, config.lotSize);
+          const slipOpen: number = priceToUsd(slippagePrice, config.lotSize, entryPrice);
+          const spreadCost: number = priceToUsd(spreadUsed, config.lotSize, entryPrice);
 
           openPos = {
             direction: sig,
@@ -903,15 +931,15 @@ export function runBacktest(
         }
       }
 
-      // 3. Mark-to-market equity snapshot & margin stop-out enforcement
+      // 3. Mark-to-market equity snapshot & margin stop-out enforcement (using Ask for shorts)
       let unrealized = 0;
       let usedMargin = 0;
       if (openPos) {
         const diff =
           openPos.direction === 'long'
             ? bar.close - openPos.entryPrice
-            : openPos.entryPrice - bar.close;
-        unrealized = priceToUsd(diff, openPos.volume);
+            : openPos.entryPrice - (bar.close + spreadUsed);
+        unrealized = priceToUsd(diff, openPos.volume, bar.close);
         if (openPos.volume > maxOpenLots) maxOpenLots = openPos.volume;
         if (maxBasketLayers < 1) maxBasketLayers = 1;
         usedMargin = computeRequiredMarginUsd(openPos.volume, bar.close, spec, normalizedConfig.symbol);
@@ -920,7 +948,11 @@ export function runBacktest(
       let equity = balance + unrealized;
       if (openPos && usedMargin > 0 && (equity / usedMargin) * 100 <= spec.stopOutLevelPct) {
         stopOutEvents++;
-        closePosition(openPos, bar.close, bar.time, i, 'stop_out');
+        const stopOutExit =
+          openPos.direction === 'long'
+            ? bar.close - slippagePrice
+            : bar.close + spreadUsed + slippagePrice;
+        closePosition(openPos, stopOutExit, bar.time, i, 'stop_out');
         openPos = null;
         equity = balance;
       }
@@ -955,16 +987,26 @@ export function runBacktest(
       }
     }
 
-    // Close remaining position at final bar
+    // Close remaining position at final bar using Bid (long) / Ask (short)
     if (openPos && bars.length > 0) {
       const lastBar = bars[bars.length - 1];
-      closePosition(openPos, lastBar.close, lastBar.time, bars.length - 1, 'end_of_test');
+      const lastSpread =
+        modelling === 'real_ticks' && lastBar.avgSpread > 0
+          ? lastBar.avgSpread
+          : configuredSpreadPrice;
+      const finalExit =
+        openPos.direction === 'long' ? lastBar.close : lastBar.close + lastSpread;
+      closePosition(openPos, finalExit, lastBar.time, bars.length - 1, 'end_of_test');
       if (!skipLogs && equityCurve.length > 0) {
         equityCurve[equityCurve.length - 1].balance = balance;
         equityCurve[equityCurve.length - 1].equity = balance;
       }
     }
   }
+
+  const scoredBars = evalWindow
+    ? bars.filter((b) => b.time >= evalWindow.startTs && b.time <= evalWindow.endTs)
+    : bars;
 
   const gridExposure = summarizeGridExposure(
     Boolean(gridSpec && gridSpec.isGridBot),
@@ -973,7 +1015,9 @@ export function runBacktest(
     maxMarginUsedUsd,
     config.initialCapital,
     stopOutEvents,
-    spec
+    spec,
+    referenceMid,
+    normalizedConfig.symbol
   );
 
   let analytics: BacktestAnalytics;
@@ -1036,7 +1080,7 @@ export function runBacktest(
       trades,
       equityCurve,
       config.initialCapital,
-      bars,
+      scoredBars,
       strategy.code,
       normalizedConfig.timeframe,
       is24x7
@@ -1084,7 +1128,7 @@ export function runBacktest(
       duplicatesRemoved: dataset.duplicatesRemoved,
       isIncomplete: dataset.isIncomplete,
     },
-    bars,
+    bars: scoredBars,
     trades,
     equityCurve,
     indicators: evalResult.indicators,
@@ -1751,9 +1795,13 @@ export function runOptimisationSearch(
   runs.sort((a, b) => b.criterionScore - a.criterionScore);
   const top10ByProfitToDrawdown = extractTop10ByProfitToDrawdown(runs);
 
-  // Re-evaluate Deflated Sharpe Ratio (DSR) & PBO across top trial candidates accounting for multiple-testing count N
+  // Re-evaluate Deflated Sharpe Ratio (DSR) & CSCV PBO across trial candidates using empirical cross-trial variance
   let pboEstimatePct: number | null = null;
   if (runs.length >= 4 && precomputedBars.length >= 20) {
+    const annScale = Math.sqrt(
+      periodsPerYearForTimeframe(cleanConfig.timeframe, dataset.assetClass === 'Crypto')
+    );
+    const empiricalTrialSharpes = runs.map((r) => r.sharpeRatio / Math.max(1, annScale));
     const topSample = runs.slice(0, Math.min(20, runs.length));
     const trialCurves: number[][] = [];
     for (const r of topSample) {
@@ -1771,7 +1819,12 @@ export function runOptimisationSearch(
       const barRets =
         (checkRes.analytics as BacktestAnalytics & { fastBarReturns?: number[] }).fastBarReturns || [];
       if (barRets.length > 5) {
-        r.deflatedSharpeRatio = computeDeflatedSharpeRatio(barRets, runs.length);
+        r.deflatedSharpeRatio = computeDeflatedSharpeRatio(
+          barRets,
+          runs.length,
+          undefined,
+          empiricalTrialSharpes
+        );
         r.isOverfitWarning = r.totalTrades < 20 || r.deflatedSharpeRatio < 0.5;
         trialCurves.push(barRets);
       }
@@ -2119,6 +2172,10 @@ export async function runOptimisationSearchAsync(
 
   let pboEstimatePct: number | null = null;
   if (runs.length >= 4 && precomputedBars.length >= 20) {
+    const annScale = Math.sqrt(
+      periodsPerYearForTimeframe(cleanConfig.timeframe, dataset.assetClass === 'Crypto')
+    );
+    const empiricalTrialSharpes = runs.map((r) => r.sharpeRatio / Math.max(1, annScale));
     const topSample = runs.slice(0, Math.min(20, runs.length));
     const trialCurves: number[][] = [];
     for (const r of topSample) {
@@ -2136,7 +2193,12 @@ export async function runOptimisationSearchAsync(
       const barRets =
         (checkRes.analytics as BacktestAnalytics & { fastBarReturns?: number[] }).fastBarReturns || [];
       if (barRets.length > 5) {
-        r.deflatedSharpeRatio = computeDeflatedSharpeRatio(barRets, runs.length);
+        r.deflatedSharpeRatio = computeDeflatedSharpeRatio(
+          barRets,
+          runs.length,
+          undefined,
+          empiricalTrialSharpes
+        );
         r.isOverfitWarning = r.totalTrades < 20 || r.deflatedSharpeRatio < 0.5;
         trialCurves.push(barRets);
       }

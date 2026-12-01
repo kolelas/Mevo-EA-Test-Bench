@@ -22,7 +22,9 @@ export interface WalkForwardOptions {
  * Genuine chronological Walk-Forward Optimization & Validation.
  * - Splits sorted historical ticks chronologically into training/validation folds + untouched holdout slice.
  * - Selects parameters strictly on each fold's training ticks ONLY (zero future information leakage).
- * - Evaluates selected parameters on the untouched out-of-sample test window.
+ * - Warms up OOS & Holdout indicators strictly from prior historical ticks (< windowStartTs) while
+ *   scoring trades & equity strictly inside [windowStartTs, windowEndTs].
+ * - Flags status: 'INSUFFICIENT_DATA' with zeroLeakageVerified: false if < 120 ticks or < 2 folds complete.
  */
 export function runWalkForwardValidation(
   strategy: StrategyDefinition,
@@ -42,11 +44,16 @@ export function runWalkForwardValidation(
   const tfMs = TIMEFRAME_MS[config.timeframe];
 
   if (total < 120) {
+    const startTs = sortedTicks[0]?.timestampUtc ?? Date.parse(config.dateFrom) ?? 0;
+    const endTs = sortedTicks[total - 1]?.timestampUtc ?? Date.parse(config.dateTo) ?? 0;
     return {
+      status: 'INSUFFICIENT_DATA',
       mode,
       folds: [],
       holdoutFrom: config.dateFrom,
       holdoutTo: config.dateTo,
+      holdoutStartTs: startTs,
+      holdoutEndTs: endTs,
       holdoutTrades: 0,
       holdoutNetProfit: 0,
       holdoutSharpe: 0,
@@ -55,8 +62,9 @@ export function runWalkForwardValidation(
       combinedOosSharpe: 0,
       combinedOosMaxDrawdownPct: 0,
       parameterStabilityScore: 0,
-      zeroLeakageVerified: true,
-      methodologyNote: 'Insufficient tick observations for multi-fold chronological walk-forward split.',
+      zeroLeakageVerified: false,
+      methodologyNote:
+        'INSUFFICIENT_DATA: At least 120 chronological tick observations are required for multi-fold walk-forward validation.',
     };
   }
 
@@ -64,8 +72,6 @@ export function runWalkForwardValidation(
   const wfTicks = sortedTicks.slice(0, holdoutStartIdx);
   const holdoutTicks = sortedTicks.slice(holdoutStartIdx);
 
-  // Split wfTicks into (foldCount + 1) chronological segments:
-  // Fold k trains on segments [0..k] (anchored) or [k..k] (rolling) and tests on segment [k+1]
   const segCount = foldCount + 1;
   const segLen = Math.floor(wfTicks.length / segCount);
 
@@ -87,16 +93,19 @@ export function runWalkForwardValidation(
     const testSlice = wfTicks.slice(testStartIdx, testEndIdx + 1);
     if (trainSlice.length < 30 || testSlice.length < 20) continue;
 
-    const maxTrainTs = trainSlice[trainSlice.length - 1].timestampUtc;
-    const minTestTs = testSlice[0].timestampUtc;
-    if (maxTrainTs >= minTestTs) {
+    const trainStartTs = trainSlice[0].timestampUtc;
+    const trainEndTs = trainSlice[trainSlice.length - 1].timestampUtc;
+    const testStartTs = testSlice[0].timestampUtc;
+    const testEndTs = testSlice[testSlice.length - 1].timestampUtc;
+
+    if (trainEndTs >= testStartTs) {
       zeroLeakageVerified = false;
     }
 
-    const trainFrom = new Date(trainSlice[0].timestampUtc).toISOString().slice(0, 10);
-    const trainTo = new Date(maxTrainTs).toISOString().slice(0, 10);
-    const testFrom = new Date(minTestTs).toISOString().slice(0, 10);
-    const testTo = new Date(testSlice[testSlice.length - 1].timestampUtc).toISOString().slice(0, 10);
+    const trainFrom = new Date(trainStartTs).toISOString().slice(0, 10);
+    const trainTo = new Date(trainEndTs).toISOString().slice(0, 10);
+    const testFrom = new Date(testStartTs).toISOString().slice(0, 10);
+    const testTo = new Date(testEndTs).toISOString().slice(0, 10);
 
     const optSummary = runOptimisationSearch(
       strategy,
@@ -125,12 +134,37 @@ export function runWalkForwardValidation(
       : sanitizeParamsToStrategy(strategy, config.params);
     chosenParamSnapshots.push(selectedParams);
 
-    const oosRes = runBacktest(strategy, dataset, testSlice, {
-      ...config,
-      dateFrom: testFrom,
-      dateTo: testTo,
-      params: selectedParams,
-    });
+    // Causal indicator warmup strictly from prior historical ticks (< testStartTs)
+    const warmupLookbackStart = Math.max(0, testStartIdx - Math.min(testStartIdx, 600));
+    const priorWarmupTicks = wfTicks.slice(warmupLookbackStart, testStartIdx);
+    const testStartBarBucket = Math.floor(testStartTs / tfMs) * tfMs;
+    const testEndBarBucket = Math.floor(testEndTs / tfMs) * tfMs;
+    const warmupTicksClean = priorWarmupTicks.filter((t) => t.timestampUtc < testStartBarBucket);
+    const combinedOosFeed = [...warmupTicksClean, ...testSlice];
+    const warmupBarBuckets = new Set(
+      warmupTicksClean.map((t) => Math.floor(t.timestampUtc / tfMs) * tfMs)
+    );
+
+    const oosRes = runBacktest(
+      strategy,
+      dataset,
+      combinedOosFeed,
+      {
+        ...config,
+        dateFrom: testFrom,
+        dateTo: testTo,
+        params: selectedParams,
+      },
+      undefined,
+      undefined,
+      undefined,
+      false,
+      undefined,
+      {
+        startTs: testStartBarBucket,
+        endTs: testEndBarBucket,
+      }
+    );
 
     combinedOosTrades += oosRes.analytics.totalTrades;
     combinedOosNetProfit += oosRes.analytics.netProfit;
@@ -145,7 +179,12 @@ export function runWalkForwardValidation(
       trainTo,
       testFrom,
       testTo,
-      trainBars: Math.max(1, Math.round((maxTrainTs - trainSlice[0].timestampUtc) / tfMs)),
+      trainStartTs,
+      trainEndTs,
+      testStartTs,
+      testEndTs,
+      warmupBarsUsed: warmupBarBuckets.size,
+      trainBars: Math.max(1, Math.round((trainEndTs - trainStartTs) / tfMs)),
       testBars: oosRes.bars.length,
       selectedParams,
       trainNetProfit: Number((bestTrain?.netProfit ?? 0).toFixed(2)),
@@ -157,25 +196,55 @@ export function runWalkForwardValidation(
     });
   }
 
-  // Evaluate untouched final holdout period using final fold's selected parameters
+  // Evaluate untouched final holdout period using final fold's selected parameters + causal prior warmup
   const finalParams =
     folds.length > 0
       ? folds[folds.length - 1].selectedParams
       : sanitizeParamsToStrategy(strategy, config.params);
-  const holdoutFrom = new Date(holdoutTicks[0].timestampUtc).toISOString().slice(0, 10);
-  const holdoutTo = new Date(holdoutTicks[holdoutTicks.length - 1].timestampUtc)
-    .toISOString()
-    .slice(0, 10);
+  const holdoutStartTs = holdoutTicks[0].timestampUtc;
+  const holdoutEndTs = holdoutTicks[holdoutTicks.length - 1].timestampUtc;
+  const holdoutFrom = new Date(holdoutStartTs).toISOString().slice(0, 10);
+  const holdoutTo = new Date(holdoutEndTs).toISOString().slice(0, 10);
 
-  const holdoutRes = runBacktest(strategy, dataset, holdoutTicks, {
-    ...config,
-    dateFrom: holdoutFrom,
-    dateTo: holdoutTo,
-    params: finalParams,
-  });
+  const holdoutStartBucket = Math.floor(holdoutStartTs / tfMs) * tfMs;
+  const holdoutEndBucket = Math.floor(holdoutEndTs / tfMs) * tfMs;
+  const holdoutWarmupSlice = wfTicks
+    .slice(Math.max(0, wfTicks.length - 600))
+    .filter((t) => t.timestampUtc < holdoutStartBucket);
+
+  const holdoutRes = runBacktest(
+    strategy,
+    dataset,
+    [...holdoutWarmupSlice, ...holdoutTicks],
+    {
+      ...config,
+      dateFrom: holdoutFrom,
+      dateTo: holdoutTo,
+      params: finalParams,
+    },
+    undefined,
+    undefined,
+    undefined,
+    false,
+    undefined,
+    {
+      startTs: holdoutStartBucket,
+      endTs: holdoutEndBucket,
+    }
+  );
+
+  if (folds.length > 0 && folds[folds.length - 1].testEndTs >= holdoutStartTs) {
+    zeroLeakageVerified = false;
+  }
+
+  const status: WalkForwardReport['status'] =
+    folds.length >= 2 ? 'OK' : 'INSUFFICIENT_DATA';
+  if (status === 'INSUFFICIENT_DATA') {
+    zeroLeakageVerified = false;
+  }
 
   // Parameter stability: fraction of numeric params within +/-35% across adjacent folds
-  let stabilityScore = 100;
+  let stabilityScore = folds.length >= 2 ? 100 : 0;
   if (chosenParamSnapshots.length >= 2) {
     let checks = 0;
     let stable = 0;
@@ -200,10 +269,13 @@ export function runWalkForwardValidation(
       : 0;
 
   return {
+    status,
     mode,
     folds,
     holdoutFrom,
     holdoutTo,
+    holdoutStartTs,
+    holdoutEndTs,
     holdoutTrades: holdoutRes.analytics.totalTrades,
     holdoutNetProfit: Number(holdoutRes.analytics.netProfit.toFixed(2)),
     holdoutSharpe: Number(holdoutRes.analytics.sharpeRatio.toFixed(2)),
@@ -213,6 +285,9 @@ export function runWalkForwardValidation(
     combinedOosMaxDrawdownPct: Number(combinedOosMaxDd.toFixed(2)),
     parameterStabilityScore: stabilityScore,
     zeroLeakageVerified,
-    methodologyNote: `${mode === 'anchored' ? 'Anchored' : 'Rolling'} chronological walk-forward across ${folds.length} validation folds plus an untouched ${holdoutPct}% final holdout period. Each fold optimizes strictly on past training ticks (trainMaxTs < testMinTs).`,
+    methodologyNote:
+      status === 'INSUFFICIENT_DATA'
+        ? `INSUFFICIENT_DATA: Only ${folds.length} valid walk-forward fold(s) formed from ${total} ticks.`
+        : `${mode === 'anchored' ? 'Anchored' : 'Rolling'} chronological walk-forward across ${folds.length} validation folds plus an untouched ${holdoutPct}% final holdout period. Each fold optimizes strictly on past training ticks (trainEndTs < testStartTs) and warms up indicators causally on prior bars before scoring OOS trades.`,
   };
 }

@@ -1,11 +1,13 @@
 import React, { useMemo, useState } from 'react';
 import { Activity, RefreshCw, ShieldAlert } from 'lucide-react';
-import { MonteCarloMode, MonteCarloResult, TradeRecord } from '../types/quant';
+import { MarketRegimeLabel, MonteCarloMode, MonteCarloResult, TradeRecord } from '../types/quant';
 import { runMonteCarloSimulation } from '../engine/monteCarlo';
 
 interface MonteCarloPanelProps {
   trades: Pick<TradeRecord, 'netPnl' | 'spreadCost' | 'slippageCost'>[];
   initialCapital: number;
+  tradeRegimes?: MarketRegimeLabel[];
+  neighboringRunProfits?: number[];
   title?: string;
   subtitle?: string;
 }
@@ -38,13 +40,13 @@ const MODE_LABELS: { value: MonteCarloMode; label: string; hint: string }[] = [
   },
   {
     value: 'parameter_uncertainty',
-    label: 'Parameter Uncertainty (Edge Perturbation)',
-    hint: 'Degrades and perturbs trade expectancy to stress parameter sensitivity.',
+    label: 'Parameter Uncertainty (Edge Perturbation — Not Re-Backtest)',
+    hint: 'Perturbs realized trade expectancy (calibrated by neighbor sweeps when available) — heuristic sensitivity, not indicator re-backtest.',
   },
   {
     value: 'regime_stress',
-    label: 'Regime Stress (Adverse Tail Weighting)',
-    hint: 'Overweights losing and volatile trades to stress adverse market regimes.',
+    label: 'Regime Stress (Causal Volatile/Adverse Weighting)',
+    hint: 'Overweights trades entered during high-volatility/adverse causal historical regimes or loss clusters.',
   },
 ];
 
@@ -54,6 +56,8 @@ const RUIN_CHOICES = [15, 25, 40];
 export const MonteCarloPanel: React.FC<MonteCarloPanelProps> = ({
   trades,
   initialCapital,
+  tradeRegimes,
+  neighboringRunProfits,
   title = 'Monte Carlo Stress & Probability Simulator',
   subtitle,
 }) => {
@@ -68,9 +72,11 @@ export const MonteCarloPanel: React.FC<MonteCarloPanelProps> = ({
         mode,
         iterations,
         ruinThresholdPct,
+        tradeRegimes,
+        neighboringRunProfits,
         seed: 133742 + seedNonce * 977,
       }),
-    [trades, initialCapital, mode, iterations, ruinThresholdPct, seedNonce]
+    [trades, initialCapital, mode, iterations, ruinThresholdPct, tradeRegimes, neighboringRunProfits, seedNonce]
   );
 
   const svgGeometry = useMemo(() => {

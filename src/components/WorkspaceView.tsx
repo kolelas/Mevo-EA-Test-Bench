@@ -23,6 +23,7 @@ import {
 } from '../types/quant';
 import { exportReportCsv, exportReportHtml } from '../engine/backtestEngine';
 import { fetchMt5TerminalStatus } from '../engine/mt5Adapter';
+import { MT5_NATIVE_NOT_CONNECTED_BANNER, Mt5PairingStatus } from '../engine/mt5BridgeContract';
 import {
   MODELLING_OPTIONS,
   modellingToSimulationMode,
@@ -42,6 +43,7 @@ interface WorkspaceViewProps {
   onUpdateParam: (key: string, value: StrategyParamValue) => void;
   onResetParamsToDefaults: () => void;
   onImportStrategyFile: (fileName: string, code: string) => void;
+  onImportMt5Report?: (html: string) => Promise<{ ok: boolean; message: string }>;
   onOpenOptimisation: () => void;
   onRunBacktest: () => void;
 }
@@ -58,10 +60,12 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   onUpdateParam,
   onResetParamsToDefaults,
   onImportStrategyFile,
+  onImportMt5Report,
   onOpenOptimisation,
   onRunBacktest,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const mt5ReportInputRef = useRef<HTMLInputElement>(null);
   const [bottomTab, setBottomTab] = useState<BottomTab>('trades');
   const [selectedTrade, setSelectedTrade] = useState<TradeRecord | null>(null);
   const [focusBarIndex, setFocusBarIndex] = useState<number | null>(null);
@@ -69,7 +73,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   const [replayIndex, setReplayIndex] = useState<number | null>(null);
   const [replayPlaying, setReplayPlaying] = useState<boolean>(false);
   const [replaySpeed, setReplaySpeed] = useState<1 | 5 | 20>(5);
-  const [mt5Status, setMt5Status] = useState<Mt5TerminalStatus | null>(null);
+  const [mt5Status, setMt5Status] = useState<(Mt5TerminalStatus & { pairing?: Mt5PairingStatus }) | null>(null);
+  const [mt5ImportStatus, setMt5ImportStatus] = useState<{ ok: boolean; message: string } | null>(null);
 
   useEffect(() => {
     void fetchMt5TerminalStatus().then(setMt5Status);
@@ -321,7 +326,9 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
             <div className="font-bold">
               {result.executionBackend === 'mt5_not_performed'
                 ? 'TEST NOT PERFORMED — Native MetaTrader 5 Terminal Unavailable'
-                : 'PINE SCRIPT EXECUTION BLOCKED — Unsupported Syntax / Construct'}
+                : result.executionBackend === 'mt5_failed'
+                  ? 'TEST FAILED — MetaTrader 5 Compile / Strategy Tester Validation Error'
+                  : 'PINE SCRIPT EXECUTION BLOCKED — Unsupported Syntax / Construct'}
             </div>
             <p className="text-rose-800">{result.nonExecutionReason}</p>
           </div>
@@ -612,7 +619,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
               {activeStrategy.engine === 'mt5' && (
                 <div className="mt-2 p-2.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2 text-[11px]">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-slate-800">MT5 Execution Adapter</span>
+                    <span className="font-semibold text-slate-800">MT5 Native Bridge</span>
                     <span
                       className={`px-2 py-0.5 rounded-full font-mono text-[10px] font-bold ${
                         mt5Status?.available
@@ -620,11 +627,59 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                           : 'bg-amber-100 text-amber-800'
                       }`}
                     >
-                      {mt5Status?.available ? 'TERMINAL READY' : 'UNAVAILABLE'}
+                      {mt5Status?.available
+                        ? 'TERMINAL READY'
+                        : mt5Status?.pairing?.connectionState || 'NOT CONNECTED'}
                     </span>
                   </div>
-                  {mt5Status && !mt5Status.available && (
-                    <p className="text-slate-600 leading-snug">{mt5Status.reason}</p>
+                  {(!mt5Status || !mt5Status.available) && (
+                    <div className="space-y-1">
+                      <div className="font-semibold text-amber-900">
+                        {mt5Status?.pairing?.statusBanner || MT5_NATIVE_NOT_CONNECTED_BANNER}
+                      </div>
+                      <p className="text-slate-600 leading-snug">
+                        {mt5Status?.pairing?.detailReason ||
+                          mt5Status?.reason ||
+                          'Hosted cloud container cannot invoke Windows terminal64.exe directly.'}
+                      </p>
+                    </div>
+                  )}
+                  {onImportMt5Report && (
+                    <div className="pt-1 border-t border-slate-200/80 space-y-1">
+                      <input
+                        ref={mt5ReportInputRef}
+                        type="file"
+                        accept=".htm,.html"
+                        onChange={async (e) => {
+                          const f = e.target.files?.[0];
+                          if (!f) return;
+                          const html = await f.text();
+                          const status = await onImportMt5Report(html);
+                          setMt5ImportStatus(status);
+                          e.target.value = '';
+                        }}
+                        className="hidden"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => mt5ReportInputRef.current?.click()}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-sky-50 border border-sky-200 text-sky-800 hover:bg-sky-100 font-semibold cursor-pointer"
+                      >
+                        <Upload className="w-3 h-3" />
+                        <span>Import MT5 HTML Report</span>
+                      </button>
+                      {mt5ImportStatus && (
+                        <p
+                          className={
+                            mt5ImportStatus.ok
+                              ? 'text-emerald-700 font-medium'
+                              : 'text-rose-700 font-medium'
+                          }
+                        >
+                          {mt5ImportStatus.message}
+                        </p>
+                      )}
+                    </div>
                   )}
                   <label className="flex items-start gap-2 text-slate-700 cursor-pointer pt-1">
                     <input

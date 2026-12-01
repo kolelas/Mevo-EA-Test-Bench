@@ -168,11 +168,24 @@ test('MQL5 parser extracts inputs, checks DLL safety, generates .ini, and parses
   assert.ok(ini.includes('Model=4'));
   assert.ok(ini.includes('Symbol=EURUSD'));
 
-  const htmlSample = `<table><tr><td>Total Net Profit</td><td>420.50</td></tr><tr><td>2026.09.10 12:00:00</td><td>12</td><td>EURUSD</td><td>buy</td><td>out</td><td>0.10</td><td>1.08600</td><td>10</td><td>-0.35</td><td>0.00</td><td>45.20</td><td>TP</td></tr></table>`;
+  const htmlSample = `<table>
+    <tr><td>Total Net Profit</td><td>44.85</td></tr>
+    <tr><td>2026.09.10 10:00:00</td><td>11</td><td>EURUSD</td><td>buy</td><td>in</td><td>0.10</td><td>1.08150</td><td>10</td><td>-0.35</td><td>0.00</td><td>0.00</td><td>Entry</td></tr>
+    <tr><td>2026.09.10 12:00:00</td><td>12</td><td>EURUSD</td><td>sell</td><td>out</td><td>0.10</td><td>1.08600</td><td>10</td><td>-0.35</td><td>0.00</td><td>45.55</td><td>TP</td></tr>
+  </table>`;
   const report = parseMt5HtmlReport(htmlSample);
-  assert.equal(report.summary['Total Net Profit'], '420.50');
+  assert.equal(report.summary['Total Net Profit'], '44.85');
+  assert.equal(report.validation.valid, true);
+  assert.equal(report.validation.pairedTrades, 1);
   assert.equal(report.trades.length, 1);
-  assert.equal(report.trades[0].netPnl, 45.2);
+  assert.equal(report.trades[0].entryPrice, 1.0815);
+  assert.equal(report.trades[0].holdingMinutes, 120);
+  assert.equal(report.trades[0].netPnl, 44.85);
+
+  const orphanSample = `<table><tr><td>Total Net Profit</td><td>44.85</td></tr><tr><td>2026.09.10 12:00:00</td><td>12</td><td>EURUSD</td><td>sell</td><td>out</td><td>0.10</td><td>1.08600</td><td>10</td><td>-0.35</td><td>0.00</td><td>45.20</td><td>TP</td></tr></table>`;
+  const orphanReport = parseMt5HtmlReport(orphanSample);
+  assert.equal(orphanReport.validation.valid, false);
+  assert.equal(orphanReport.validation.unmatchedCloseDeals, 1);
 });
 
 test('Backtest engine executes Quick OHLC and Precision Tick modes and exports CSV/HTML', () => {

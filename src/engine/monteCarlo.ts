@@ -152,6 +152,37 @@ export function runMonteCarloSimulation(
     'If the input sample contains fewer than 30 trades or relies on synthetic price paths, tail-risk percentiles carry wide sampling error.',
   ];
 
+  const hasNeighborProfits =
+    Array.isArray(options?.neighboringRunProfits) && options.neighboringRunProfits.length >= 3;
+  const hasTradeRegimes =
+    Array.isArray(options?.tradeRegimes) && options.tradeRegimes.length === n && n > 0;
+
+  if (mode === 'parameter_uncertainty') {
+    if (hasNeighborProfits) {
+      assumptions.push(
+        `Neighbor-Calibrated Edge Perturbation: Dispersion scaled from ${options!.neighboringRunProfits!.length} neighboring optimization runs.`
+      );
+    } else {
+      assumptions.push(
+        'Edge-Perturbation Sensitivity (Heuristic — NOT Parameter Re-Backtest): Applies randomized trade-level PnL drag/noise.'
+      );
+      limitations.push(
+        'parameter_uncertainty without neighboringRunProfits perturbs trade PnL rather than re-running indicator/parameter combinations on price bars; run Optimisation sweeps for true parameter sensitivity.'
+      );
+    }
+  }
+  if (mode === 'regime_stress') {
+    if (hasTradeRegimes) {
+      assumptions.push(
+        'Causal Regime-Conditioned Stress: Overweights high-volatility/adverse historical entry regimes derived strictly from prior bars.'
+      );
+    } else {
+      limitations.push(
+        'Causal tradeRegimes were not provided; regime_stress fell back to overweighting losing-trade clusters rather than bar-level ATR/ADX regimes.'
+      );
+    }
+  }
+
   if (n === 0) {
     return {
       mode,
@@ -203,6 +234,27 @@ export function runMonteCarloSimulation(
     .map((v, i) => ({ v, i }))
     .filter((x) => x.v <= 0)
     .map((x) => x.i);
+
+  // Compute empirical neighbor return ratio dispersion if neighboringRunProfits provided
+  const neighborRatios: number[] = [];
+  if (hasNeighborProfits) {
+    const baseNet = Math.abs(baselineStats.netProfit) > 1 ? baselineStats.netProfit : avgAbsPnl * Math.max(1, n);
+    for (const np of options!.neighboringRunProfits!) {
+      const ratio = Math.max(-2, Math.min(2, np / Math.max(1, Math.abs(baseNet))));
+      neighborRatios.push(ratio);
+    }
+  }
+
+  // Partition trade indices by causal high-vol / adverse regime when tradeRegimes supplied
+  const adverseRegimeIndices: number[] = [];
+  if (hasTradeRegimes) {
+    const regs = options!.tradeRegimes!;
+    for (let i = 0; i < n; i++) {
+      if (regs[i] === 'ranging_high_vol' || regs[i] === 'trending_high_vol' || pnls[i] < 0) {
+        adverseRegimeIndices.push(i);
+      }
+    }
+  }
 
   const rng = seededPrng(seed + iterations * 31 + n * 17);
   const finalProfits: number[] = new Array(iterations);
@@ -265,19 +317,26 @@ export function runMonteCarloSimulation(
         }
       }
     } else if (mode === 'parameter_uncertainty') {
-      // Simulate parameter neighborhood instability by random multiplicative/additive edge perturbation
-      const regimeBias = (rng() - 0.58) * 0.25;
+      const neighborScale =
+        neighborRatios.length > 0
+          ? neighborRatios[Math.floor(rng() * neighborRatios.length)]
+          : 1 + (rng() - 0.58) * 0.25;
       for (let i = 0; i < n; i++) {
         const pick = Math.floor(rng() * n);
         const val = pnls[pick];
-        workArr[i] = val + regimeBias * Math.abs(val) + (rng() - 0.52) * avgAbsPnl * 0.22;
+        workArr[i] =
+          neighborRatios.length > 0
+            ? val * (0.7 + 0.3 * neighborScale) + (rng() - 0.5) * avgAbsPnl * 0.15
+            : val * neighborScale + (rng() - 0.52) * avgAbsPnl * 0.22;
       }
     } else if (mode === 'regime_stress') {
-      // Overweight adverse/losing trade clusters (40% higher frequency of drawdown regime draws)
+      const stressPool = adverseRegimeIndices.length > 0 ? adverseRegimeIndices : losingIndices;
+      const stressWeight = adverseRegimeIndices.length > 0 ? 0.55 : 0.35;
       for (let i = 0; i < n; i++) {
-        if (losingIndices.length > 0 && rng() < 0.35) {
-          const lIdx = losingIndices[Math.floor(rng() * losingIndices.length)];
-          workArr[i] = pnls[lIdx] * (1 + rng() * 0.25);
+        if (stressPool.length > 0 && rng() < stressWeight) {
+          const sIdx = stressPool[Math.floor(rng() * stressPool.length)];
+          const mult = pnls[sIdx] < 0 ? 1 + rng() * 0.25 : 0.85 + rng() * 0.25;
+          workArr[i] = pnls[sIdx] * mult;
         } else {
           workArr[i] = pnls[Math.floor(rng() * n)];
         }

@@ -25,6 +25,7 @@ import {
   FullMt5ReportModel,
 } from '../engine/mt5ReportSummary';
 import { PRESET_DATASETS } from '../engine/presets';
+import { classifyBarRegimes } from '../engine/regimes';
 import { generateMt5SetFile } from '../engine/strategyImport';
 import { runWalkForwardValidation } from '../engine/walkForward';
 import { D3EquityChart } from './D3EquityChart';
@@ -108,6 +109,14 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     () => buildNonTechnicalSummary(activeReport),
     [activeReport]
   );
+
+  const causalTradeRegimes = useMemo(() => {
+    if (!result || result.bars.length === 0 || result.trades.length === 0) return undefined;
+    const { barRegimes } = classifyBarRegimes(result.bars);
+    return result.trades.map(
+      (t) => barRegimes[Math.max(0, Math.min(barRegimes.length - 1, t.entryBarIndex))] || 'ranging_low_vol'
+    );
+  }, [result]);
 
   const triggerDownload = (content: string, filename: string, mime: string) => {
     const blob = new Blob([content], { type: mime });
@@ -601,15 +610,64 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                         label: 'Stop-Out Events',
                         val: String(result.analytics.gridExposure?.stopOutEvents ?? 0),
                       },
+                      {
+                        label: 'HAC t-Stat / p-Val',
+                        val:
+                          result.analytics.advancedStats.hacTStatistic !== undefined
+                            ? `${result.analytics.advancedStats.hacTStatistic.toFixed(2)} / ${(result.analytics.advancedStats.hacPValueApprox ?? 1).toFixed(3)}`
+                            : 'N/A',
+                      },
+                      {
+                        label: 'DSR Variance Source',
+                        val: `${result.analytics.advancedStats.dsrTrialVarianceSource || 'single_run'} (${(result.analytics.advancedStats.dsrTrialVarianceUsed ?? 0).toFixed(4)})`,
+                      },
+                      {
+                        label: 'Bar Step / Missing Gaps',
+                        val: result.analytics.advancedStats.timestampSpacing
+                          ? `${Math.round(result.analytics.advancedStats.timestampSpacing.medianStepMs / 60_000)}m / ${result.analytics.advancedStats.timestampSpacing.missingBarIntervals}`
+                          : 'N/A',
+                      },
+                      {
+                        label: 'CSCV PBO',
+                        val:
+                          result.analytics.advancedStats.pboEstimatePct !== null
+                            ? `${result.analytics.advancedStats.pboEstimatePct.toFixed(1)}%`
+                            : 'Run Sweep',
+                      },
                     ].map((item) => (
                       <div key={item.label} className="p-3 rounded-xl bg-slate-50 border border-slate-200">
                         <div className="text-[11px] text-slate-500">{item.label}</div>
-                        <div className="font-mono tabular-nums font-bold text-slate-900 mt-0.5">
+                        <div className="font-mono tabular-nums font-bold text-slate-900 mt-0.5 truncate" title={item.val}>
                           {item.val}
                         </div>
                       </div>
                     ))}
                   </div>
+
+                  {result.analytics.advancedStats.descriptiveVsValidatedNotes && (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-[11px] bg-slate-50 border border-slate-200 rounded-xl p-3.5 text-slate-600">
+                      <div>
+                        <div className="font-bold text-slate-800 mb-1">
+                          Descriptive Historical Diagnostics (Full-Window)
+                        </div>
+                        <ul className="list-disc list-inside space-y-0.5">
+                          {result.analytics.advancedStats.descriptiveVsValidatedNotes.descriptive.map((n, i) => (
+                            <li key={i}>{n}</li>
+                          ))}
+                        </ul>
+                      </div>
+                      <div>
+                        <div className="font-bold text-slate-800 mb-1">
+                          Validated / Multiple-Testing Adjustments
+                        </div>
+                        <ul className="list-disc list-inside space-y-0.5">
+                          {result.analytics.advancedStats.descriptiveVsValidatedNotes.validated.map((n, i) => (
+                            <li key={i}>{n}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    </div>
+                  )}
                 </section>
               )}
 
@@ -751,14 +809,16 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                     <div className="flex flex-wrap items-center gap-3 text-xs font-mono">
                       <span
                         className={`px-2.5 py-1 rounded-full font-semibold ${
-                          wfReport.zeroLeakageVerified
+                          wfReport.status === 'OK' && wfReport.zeroLeakageVerified
                             ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
                             : 'bg-rose-50 text-rose-800 border border-rose-200'
                         }`}
                       >
-                        {wfReport.zeroLeakageVerified
-                          ? 'ZERO LEAKAGE VERIFIED (trainMaxTs < testMinTs)'
-                          : 'CHRONOLOGICAL OVERLAP WARNING'}
+                        {wfReport.status === 'INSUFFICIENT_DATA'
+                          ? 'INSUFFICIENT DATA FOR WALK-FORWARD'
+                          : wfReport.zeroLeakageVerified
+                            ? 'ZERO LEAKAGE VERIFIED (trainEndTs < testStartTs)'
+                            : 'CHRONOLOGICAL OVERLAP WARNING'}
                       </span>
                       <span className="px-2.5 py-1 rounded-full bg-slate-100 text-slate-800">
                         Param Stability: {wfReport.parameterStabilityScore.toFixed(1)}%
@@ -778,6 +838,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                             <th className="py-2 px-3">Fold</th>
                             <th className="py-2 px-3">Train Window</th>
                             <th className="py-2 px-3">OOS Test Window</th>
+                            <th className="py-2 px-3 text-right">Warmup Bars</th>
                             <th className="py-2 px-3 text-right">Train Net</th>
                             <th className="py-2 px-3 text-right">OOS Trades</th>
                             <th className="py-2 px-3 text-right">OOS Sharpe</th>
@@ -794,6 +855,9 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                               </td>
                               <td className="py-2 px-3 text-slate-800">
                                 {f.testFrom} → {f.testTo}
+                              </td>
+                              <td className="py-2 px-3 text-right text-slate-500">
+                                {f.warmupBarsUsed ?? 0}
                               </td>
                               <td className="py-2 px-3 text-right text-slate-700">
                                 ${f.trainNetProfit.toFixed(2)}
@@ -825,6 +889,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               <MonteCarloPanel
                 trades={result.trades}
                 initialCapital={result.config.initialCapital}
+                tradeRegimes={causalTradeRegimes}
                 title={`Monte Carlo Stress & Probability Simulation — ${result.config.strategyName}`}
                 subtitle={`Simulating ${result.trades.length} closed trades across ${result.config.symbol} ${result.config.timeframe} with 7 resampling/stress modes.`}
               />

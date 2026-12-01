@@ -54,6 +54,7 @@ import {
   setAllTunableAxesEnabled,
 } from '../engine/genericOptimiser';
 import { applyGeminiDirectivesToAxes } from '../engine/geminiDirector';
+import { classifyBarRegimes } from '../engine/regimes';
 import { generateMt5SetFile } from '../engine/strategyImport';
 import { MonteCarloPanel } from './MonteCarloPanel';
 
@@ -428,6 +429,21 @@ export const OptimisationView: React.FC<OptimisationViewProps> = ({
   const sweptParamColumns = useMemo(
     () => activeAxes.filter((a) => a.values.length > 1).slice(0, 10),
     [activeAxes]
+  );
+
+  const mcTradeRegimes = useMemo(() => {
+    if (!mcTargetResult || mcTargetResult.bars.length === 0 || mcTargetResult.trades.length === 0) {
+      return undefined;
+    }
+    const { barRegimes } = classifyBarRegimes(mcTargetResult.bars);
+    return mcTargetResult.trades.map(
+      (t) => barRegimes[Math.max(0, Math.min(barRegimes.length - 1, t.entryBarIndex))] || 'ranging_low_vol'
+    );
+  }, [mcTargetResult]);
+
+  const neighboringRunProfits = useMemo(
+    () => (summary ? summary.runs.slice(0, 15).map((r) => r.netProfit) : undefined),
+    [summary]
   );
 
   return (
@@ -1320,6 +1336,8 @@ export const OptimisationView: React.FC<OptimisationViewProps> = ({
         <MonteCarloPanel
           trades={mcTargetResult.trades}
           initialCapital={config.initialCapital}
+          tradeRegimes={mcTradeRegimes}
+          neighboringRunProfits={neighboringRunProfits}
           title={`Monte Carlo Validation — Pass #${mcTargetRun.passNumber} (${optSymbol} ${optTimeframe})`}
           subtitle={`Simulating ${mcTargetResult.trades.length} realized trades from Pass #${mcTargetRun.passNumber} (Profit/DD ${mcTargetRun.profitToDrawdownRatio.toFixed(2)}x) across randomized equity paths.`}
         />

@@ -26,6 +26,7 @@ import {
   parseSupervisorVerdictInput,
   renderReviewPackageMarkdown,
 } from '../engine/supervisor';
+import type { IntegrationSystemStatus } from '../engine/providerContracts';
 
 interface SupervisorViewProps {
   activeStrategy: StrategyDefinition;
@@ -56,21 +57,15 @@ interface SupervisorServerLogItem {
   error?: string;
 }
 
-const DEFAULT_CHANGED_FILES = [
-  'server.ts',
-  'src/types/quant.ts',
-  'src/engine/marketData.ts',
-  'src/engine/presets.ts',
-  'src/engine/pineRuntime.ts',
-  'src/engine/mt5Adapter.ts',
-  'src/engine/statistics.ts',
-  'src/engine/regimes.ts',
-  'src/engine/executionModel.ts',
-  'src/engine/monteCarlo.ts',
-  'src/engine/walkForward.ts',
-  'src/engine/backtestEngine.ts',
-  'src/engine/supervisor.ts',
-];
+interface SupervisorGitContext {
+  available: boolean;
+  branch?: string | null;
+  commitSha: string;
+  diffAvailable: boolean;
+  changedFiles: string[];
+  codeDiffs: string;
+  note?: string;
+}
 
 const SEVERITY_BADGE: Record<SupervisorSeverity, string> = {
   CRITICAL: 'bg-rose-600 text-white border-rose-700',
@@ -112,6 +107,8 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
   const [activeVerdict, setActiveVerdict] = useState<SupervisorVerdict | null>(null);
 
   const [serverStatus, setServerStatus] = useState<SupervisorServerStatus | null>(null);
+  const [gitContext, setGitContext] = useState<SupervisorGitContext | null>(null);
+  const [integrations, setIntegrations] = useState<IntegrationSystemStatus | null>(null);
   const [logs, setLogs] = useState<SupervisorServerLogItem[]>([]);
   const [selectedModel, setSelectedModel] = useState<string>('gpt-4.1');
   const [maxTokens, setMaxTokens] = useState<number>(1800);
@@ -122,9 +119,11 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
 
   const refreshServerSupervisor = async () => {
     try {
-      const [statusResp, logsResp] = await Promise.all([
+      const [statusResp, logsResp, gitResp, intResp] = await Promise.all([
         fetch('/api/supervisor/status'),
         fetch('/api/supervisor/logs'),
+        fetch('/api/supervisor/git-context'),
+        fetch('/api/integrations/status'),
       ]);
       if (statusResp.ok) {
         const st = (await statusResp.json()) as SupervisorServerStatus;
@@ -134,6 +133,14 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
       if (logsResp.ok) {
         const lg = (await logsResp.json()) as { items?: SupervisorServerLogItem[] };
         if (Array.isArray(lg.items)) setLogs(lg.items);
+      }
+      if (gitResp.ok) {
+        const gc = (await gitResp.json()) as SupervisorGitContext;
+        setGitContext(gc);
+      }
+      if (intResp.ok) {
+        const is = (await intResp.json()) as IntegrationSystemStatus;
+        setIntegrations(is);
       }
     } catch {
       // Leave null when server unreachable
@@ -145,10 +152,13 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
   }, []);
 
   const handleBuildPackage = (): SupervisorReviewPackage => {
+    const hasGit = Boolean(gitContext?.available);
     const pkg = buildSupervisorReviewPackage({
       phase,
+      gitCommitSha: hasGit ? gitContext!.commitSha : 'UNAVAILABLE',
+      diffAvailable: Boolean(gitContext?.diffAvailable),
       taskAndAcceptanceCriteria: taskCriteria,
-      changedFiles: DEFAULT_CHANGED_FILES,
+      changedFiles: hasGit ? gitContext!.changedFiles : [],
       relevantFiles: [
         {
           path: `active_strategy/${activeStrategy.name.replace(/\s+/g, '_')}.${
@@ -157,8 +167,9 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
           excerpt: activeStrategy.code.slice(0, 4500),
         },
       ],
-      codeDiffs:
-        'See changed files list and runtime context; paste git diff output here for external differential audits.',
+      codeDiffs: hasGit
+        ? gitContext!.codeDiffs
+        : 'UNAVAILABLE: Real git diff unavailable in current hosted runtime.',
       testCommandsAndOutput: testCommandsText,
       knownLimitationsAndDefects: limitationsText
         .split('\n')
@@ -210,6 +221,8 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
     try {
       const parsed = parseSupervisorVerdictInput(payload, {
         fallbackPackageId: reviewPkg?.packageId || 'REV-MANUAL',
+        expectedCommitSha: reviewPkg?.gitCommitSha,
+        expectedReviewPackageHash: reviewPkg?.reviewPackageHash,
         mode: 'manual_chatgpt_free',
         model: 'ChatGPT Free (Manual)',
       });
@@ -296,7 +309,7 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 shrink-0 text-xs">
+        <div className="flex flex-col items-end gap-2 shrink-0 text-xs">
           <div
             className={`px-3.5 py-2 rounded-xl border font-mono ${
               serverStatus?.configured
@@ -306,12 +319,17 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
           >
             <div>
               OpenAI API (Mode B):{' '}
-              <strong>{serverStatus?.configured ? 'CONFIGURED' : 'UNAVAILABLE'}</strong>
+              <strong>{serverStatus?.configured ? 'CONFIGURED' : 'NOT CONFIGURED'}</strong>
             </div>
             <div className="text-[11px] opacity-80">
               Mode A (ChatGPT Free Package): READY
             </div>
           </div>
+          {integrations && (
+            <div className="text-[10px] font-mono text-amber-200">
+              {integrations.mt5NativeBanner}
+            </div>
+          )}
         </div>
       </section>
 
@@ -353,7 +371,7 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
               </label>
               <textarea
                 id="sup-criteria"
-                rows={2}
+                rows={3}
                 value={taskCriteria}
                 onChange={(e) => setTaskCriteria(e.target.value)}
                 className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900"
@@ -367,7 +385,7 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
                 </label>
                 <textarea
                   id="sup-limits"
-                  rows={3}
+                  rows={4}
                   value={limitationsText}
                   onChange={(e) => setLimitationsText(e.target.value)}
                   className="w-full bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-2 text-slate-800 text-[11px]"
@@ -379,7 +397,7 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
                 </label>
                 <textarea
                   id="sup-questions"
-                  rows={3}
+                  rows={4}
                   value={questionsText}
                   onChange={(e) => setQuestionsText(e.target.value)}
                   className="w-full bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-2 text-slate-800 text-[11px]"
@@ -452,9 +470,14 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
             {reviewPkg && (
               <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-[11px] font-mono text-slate-700 flex flex-wrap items-center justify-between gap-2">
                 <span>
-                  Package Ready: <strong>{reviewPkg.packageId}</strong> ·{' '}
-                  {reviewPkg.changedFiles.length} changed files ·{' '}
-                  {reviewPkg.quantitativeFormulas.length} formulas
+                  Package: <strong>{reviewPkg.packageId}</strong> · SHA:{' '}
+                  <strong>
+                    {reviewPkg.gitCommitSha === 'UNAVAILABLE'
+                      ? 'UNAVAILABLE'
+                      : reviewPkg.gitCommitSha.slice(0, 10)}
+                  </strong>{' '}
+                  · Hash: <strong>{reviewPkg.reviewPackageHash.slice(0, 12)}</strong> ·{' '}
+                  {reviewPkg.changedFiles.length} changed files
                 </span>
                 <span className="text-emerald-700 font-semibold">8/8 Audit Sections Included</span>
               </div>
@@ -695,6 +718,22 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
                   VERDICT: {blockingCount > 0 ? 'BLOCKED' : activeVerdict.verdict}
                 </span>
                 <span>Package: {activeVerdict.packageId}</span>
+                {activeVerdict.bindingStatus && (
+                  <>
+                    <span>·</span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full font-bold ${
+                        activeVerdict.bindingStatus === 'MATCHED'
+                          ? 'bg-emerald-500/30 text-emerald-100'
+                          : activeVerdict.bindingStatus === 'MISMATCH'
+                            ? 'bg-rose-500/40 text-rose-100'
+                            : 'bg-white/10 text-slate-200'
+                      }`}
+                    >
+                      Binding: {activeVerdict.bindingStatus}
+                    </span>
+                  </>
+                )}
                 <span>·</span>
                 <span>Model: {activeVerdict.model}</span>
                 <span>·</span>
@@ -741,6 +780,11 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
                       <span className="font-mono font-bold text-slate-900">
                         {f.id} · {f.file}:{f.lines}
                       </span>
+                      {f.importedResolvedClaimed && (
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-100 text-amber-800 border border-amber-300">
+                          Imported resolved=true forced unresolved
+                        </span>
+                      )}
                     </div>
                     <button
                       type="button"

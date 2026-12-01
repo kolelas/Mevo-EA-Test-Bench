@@ -7,17 +7,96 @@ import {
 
 export function resolveInstrumentSpec(dataset: DatasetInfo): InstrumentSpec {
   if (dataset.instrumentSpec) return dataset.instrumentSpec;
+  const upper = dataset.symbol.toUpperCase();
+  const isCrypto = dataset.assetClass === 'Crypto';
+  let baseCurrency = upper.slice(0, 3);
+  let quoteCurrency = 'USD';
+  if (/^[A-Z]{6}$/.test(upper)) {
+    baseCurrency = upper.slice(0, 3);
+    quoteCurrency = upper.slice(3, 6);
+  } else if (upper.endsWith('USDT') || upper.endsWith('USDC')) {
+    baseCurrency = upper.slice(0, upper.length - 4);
+    quoteCurrency = 'USD';
+  }
   return {
     contractSize: dataset.contractSize,
     tickSize: dataset.pipSize / 10,
     tickValue: dataset.contractSize * (dataset.pipSize / 10),
     pipSize: dataset.pipSize,
-    marginLeverage: 100,
+    marginLeverage: isCrypto ? 10 : 100,
     stopOutLevelPct: 50,
     swapLongPerLot: -4.0,
     swapShortPerLot: 0.5,
     accountCurrency: 'USD',
+    baseCurrency,
+    quoteCurrency,
+    tripleSwapDay: isCrypto ? null : 3,
+    rolloverHourUtc: 0,
+    swapType: 'usd_per_lot',
   };
+}
+
+function resolvePairCurrencies(
+  symbol: string,
+  spec: InstrumentSpec
+): { base: string; quote: string; acct: string } {
+  const upper = symbol.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const acct = (spec.accountCurrency || 'USD').toUpperCase();
+  if (spec.baseCurrency && spec.quoteCurrency) {
+    return {
+      base: spec.baseCurrency.toUpperCase(),
+      quote: spec.quoteCurrency.toUpperCase(),
+      acct,
+    };
+  }
+  if (/^[A-Z]{6}$/.test(upper)) {
+    return { base: upper.slice(0, 3), quote: upper.slice(3, 6), acct };
+  }
+  if (upper.endsWith('USDT') || upper.endsWith('USDC') || upper.endsWith('BUSD')) {
+    return { base: upper.slice(0, upper.length - 4), quote: 'USD', acct };
+  }
+  if (upper.endsWith('USD')) {
+    return { base: upper.slice(0, upper.length - 3), quote: 'USD', acct };
+  }
+  return { base: upper, quote: acct, acct };
+}
+
+/**
+ * Converts a raw price difference (quote currency per unit) into account currency (USD).
+ * Handles:
+ * - USD-quoted pairs (EURUSD, XAUUSD, BTCUSDT): priceDiff * contractSize * lots
+ * - USD-base pairs (USDJPY, USDCAD, USDCHF): (priceDiff * contractSize * lots) / currentPrice
+ * - Cross pairs (GBPJPY, EURGBP): uses spec.conversionRateToAccountUsd when supplied, else calibrated tickValue ratio
+ */
+export function computePriceDeltaToUsd(
+  priceDiff: number,
+  lots: number,
+  currentPrice: number,
+  spec: InstrumentSpec,
+  symbol: string
+): number {
+  if (!Number.isFinite(priceDiff) || !Number.isFinite(lots) || lots <= 0) return 0;
+  const { base, quote, acct } = resolvePairCurrencies(symbol, spec);
+  const quoteNorm = quote === 'USDT' || quote === 'USDC' ? 'USD' : quote;
+
+  if (quoteNorm === acct) {
+    return priceDiff * spec.contractSize * lots;
+  }
+  if (base === acct) {
+    const refPrice = currentPrice > 1e-9 ? currentPrice : 1;
+    return (priceDiff * spec.contractSize * lots) / refPrice;
+  }
+  if (
+    typeof spec.conversionRateToAccountUsd === 'number' &&
+    Number.isFinite(spec.conversionRateToAccountUsd) &&
+    spec.conversionRateToAccountUsd > 0
+  ) {
+    return priceDiff * spec.contractSize * lots * spec.conversionRateToAccountUsd;
+  }
+  if (spec.tickSize > 0 && spec.tickValue > 0) {
+    return (priceDiff / spec.tickSize) * spec.tickValue * lots;
+  }
+  return priceDiff * spec.contractSize * lots;
 }
 
 /**
@@ -29,13 +108,35 @@ export function computeRequiredMarginUsd(
   spec: InstrumentSpec,
   symbol: string
 ): number {
-  const notional = lots * spec.contractSize * (symbol.endsWith('USD') ? price : 1);
-  return Math.max(0, notional / Math.max(1, spec.marginLeverage));
+  if (lots <= 0) return 0;
+  const { base, quote, acct } = resolvePairCurrencies(symbol, spec);
+  const quoteNorm = quote === 'USDT' || quote === 'USDC' ? 'USD' : quote;
+
+  let notionalUsd: number;
+  if (base === acct) {
+    // e.g. USDJPY: 1 lot = $100,000 base notional
+    notionalUsd = lots * spec.contractSize;
+  } else if (quoteNorm === acct) {
+    // e.g. EURUSD, XAUUSD, BTCUSDT: base quantity * price in USD
+    notionalUsd = lots * spec.contractSize * Math.max(0, price);
+  } else if (
+    typeof spec.conversionRateToAccountUsd === 'number' &&
+    Number.isFinite(spec.conversionRateToAccountUsd) &&
+    spec.conversionRateToAccountUsd > 0
+  ) {
+    // e.g. GBPJPY: notional in quote (price * contractSize * lots) converted to USD
+    notionalUsd = lots * spec.contractSize * Math.max(0, price) * spec.conversionRateToAccountUsd;
+  } else {
+    notionalUsd = lots * spec.contractSize;
+  }
+
+  return Math.max(0, notionalUsd / Math.max(1, spec.marginLeverage));
 }
 
 /**
- * Computes overnight swap / rollover financing cost across UTC day boundaries.
- * Applies triple swap on Wednesday (UTC day === 3) for spot FX/Metals.
+ * Computes overnight swap / rollover financing cost across rollover boundaries.
+ * Respects instrumentSpec.rolloverHourUtc (default 0 UTC), instrumentSpec.tripleSwapDay
+ * (default Wednesday=3 for non-24x7 assets, null for crypto), and instrumentSpec.swapType.
  */
 export function computeOvernightSwapUsd(
   entryTimeMs: number,
@@ -43,22 +144,45 @@ export function computeOvernightSwapUsd(
   direction: 'long' | 'short',
   lots: number,
   spec: InstrumentSpec,
-  is24x7Crypto = false
+  is24x7Crypto = false,
+  referencePrice = 1
 ): number {
   if (exitTimeMs <= entryTimeMs || lots <= 0) return 0;
   const dayMs = 86_400_000;
-  const startDay = Math.floor(entryTimeMs / dayMs);
-  const endDay = Math.floor(exitTimeMs / dayMs);
+  const rolloverHour = Math.max(0, Math.min(23, Math.floor(spec.rolloverHourUtc ?? 0)));
+  const offsetMs = rolloverHour * 3_600_000;
+
+  const startDay = Math.floor((entryTimeMs - offsetMs) / dayMs);
+  const endDay = Math.floor((exitTimeMs - offsetMs) / dayMs);
   if (endDay <= startDay) return 0;
 
-  const dailyRate = direction === 'long' ? spec.swapLongPerLot : spec.swapShortPerLot;
-  let totalSwap = 0;
+  const rawRate = direction === 'long' ? spec.swapLongPerLot : spec.swapShortPerLot;
+  let dailyUsdPerLot = rawRate;
+  if (spec.swapType === 'points') {
+    const pointValuePerLot =
+      spec.tickSize > 0 && spec.tickValue > 0
+        ? spec.tickValue
+        : spec.contractSize * (spec.pipSize / 10);
+    dailyUsdPerLot = rawRate * pointValuePerLot;
+  } else if (spec.swapType === 'percentage') {
+    // Annual % financing divided by 360 days applied to 1-lot notional
+    const notionalPerLot = spec.contractSize * Math.max(1e-6, referencePrice);
+    dailyUsdPerLot = (rawRate / 100 / 360) * notionalPerLot;
+  }
 
+  const tripleDay =
+    is24x7Crypto
+      ? null
+      : spec.tripleSwapDay === undefined
+        ? 3
+        : spec.tripleSwapDay;
+
+  let totalSwap = 0;
   for (let d = startDay + 1; d <= endDay; d++) {
-    const dt = new Date(d * dayMs);
+    const dt = new Date(d * dayMs + offsetMs);
     const weekday = dt.getUTCDay();
-    const mult = !is24x7Crypto && weekday === 3 ? 3 : 1;
-    totalSwap += dailyRate * lots * mult;
+    const mult = tripleDay !== null && weekday === tripleDay ? 3 : 1;
+    totalSwap += dailyUsdPerLot * lots * mult;
   }
   // Convention: positive swapCost in TradeRecord represents net cost (negative swap credit reduces cost)
   return Number((-totalSwap).toFixed(2));
@@ -112,14 +236,19 @@ export function summarizeGridExposure(
   maxMarginUsedUsd: number,
   initialCapital: number,
   stopOutEvents: number,
-  spec: InstrumentSpec
+  spec: InstrumentSpec,
+  referencePrice = 1,
+  symbol = 'EURUSD'
 ): GridExposureMetrics {
   const maxMarginUtilizationPct =
     initialCapital > 0 ? Number(((maxMarginUsedUsd / initialCapital) * 100).toFixed(2)) : 0;
-  const pipValTotal = Math.max(0.01, maxOpenLots * spec.contractSize * spec.pipSize);
+  const onePipUsdTotal = Math.max(
+    0.01,
+    computePriceDeltaToUsd(spec.pipSize, Math.max(0.01, maxOpenLots), referencePrice, spec, symbol)
+  );
   const stopOutReserve = initialCapital * (1 - spec.stopOutLevelPct / 100);
   const adverseMoveToStopOutPips =
-    maxOpenLots > 0 ? Number((stopOutReserve / pipValTotal).toFixed(1)) : null;
+    maxOpenLots > 0 ? Number((stopOutReserve / onePipUsdTotal).toFixed(1)) : null;
 
   return {
     isGridOrMartingale,

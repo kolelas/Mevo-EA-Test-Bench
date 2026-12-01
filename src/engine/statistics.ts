@@ -2,6 +2,7 @@ import {
   AdvancedQuantStats,
   EquityPoint,
   Timeframe,
+  TimestampSpacingReport,
   TradeRecord,
 } from '../types/quant';
 
@@ -22,6 +23,25 @@ export function periodsPerYearForTimeframe(timeframe: Timeframe, is24x7 = false)
       return tradingDays * 288;
     case 'M1':
       return tradingDays * 1440;
+  }
+}
+
+export function timeframeStepMs(timeframe: Timeframe): number {
+  switch (timeframe) {
+    case 'M1':
+      return 60_000;
+    case 'M5':
+      return 300_000;
+    case 'M15':
+      return 900_000;
+    case 'M30':
+      return 1_800_000;
+    case 'H1':
+      return 3_600_000;
+    case 'H4':
+      return 14_400_000;
+    case 'D1':
+      return 86_400_000;
   }
 }
 
@@ -52,23 +72,103 @@ export function normalCdf(x: number): number {
 }
 
 /**
- * Bailey & Lopez de Prado (2014) Deflated Sharpe Ratio (DSR).
- * Adjusts observed non-annualized Sharpe for skewness, kurtosis, sample length,
- * and multiple testing across N independent strategy trials.
+ * Acklam rational approximation for inverse standard normal CDF Phi^{-1}(p).
+ * Relative accuracy ~1.15e-9 across (0, 1).
  */
-export function computeDeflatedSharpeRatio(
+export function inverseNormalCdf(p: number): number {
+  const clamped = Math.min(1 - 1e-12, Math.max(1e-12, p));
+  const a = [
+    -3.969683028665376e1,
+    2.209460984245205e2,
+    -2.759285104469687e2,
+    1.38357751867269e2,
+    -3.066479806614716e1,
+    2.506628277459239,
+  ];
+  const b = [
+    -5.447609879822406e1,
+    1.615858368580409e2,
+    -1.556989798598866e2,
+    6.680131188771972e1,
+    -1.328068155288572e1,
+  ];
+  const c = [
+    -7.784894002430293e-3,
+    -3.223964580411365e-1,
+    -2.400758277161838,
+    -2.549732539343734,
+    4.374664141464968,
+    2.938163982698783,
+  ];
+  const d = [
+    7.784695709041462e-3,
+    3.224671290700398e-1,
+    2.445134137142996,
+    3.754408661907416,
+  ];
+  const pLow = 0.02425;
+  const pHigh = 1 - pLow;
+
+  if (clamped < pLow) {
+    const q = Math.sqrt(-2 * Math.log(clamped));
+    return (
+      (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) /
+      ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1)
+    );
+  }
+  if (clamped <= pHigh) {
+    const q = clamped - 0.5;
+    const r = q * q;
+    return (
+      ((((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q) /
+      (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1)
+    );
+  }
+  const q = Math.sqrt(-2 * Math.log(1 - clamped));
+  return -(
+    (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) /
+    ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1)
+  );
+}
+
+export interface DsrDetailedResult {
+  dsr: number;
+  varianceUsed: number;
+  varianceSource: 'empirical_trials' | 'single_run' | 'fallback_disclosed';
+  sr0: number;
+}
+
+export function computeDeflatedSharpeRatioDetailed(
   perPeriodReturns: number[],
   trialCount = 1,
-  crossTrialSharpeVariance = 0.04
-): number {
+  options?: {
+    crossTrialSharpeVariance?: number;
+    trialSharpes?: number[];
+  }
+): DsrDetailedResult {
   const T = perPeriodReturns.length;
-  if (T < 5) return 0;
+  const nTrials = Math.max(1, Math.round(trialCount));
+  if (T < 5) {
+    return {
+      dsr: 0,
+      varianceUsed: 0,
+      varianceSource: nTrials <= 1 ? 'single_run' : 'fallback_disclosed',
+      sr0: 0,
+    };
+  }
 
   const mean = perPeriodReturns.reduce((a, b) => a + b, 0) / T;
   const variance =
     perPeriodReturns.reduce((acc, r) => acc + (r - mean) ** 2, 0) / (T - 1);
   const std = Math.sqrt(variance);
-  if (std <= 1e-12) return 0;
+  if (std <= 1e-12) {
+    return {
+      dsr: 0,
+      varianceUsed: 0,
+      varianceSource: nTrials <= 1 ? 'single_run' : 'fallback_disclosed',
+      sr0: 0,
+    };
+  }
 
   const sr = mean / std;
   const m3 =
@@ -76,70 +176,264 @@ export function computeDeflatedSharpeRatio(
   const m4 =
     perPeriodReturns.reduce((acc, r) => acc + ((r - mean) / std) ** 4, 0) / T;
 
-  // Expected maximum Sharpe under null hypothesis across N trials
-  const nTrials = Math.max(1, trialCount);
   let sr0 = 0;
+  let varianceUsed = 0;
+  let varianceSource: DsrDetailedResult['varianceSource'] = 'single_run';
+
   if (nTrials > 1) {
+    if (options?.trialSharpes && options.trialSharpes.length >= 2) {
+      const mS =
+        options.trialSharpes.reduce((a, b) => a + b, 0) / options.trialSharpes.length;
+      const empVar =
+        options.trialSharpes.reduce((s, x) => s + (x - mS) ** 2, 0) /
+        (options.trialSharpes.length - 1);
+      varianceUsed = Math.max(1e-6, empVar);
+      varianceSource = 'empirical_trials';
+    } else if (
+      typeof options?.crossTrialSharpeVariance === 'number' &&
+      Number.isFinite(options.crossTrialSharpeVariance) &&
+      options.crossTrialSharpeVariance > 0
+    ) {
+      varianceUsed = Math.max(1e-6, options.crossTrialSharpeVariance);
+      varianceSource = 'empirical_trials';
+    } else {
+      varianceUsed = 0.04;
+      varianceSource = 'fallback_disclosed';
+    }
+
     const gamma = 0.5772156649;
-    const invNorm1 = Math.sqrt(2 * Math.log(nTrials)) - (Math.log(Math.log(nTrials)) + Math.log(4 * Math.PI)) / (2 * Math.sqrt(2 * Math.log(nTrials)));
-    const z1 = Number.isFinite(invNorm1) && invNorm1 > 0 ? invNorm1 : 1.5;
-    const z2 = Number.isFinite(invNorm1) ? z1 * 0.85 : 1.2;
-    sr0 =
-      Math.sqrt(Math.max(1e-6, crossTrialSharpeVariance)) *
-      ((1 - gamma) * z1 + gamma * z2);
+    const z1 = inverseNormalCdf(1 - 1 / nTrials);
+    const z2 = inverseNormalCdf(1 - 1 / (nTrials * Math.E));
+    sr0 = Math.sqrt(varianceUsed) * ((1 - gamma) * z1 + gamma * z2);
   }
 
   const denomSq = Math.max(1e-9, 1 - m3 * sr + ((m4 - 1) / 4) * sr * sr);
   const zStat = ((sr - sr0) * Math.sqrt(T - 1)) / Math.sqrt(denomSq);
-  return Number(normalCdf(zStat).toFixed(4));
+  return {
+    dsr: Number(normalCdf(zStat).toFixed(4)),
+    varianceUsed: Number(varianceUsed.toFixed(6)),
+    varianceSource,
+    sr0: Number(sr0.toFixed(4)),
+  };
 }
 
 /**
- * Estimates Probability of Backtest Overfitting (PBO) using Combinatorially
- * Symmetric Cross-Validation (CSCV) logic across split segments of multiple trial returns.
+ * Bailey & Lopez de Prado (2014) Deflated Sharpe Ratio (DSR).
+ * Adjusts observed non-annualized Sharpe for skewness, kurtosis, sample length,
+ * and multiple testing across N strategy trials.
  */
-export function estimatePboFromTrialCurves(trialPeriodReturns: number[][]): number | null {
+export function computeDeflatedSharpeRatio(
+  perPeriodReturns: number[],
+  trialCount = 1,
+  crossTrialSharpeVariance?: number,
+  trialSharpes?: number[]
+): number {
+  return computeDeflatedSharpeRatioDetailed(perPeriodReturns, trialCount, {
+    crossTrialSharpeVariance,
+    trialSharpes,
+  }).dsr;
+}
+
+function calcSimpleSharpe(arr: number[]): number {
+  if (arr.length < 2) return 0;
+  const m = arr.reduce((a, b) => a + b, 0) / arr.length;
+  let sq = 0;
+  for (let i = 0; i < arr.length; i++) {
+    const d = arr[i] - m;
+    sq += d * d;
+  }
+  const sd = Math.sqrt(sq / (arr.length - 1));
+  return sd > 1e-12 ? m / sd : 0;
+}
+
+function generateHalfCombinations(S: number): number[][] {
+  const half = S / 2;
+  const results: number[][] = [];
+  const current: number[] = [];
+
+  const backtrack = (start: number) => {
+    if (current.length === half) {
+      results.push([...current]);
+      return;
+    }
+    for (let i = start; i <= S - (half - current.length); i++) {
+      current.push(i);
+      backtrack(i + 1);
+      current.pop();
+    }
+  };
+  backtrack(0);
+  return results;
+}
+
+/**
+ * Genuine Combinatorially Symmetric Cross-Validation (CSCV) PBO (Bailey et al. 2017).
+ * Partitions aligned trial return series into S even chronological blocks (S=4 -> 6 splits,
+ * S=6 -> 20 splits, S=8 -> 70 splits depending on sample length), evaluates every symmetric
+ * half-partition C(S, S/2) where S/2 blocks form IS and the complementary S/2 blocks form OOS,
+ * and computes the fraction of splits where the IS-best candidate underperforms the OOS median.
+ */
+export function estimatePboFromTrialCurves(
+  trialPeriodReturns: number[][],
+  preferredS?: number
+): number | null {
   if (trialPeriodReturns.length < 4) return null;
   const len = Math.min(...trialPeriodReturns.map((r) => r.length));
   if (len < 16) return null;
 
-  const half = Math.floor(len / 2);
-  const isSharpes: number[] = [];
-  const oosSharpes: number[] = [];
-
-  const calcSimpleSr = (arr: number[]) => {
-    if (arr.length < 2) return 0;
-    const m = arr.reduce((a, b) => a + b, 0) / arr.length;
-    const v = arr.reduce((s, x) => s + (x - m) ** 2, 0) / (arr.length - 1);
-    const sd = Math.sqrt(v);
-    return sd > 1e-12 ? m / sd : 0;
-  };
-
-  for (const r of trialPeriodReturns) {
-    isSharpes.push(calcSimpleSr(r.slice(0, half)));
-    oosSharpes.push(calcSimpleSr(r.slice(half, len)));
+  let S = preferredS && preferredS >= 4 && preferredS % 2 === 0 ? preferredS : 0;
+  if (!S) {
+    if (len >= 64) S = 8; // C(8,4) = 70 combinatorial partitions
+    else if (len >= 24) S = 6; // C(6,3) = 20 combinatorial partitions
+    else S = 4; // C(4,2) = 6 combinatorial partitions
+  }
+  while (S > 4 && Math.floor(len / S) < 4) {
+    S -= 2;
   }
 
-  // Also test reversed fold symmetry (2nd half IS -> 1st half OOS)
-  let underperformingTopIs = 0;
-  let checks = 0;
+  const blockLen = Math.floor(len / S);
+  if (blockLen < 4) return null;
 
-  const evalSplit = (trainScores: number[], testScores: number[]) => {
-    let bestIdx = 0;
-    for (let i = 1; i < trainScores.length; i++) {
-      if (trainScores[i] > trainScores[bestIdx]) bestIdx = i;
+  const usableLen = blockLen * S;
+  const blocksByTrial: number[][][] = trialPeriodReturns.map((series) => {
+    const trimmed = series.slice(0, usableLen);
+    const blocks: number[][] = [];
+    for (let s = 0; s < S; s++) {
+      blocks.push(trimmed.slice(s * blockLen, (s + 1) * blockLen));
     }
-    const chosenTest = testScores[bestIdx];
-    const sortedTest = [...testScores].sort((a, b) => a - b);
-    const medianTest = sortedTest[Math.floor(sortedTest.length / 2)];
-    if (chosenTest < medianTest) underperformingTopIs++;
-    checks++;
+    return blocks;
+  });
+
+  const isCombos = generateHalfCombinations(S);
+  let underperformingCount = 0;
+
+  for (const isIdxList of isCombos) {
+    const isSet = new Set(isIdxList);
+    const isSharpes: number[] = new Array(trialPeriodReturns.length);
+    const oosSharpes: number[] = new Array(trialPeriodReturns.length);
+
+    for (let t = 0; t < trialPeriodReturns.length; t++) {
+      const isConcat: number[] = [];
+      const oosConcat: number[] = [];
+      for (let s = 0; s < S; s++) {
+        if (isSet.has(s)) {
+          isConcat.push(...blocksByTrial[t][s]);
+        } else {
+          oosConcat.push(...blocksByTrial[t][s]);
+        }
+      }
+      isSharpes[t] = calcSimpleSharpe(isConcat);
+      oosSharpes[t] = calcSimpleSharpe(oosConcat);
+    }
+
+    let bestTrialIdx = 0;
+    for (let t = 1; t < isSharpes.length; t++) {
+      if (isSharpes[t] > isSharpes[bestTrialIdx]) bestTrialIdx = t;
+    }
+
+    const chosenOos = oosSharpes[bestTrialIdx];
+    const sortedOos = [...oosSharpes].sort((a, b) => a - b);
+    const mid = Math.floor(sortedOos.length / 2);
+    const medianOos =
+      sortedOos.length % 2 === 1
+        ? sortedOos[mid]
+        : (sortedOos[mid - 1] + sortedOos[mid]) / 2;
+
+    if (chosenOos < medianOos) {
+      underperformingCount++;
+    }
+  }
+
+  return isCombos.length > 0
+    ? Number(((underperformingCount / isCombos.length) * 100).toFixed(1))
+    : null;
+}
+
+export function analyzeTimestampSpacing(
+  equityCurve: EquityPoint[],
+  timeframe: Timeframe,
+  is24x7 = false
+): TimestampSpacingReport {
+  const expectedStepMs = timeframeStepMs(timeframe);
+  const nominalPeriods = periodsPerYearForTimeframe(timeframe, is24x7);
+  if (equityCurve.length < 3) {
+    return {
+      expectedStepMs,
+      medianStepMs: expectedStepMs,
+      irregularIntervals: 0,
+      missingBarIntervals: 0,
+      totalGapsMinutes: 0,
+      coefficientOfVariation: 0,
+      effectivePeriodsPerYear: nominalPeriods,
+      isRegular: true,
+      note: 'Fewer than 3 equity points; nominal timeframe annualization used.',
+    };
+  }
+
+  const deltas: number[] = [];
+  let irregularIntervals = 0;
+  let missingBarIntervals = 0;
+  let totalGapsMs = 0;
+
+  for (let i = 1; i < equityCurve.length; i++) {
+    const dt = equityCurve[i].time - equityCurve[i - 1].time;
+    if (dt > 0) {
+      deltas.push(dt);
+      if (Math.abs(dt - expectedStepMs) > expectedStepMs * 0.1) {
+        irregularIntervals++;
+      }
+      // For 5-day FX/commodities, ignore normal <= 52h weekend closes when flagging unexpected mid-week gaps
+      const isWeekendGap = !is24x7 && dt >= 44 * 3600_000 && dt <= 54 * 3600_000;
+      if (dt >= expectedStepMs * 1.5 && !isWeekendGap) {
+        missingBarIntervals++;
+        totalGapsMs += dt - expectedStepMs;
+      }
+    }
+  }
+
+  if (deltas.length === 0) {
+    return {
+      expectedStepMs,
+      medianStepMs: expectedStepMs,
+      irregularIntervals: 0,
+      missingBarIntervals: 0,
+      totalGapsMinutes: 0,
+      coefficientOfVariation: 0,
+      effectivePeriodsPerYear: nominalPeriods,
+      isRegular: true,
+      note: 'Zero positive time deltas observed.',
+    };
+  }
+
+  const sorted = [...deltas].sort((a, b) => a - b);
+  const medianStepMs = sorted[Math.floor(sorted.length / 2)];
+  const meanDt = deltas.reduce((a, b) => a + b, 0) / deltas.length;
+  const varDt =
+    deltas.length > 1
+      ? deltas.reduce((acc, d) => acc + (d - meanDt) ** 2, 0) / (deltas.length - 1)
+      : 0;
+  const cv = meanDt > 0 ? Math.sqrt(varDt) / meanDt : 0;
+
+  const yearMs = (is24x7 ? 365 : 252) * 86_400_000;
+  const effectivePeriodsPerYear = Math.max(
+    1,
+    Math.round(yearMs / Math.max(1000, medianStepMs))
+  );
+  const isRegular = missingBarIntervals === 0 && irregularIntervals <= Math.max(2, deltas.length * 0.05);
+
+  return {
+    expectedStepMs,
+    medianStepMs,
+    irregularIntervals,
+    missingBarIntervals,
+    totalGapsMinutes: Math.round(totalGapsMs / 60_000),
+    coefficientOfVariation: Number(cv.toFixed(3)),
+    effectivePeriodsPerYear,
+    isRegular,
+    note: isRegular
+      ? `Timestamps align closely with ${timeframe} (${deltas.length} intervals, CV=${cv.toFixed(2)}).`
+      : `Detected ${missingBarIntervals} unexpected bar-spacing gaps (${Math.round(totalGapsMs / 60_000)}m missing, ${irregularIntervals} irregular intervals). Annualized ratios should be interpreted with timestamp irregularity in mind.`,
   };
-
-  evalSplit(isSharpes, oosSharpes);
-  evalSplit(oosSharpes, isSharpes);
-
-  return checks > 0 ? Number(((underperformingTopIs / checks) * 100).toFixed(1)) : null;
 }
 
 export function computeAdvancedQuantStats(
@@ -148,10 +442,16 @@ export function computeAdvancedQuantStats(
   initialCapital: number,
   timeframe: Timeframe,
   is24x7 = false,
-  trialCount = 1
+  trialCount = 1,
+  options?: {
+    crossTrialSharpeVariance?: number;
+    trialSharpes?: number[];
+    pboEstimatePct?: number | null;
+  }
 ): AdvancedQuantStats {
   const barReturns = computeBarReturnSeries(equityCurve);
   const periodsPerYear = periodsPerYearForTimeframe(timeframe, is24x7);
+  const timestampSpacing = analyzeTimestampSpacing(equityCurve, timeframe, is24x7);
 
   const nBars = barReturns.length;
   const meanBar = nBars > 0 ? barReturns.reduce((a, b) => a + b, 0) / nBars : 0;
@@ -183,6 +483,33 @@ export function computeAdvancedQuantStats(
   const ci95Upper = (meanBar + 1.96 * se) * 100;
   const tStatistic = se > 1e-12 ? meanBar / se : 0;
   const pValueApprox = se > 1e-12 ? 2 * (1 - normalCdf(Math.abs(tStatistic))) : 1;
+
+  // Newey-West HAC variance (Bartlett kernel) to account for serial correlation in overlapping equity snapshots
+  let hacSe = se;
+  if (nBars >= 6) {
+    const maxLag = Math.max(1, Math.min(12, Math.floor(4 * Math.pow(nBars / 100, 2 / 9))));
+    let gamma0 = 0;
+    for (let i = 0; i < nBars; i++) {
+      const d = barReturns[i] - meanBar;
+      gamma0 += d * d;
+    }
+    gamma0 /= nBars;
+    let lrv = gamma0;
+    for (let lag = 1; lag <= maxLag && lag < nBars; lag++) {
+      let gammaLag = 0;
+      for (let i = lag; i < nBars; i++) {
+        gammaLag += (barReturns[i] - meanBar) * (barReturns[i - lag] - meanBar);
+      }
+      gammaLag /= nBars;
+      const weight = 1 - lag / (maxLag + 1);
+      lrv += 2 * weight * gammaLag;
+    }
+    hacSe = Math.sqrt(Math.max(1e-18, lrv) / nBars);
+  }
+  const hacTStatistic = hacSe > 1e-12 ? meanBar / hacSe : 0;
+  const hacPValueApprox = hacSe > 1e-12 ? 2 * (1 - normalCdf(Math.abs(hacTStatistic))) : 1;
+  const hacCi95LowerPct = (meanBar - 1.96 * hacSe) * 100;
+  const hacCi95UpperPct = (meanBar + 1.96 * hacSe) * 100;
 
   const sharpeBarAnnualized =
     stdDevBar > 1e-12 ? (meanBar / stdDevBar) * Math.sqrt(periodsPerYear) : 0;
@@ -287,7 +614,7 @@ export function computeAdvancedQuantStats(
     Number((Math.min(1, postMean + 1.96 * postStd) * 100).toFixed(1)),
   ];
 
-  const deflatedSharpeRatio = computeDeflatedSharpeRatio(barReturns, trialCount);
+  const dsrDetailed = computeDeflatedSharpeRatioDetailed(barReturns, trialCount, options);
 
   const sampleSizeAdequacy: AdvancedQuantStats['sampleSizeAdequacy'] =
     trades.length < 30 ? 'insufficient' : trades.length < 100 ? 'marginal' : 'adequate';
@@ -303,6 +630,10 @@ export function computeAdvancedQuantStats(
     ci95MeanUpperPct: Number(ci95Upper.toFixed(5)),
     tStatistic: Number(tStatistic.toFixed(3)),
     pValueApprox: Number(pValueApprox.toFixed(4)),
+    hacTStatistic: Number(hacTStatistic.toFixed(3)),
+    hacPValueApprox: Number(hacPValueApprox.toFixed(4)),
+    hacCi95LowerPct: Number(hacCi95LowerPct.toFixed(5)),
+    hacCi95UpperPct: Number(hacCi95UpperPct.toFixed(5)),
     sharpeBarAnnualized: Number(sharpeBarAnnualized.toFixed(3)),
     sortinoBarAnnualized: Number(sortinoBarAnnualized.toFixed(3)),
     calmarRatio: Number(calmarRatio.toFixed(3)),
@@ -318,13 +649,27 @@ export function computeAdvancedQuantStats(
     maxMfeUsd: Number(maxMfeUsd.toFixed(2)),
     bayesianWinRateMeanPct,
     bayesianWinRateCi95,
-    deflatedSharpeRatio,
-    pboEstimatePct: null,
+    deflatedSharpeRatio: dsrDetailed.dsr,
+    dsrTrialVarianceUsed: dsrDetailed.varianceUsed,
+    dsrTrialVarianceSource: dsrDetailed.varianceSource,
+    pboEstimatePct: options?.pboEstimatePct ?? null,
+    timestampSpacing,
     sampleSizeAdequacy,
     methodologyNotes: [
-      `Sharpe & Sortino computed from ${nBars} equally spaced ${timeframe} bar equity returns and annualized by sqrt(${periodsPerYear}). Trade-level 252x scaling is disabled.`,
+      `Sharpe & Sortino computed from ${nBars} ${timeframe} bar equity returns (effective periods/yr=${timestampSpacing.effectivePeriodsPerYear}, nominal=${periodsPerYear}).`,
+      `Newey-West HAC t-stat (${hacTStatistic.toFixed(2)}, p=${hacPValueApprox.toFixed(4)}) accounts for serial autocorrelation alongside IID t-stat (${tStatistic.toFixed(2)}).`,
       `Bayesian win-rate posterior uses conjugate Beta(1+W, 1+L) prior (${wins}W / ${losses}L).`,
-      `Deflated Sharpe Ratio (DSR) adjusts for skewness (${skewness.toFixed(2)}), excess kurtosis (${excessKurtosis.toFixed(2)}), and N=${trialCount} selection trials.`,
+      `Deflated Sharpe Ratio (DSR=${dsrDetailed.dsr.toFixed(3)}) adjusts for skewness (${skewness.toFixed(2)}), excess kurtosis (${excessKurtosis.toFixed(2)}), N=${trialCount} trials, trial variance source=${dsrDetailed.varianceSource} (${dsrDetailed.varianceUsed.toFixed(4)}).`,
     ],
+    descriptiveVsValidatedNotes: {
+      descriptive: [
+        'In-sample Win Rate, Profit Factor, Expectancy, R², and MAE/MFE describe the observed historical sequence only.',
+        'Hurst exponent and regime breakdowns describe past volatility/trend regimes and are not forward forecasts.',
+      ],
+      validated: [
+        'Out-of-sample generalization requires chronological Walk-Forward folds + untouched holdout validation and CSCV PBO < 50%.',
+        'Multi-trial sweeps must evaluate DSR with empirical cross-trial variance rather than single-run IID t-stats.',
+      ],
+    },
   };
 }

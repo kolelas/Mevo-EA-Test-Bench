@@ -19,7 +19,15 @@ import {
   parseImportedStrategyFile,
   resetStrategyParamsToDefaults,
 } from './engine/strategyImport';
-import { buildMt5NotPerformedResult, executeMt5ViaAdapter } from './engine/mt5Adapter';
+import {
+  buildMt5FailedResult,
+  buildMt5NotPerformedResult,
+  buildMt5ResultFromNativeReport,
+  executeMt5ViaAdapter,
+  parseMt5ReportViaServer,
+  sha256Hex,
+} from './engine/mt5Adapter';
+import { validateMt5BridgeResponseEnvelope } from './engine/mt5BridgeContract';
 import { modellingToSimulationMode, resolveModellingMode } from './engine/mt5Bridge';
 import { TopHeader, ShellTheme } from './components/TopHeader';
 import { DashboardView } from './components/DashboardView';
@@ -122,7 +130,38 @@ export default function App() {
         if (targetStrat.engine === 'mt5') {
           const setText = generateMt5SetFile(targetStrat, targetConfig, null);
           const adapterResp = await executeMt5ViaAdapter(targetStrat, targetConfig, setText);
-          if (adapterResp.status !== 'executed' && !targetConfig.allowApproximateMt5Research) {
+
+          if (adapterResp.status === 'executed') {
+            const check = validateMt5BridgeResponseEnvelope(adapterResp);
+            if (check.valid) {
+              res = buildMt5ResultFromNativeReport(
+                targetStrat,
+                targetDataset,
+                targetTicks,
+                targetConfig,
+                adapterResp
+              );
+            } else {
+              res = buildMt5FailedResult(
+                targetStrat,
+                targetDataset,
+                targetTicks,
+                targetConfig,
+                `MT5 execution response failed verification: ${check.errors.join(' ')}`,
+                adapterResp
+              );
+            }
+          } else if (adapterResp.status === 'failed') {
+            // Real compile/execution failure must always surface as TEST FAILED, never silently hidden
+            res = buildMt5FailedResult(
+              targetStrat,
+              targetDataset,
+              targetTicks,
+              targetConfig,
+              adapterResp.reason,
+              adapterResp
+            );
+          } else if (!targetConfig.allowApproximateMt5Research) {
             res = buildMt5NotPerformedResult(
               targetStrat,
               targetDataset,
@@ -137,32 +176,19 @@ export default function App() {
               setActiveSection('workspace');
             }
             return;
-          }
-          res = runBacktest(targetStrat, targetDataset, targetTicks, targetConfig);
-          if (adapterResp.status === 'executed') {
-            res = {
-              ...res,
-              engineVersion: adapterResp.terminalVersion || 'Windows MT5 Strategy Tester',
-              executionBackend: 'mt5_terminal',
-              logs: [
-                {
-                  timestamp: res.createdAt,
-                  level: 'info',
-                  message: `Verified MT5 Strategy Tester execution (SHA-256 EA=${adapterResp.eaSha256.slice(0, 12)}..., SET=${adapterResp.setSha256.slice(0, 12)}...).`,
-                },
-                ...res.logs,
-              ],
-            };
           } else {
+            const approx = runBacktest(targetStrat, targetDataset, targetTicks, targetConfig);
             res = {
-              ...res,
+              ...approx,
+              executionBackend: 'ts_research_approximation',
+              engineVersion: `${approx.engineVersion} (TS Research Approximation — NOT Native MT5)`,
               logs: [
                 {
-                  timestamp: res.createdAt,
+                  timestamp: approx.createdAt,
                   level: 'warn',
-                  message: `Native MT5 terminal not run (${adapterResp.reason}). Executed via explicitly opted-in TypeScript Research Approximation.`,
+                  message: `Native MT5 terminal not executed (${adapterResp.reason}). Executed via explicitly opted-in TypeScript Research Approximation.`,
                 },
-                ...res.logs,
+                ...approx.logs,
               ],
             };
           }
@@ -176,10 +202,22 @@ export default function App() {
         if (navigateToWorkspace) {
           setActiveSection('workspace');
         }
+        const persistPayload: BacktestResult =
+          res.bars.length > 1500
+            ? {
+                ...res,
+                bars: res.bars.slice(-1500),
+                equityCurve: res.equityCurve.slice(-1500),
+                indicators: res.indicators.map((ind) => ({
+                  ...ind,
+                  values: ind.values.slice(-1500),
+                })),
+              }
+            : res;
         fetch('/api/backtests', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(res),
+          body: JSON.stringify(persistPayload),
         }).catch(() => {});
       } finally {
         setIsRunning(false);
@@ -381,12 +419,91 @@ export default function App() {
       }
       return {
         ok: true,
-        message: `Synced ${data.barCount} real public bars (${data.tickCount} normalized Bid/Ask ticks) from ${data.provider}. Marked incomplete partial sample (${data.barCount} bars).`,
+        message: `Synced ${data.barCount} public Binance Spot OHLC bars (${data.tickCount} OHLC-derived replay points — NOT authentic tick-level history) from ${data.provider}. Marked incomplete partial sample.`,
       };
     } catch {
       return {
         ok: false,
         message: `Public market data request failed for ${symbol}; local historical archive remains active.`,
+      };
+    }
+  };
+
+  const handleImportMt5Report = async (
+    html: string
+  ): Promise<{ ok: boolean; message: string }> => {
+    try {
+      const parsed = await parseMt5ReportViaServer(html);
+      if (!parsed.ok) {
+        return {
+          ok: false,
+          message: parsed.error || 'Imported MT5 HTML report failed deal pairing or reconciliation.',
+        };
+      }
+      const setText = generateMt5SetFile(activeStrategy, config, null);
+      const [eaSha256, setSha256] = await Promise.all([
+        sha256Hex(activeStrategy.code),
+        sha256Hex(setText),
+      ]);
+      const importedRes = buildMt5ResultFromNativeReport(
+        activeStrategy,
+        activeDataset,
+        activeTicks,
+        config,
+        {
+          status: 'executed',
+          reason: 'Imported authentic MetaTrader 5 Strategy Tester HTML report.',
+          terminalVersion: parsed.summary['Build'] || 'MetaTrader 5 Native Report Import',
+          brokerServer: parsed.summary['Company'] || parsed.summary['Broker'] || null,
+          eaSha256,
+          setSha256,
+          verifiedParity: Boolean(parsed.validation?.valid),
+          compilation: {
+            status: 'compiled',
+            ex5Path: 'imported_mt5_report',
+            ex5Exists: true,
+            mq5Sha256: eaSha256,
+            ex5Sha256: null,
+            logExcerpt: 'Parsed from uploaded MT5 Strategy Tester HTML report.',
+            errors: 0,
+            warnings: 0,
+          },
+          execution: {
+            status: 'executed',
+            exitCode: 0,
+            reportGenerated: true,
+          },
+          reportValidation: parsed.validation,
+          trades: parsed.trades,
+          summary: parsed.summary,
+        }
+      );
+      setActiveResult(importedRes);
+      setHasUserRunBacktest(true);
+      setRecentResults((prev) =>
+        [importedRes, ...prev.filter((r) => r.id !== importedRes.id)].slice(0, 15)
+      );
+      const persistCopy: BacktestResult =
+        importedRes.bars.length > 1500
+          ? {
+              ...importedRes,
+              bars: importedRes.bars.slice(-1500),
+              equityCurve: importedRes.equityCurve.slice(-1500),
+            }
+          : importedRes;
+      fetch('/api/backtests', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(persistCopy),
+      }).catch(() => {});
+      return {
+        ok: true,
+        message: `Imported authentic MT5 report (${parsed.trades.length} paired trades, net=$${importedRes.analytics.netProfit.toFixed(2)}).`,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        message: err instanceof Error ? err.message : 'Unable to parse MT5 HTML report.',
       };
     }
   };
@@ -572,6 +689,7 @@ export default function App() {
               onImportStrategyFile={(name, code) =>
                 handleImportStrategyFile(name, code, 'workspace')
               }
+              onImportMt5Report={handleImportMt5Report}
               onOpenOptimisation={() => {
                 setOptimisationAutoRunToken((t) => t + 1);
                 setActiveSection('optimisation');

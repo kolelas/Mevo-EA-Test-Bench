@@ -8,9 +8,13 @@ import {
   StrategyDefinition,
   TickRecord,
 } from '../types/quant';
-import { apiFetch } from './apiClient';
-import { aggregateTicksToBars, TIMEFRAME_MS } from './marketData';
+import { TIMEFRAME_MS, aggregateTicksToBars } from './marketData';
 import { computeBacktestAnalytics } from './backtestEngine';
+import {
+  Mt5PairingStatus,
+  buildNotConnectedMt5PairingStatus,
+  validateMt5BridgeResponseEnvelope,
+} from './mt5BridgeContract';
 
 export async function sha256Hex(text: string): Promise<string> {
   if (typeof crypto !== 'undefined' && crypto.subtle) {
@@ -29,12 +33,14 @@ export async function sha256Hex(text: string): Promise<string> {
   }
   h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
   h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
-  return ((4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16)).padStart(16, '0');
+  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16).padStart(16, '0');
 }
 
-export async function fetchMt5TerminalStatus(): Promise<Mt5TerminalStatus> {
+export async function fetchMt5TerminalStatus(): Promise<
+  Mt5TerminalStatus & { pairing?: Mt5PairingStatus }
+> {
   try {
-    const resp = await apiFetch('/api/mt5/status');
+    const resp = await fetch('/api/mt5/status');
     if (!resp.ok) {
       return {
         available: false,
@@ -43,9 +49,14 @@ export async function fetchMt5TerminalStatus(): Promise<Mt5TerminalStatus> {
         metaEditorPath: null,
         terminalVersion: null,
         reason: `MT5 status endpoint returned HTTP ${resp.status}.`,
+        pairing: buildNotConnectedMt5PairingStatus({
+          platform: 'linux',
+          localPathConfigured: false,
+          pairingSecretConfigured: false,
+        }),
       };
     }
-    return (await resp.json()) as Mt5TerminalStatus;
+    return (await resp.json()) as Mt5TerminalStatus & { pairing?: Mt5PairingStatus };
   } catch {
     return {
       available: false,
@@ -54,6 +65,11 @@ export async function fetchMt5TerminalStatus(): Promise<Mt5TerminalStatus> {
       metaEditorPath: null,
       terminalVersion: null,
       reason: 'Unable to query server MT5 execution adapter.',
+      pairing: buildNotConnectedMt5PairingStatus({
+        platform: 'linux',
+        localPathConfigured: false,
+        pairingSecretConfigured: false,
+      }),
     };
   }
 }
@@ -67,7 +83,7 @@ export async function executeMt5ViaAdapter(
   const setSha256 = await sha256Hex(setFileText);
 
   try {
-    const resp = await apiFetch('/api/mt5/execute', {
+    const resp = await fetch('/api/mt5/execute', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -81,11 +97,26 @@ export async function executeMt5ViaAdapter(
       }),
     });
     const data = (await resp.json()) as Mt5ExecutionResponse;
-    return {
+    const normalized: Mt5ExecutionResponse = {
       ...data,
       eaSha256: data.eaSha256 || eaSha256,
       setSha256: data.setSha256 || setSha256,
     };
+
+    if (normalized.status === 'executed') {
+      const envelopeCheck = validateMt5BridgeResponseEnvelope(normalized);
+      if (!envelopeCheck.valid) {
+        return {
+          ...normalized,
+          status: 'failed',
+          verifiedParity: false,
+          reason: `MT5 verification rejected: ${envelopeCheck.errors.join(' ')}`,
+          trades: [],
+        };
+      }
+    }
+
+    return normalized;
   } catch (err) {
     return {
       status: 'not_performed',
@@ -117,6 +148,43 @@ export async function executeMt5ViaAdapter(
       summary: {},
     };
   }
+}
+
+export async function parseMt5ReportViaServer(reportHtml: string): Promise<{
+  ok: boolean;
+  error?: string;
+  trades: Mt5ExecutionResponse['trades'];
+  summary: Record<string, string>;
+  validation?: Mt5ExecutionResponse['reportValidation'];
+}> {
+  const resp = await fetch('/api/mt5/parse-report', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ reportHtml }),
+  });
+  const payload = (await resp.json()) as {
+    error?: string;
+    trades?: Mt5ExecutionResponse['trades'];
+    summary?: Record<string, string>;
+    validation?: Mt5ExecutionResponse['reportValidation'];
+  };
+  if (!resp.ok) {
+    return {
+      ok: false,
+      error: payload.error || `Report parsing failed (HTTP ${resp.status}).`,
+      trades: [],
+      summary: {},
+    };
+  }
+  return {
+    ok: Boolean(payload.validation?.valid),
+    error: payload.validation?.valid
+      ? undefined
+      : payload.validation?.errors?.join(' ') || 'Imported MT5 report failed validation.',
+    trades: payload.trades || [],
+    summary: payload.summary || {},
+    validation: payload.validation,
+  };
 }
 
 function parseDepositFromSummary(summary: Record<string, string>, fallback: number): number {

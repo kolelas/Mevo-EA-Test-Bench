@@ -129,14 +129,30 @@ export function classifyBarRegimes(bars: Bar[]): {
   const atrPcts = bars.map((b, i) =>
     b.close > 0 && atr[i] !== null ? ((atr[i] as number) / b.close) * 100 : 0
   );
-  const sortedAtrPcts = [...atrPcts].filter((v) => v > 0).sort((a, b) => a - b);
-  const medianAtrPct =
-    sortedAtrPcts.length > 0 ? sortedAtrPcts[Math.floor(sortedAtrPcts.length / 2)] : 0.25;
 
+  // Strictly causal expanding median: bar i threshold depends ONLY on atrPcts[0..i] (zero future leakage)
+  const causalSortedPositive: number[] = [];
   const barRegimes: MarketRegimeLabel[] = new Array(n);
   for (let i = 0; i < n; i++) {
+    const currAtrPct = atrPcts[i];
+    if (currAtrPct > 0) {
+      let lo = 0;
+      let hi = causalSortedPositive.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (causalSortedPositive[mid] < currAtrPct) lo = mid + 1;
+        else hi = mid;
+      }
+      causalSortedPositive.splice(lo, 0, currAtrPct);
+    }
+
+    const causalMedianAtrPct =
+      causalSortedPositive.length >= 3
+        ? causalSortedPositive[Math.floor(causalSortedPositive.length / 2)]
+        : 0.25;
+
     const trending = adx[i] >= 25;
-    const highVol = atrPcts[i] > medianAtrPct;
+    const highVol = currAtrPct > causalMedianAtrPct;
     if (trending && !highVol) barRegimes[i] = 'trending_low_vol';
     else if (trending && highVol) barRegimes[i] = 'trending_high_vol';
     else if (!trending && !highVol) barRegimes[i] = 'ranging_low_vol';
@@ -240,6 +256,6 @@ export function analyzeMarketRegimes(
     volatilityClusteringScore,
     breakdowns,
     disclaimer:
-      'Regime classification measures historical ATR%, directional persistence (ADX), Hurst exponent, and volatility clustering. It is descriptive only and cannot predict future market regimes.',
+      'Bar-level regimes use causal prior-only expanding ATR% medians and ADX(14) with zero future bar leakage. Summary Hurst and clustering metrics describe the full historical window only and cannot predict future regimes.',
   };
 }
