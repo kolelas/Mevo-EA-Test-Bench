@@ -18,10 +18,15 @@ export function resolveInstrumentSpec(dataset: DatasetInfo): InstrumentSpec {
     baseCurrency = upper.slice(0, upper.length - 4);
     quoteCurrency = 'USD';
   }
+  const rawTickSize = dataset.pipSize / 10;
+  const rawTickValue =
+    baseCurrency === 'USD' && dataset.basePrice > 0
+      ? (dataset.contractSize * rawTickSize) / dataset.basePrice
+      : dataset.contractSize * rawTickSize;
   return {
     contractSize: dataset.contractSize,
-    tickSize: dataset.pipSize / 10,
-    tickValue: dataset.contractSize * (dataset.pipSize / 10),
+    tickSize: rawTickSize,
+    tickValue: Number(rawTickValue.toFixed(6)),
     pipSize: dataset.pipSize,
     marginLeverage: isCrypto ? 10 : 100,
     stopOutLevelPct: 50,
@@ -145,7 +150,8 @@ export function computeOvernightSwapUsd(
   lots: number,
   spec: InstrumentSpec,
   is24x7Crypto = false,
-  referencePrice = 1
+  referencePrice = 1,
+  symbol = ''
 ): number {
   if (exitTimeMs <= entryTimeMs || lots <= 0) return 0;
   const dayMs = 86_400_000;
@@ -159,14 +165,17 @@ export function computeOvernightSwapUsd(
   const rawRate = direction === 'long' ? spec.swapLongPerLot : spec.swapShortPerLot;
   let dailyUsdPerLot = rawRate;
   if (spec.swapType === 'points') {
+    const pointSize = spec.tickSize > 0 ? spec.tickSize : spec.pipSize / 10;
     const pointValuePerLot =
       spec.tickSize > 0 && spec.tickValue > 0
         ? spec.tickValue
-        : spec.contractSize * (spec.pipSize / 10);
+        : computePriceDeltaToUsd(pointSize, 1, referencePrice, spec, symbol);
     dailyUsdPerLot = rawRate * pointValuePerLot;
   } else if (spec.swapType === 'percentage') {
-    // Annual % financing divided by 360 days applied to 1-lot notional
-    const notionalPerLot = spec.contractSize * Math.max(1e-6, referencePrice);
+    // Annual % financing divided by 360 days applied to currency-converted 1-lot USD notional
+    const notionalPerLot =
+      computeRequiredMarginUsd(1, referencePrice, spec, symbol) *
+      Math.max(1, spec.marginLeverage);
     dailyUsdPerLot = (rawRate / 100 / 360) * notionalPerLot;
   }
 
@@ -246,7 +255,11 @@ export function summarizeGridExposure(
     0.01,
     computePriceDeltaToUsd(spec.pipSize, Math.max(0.01, maxOpenLots), referencePrice, spec, symbol)
   );
-  const stopOutReserve = initialCapital * (1 - spec.stopOutLevelPct / 100);
+  const stopOutEquityThreshold =
+    maxMarginUsedUsd > 0
+      ? (spec.stopOutLevelPct / 100) * maxMarginUsedUsd
+      : initialCapital * (spec.stopOutLevelPct / 100);
+  const stopOutReserve = Math.max(0, initialCapital - stopOutEquityThreshold);
   const adverseMoveToStopOutPips =
     maxOpenLots > 0 ? Number((stopOutReserve / onePipUsdTotal).toFixed(1)) : null;
 

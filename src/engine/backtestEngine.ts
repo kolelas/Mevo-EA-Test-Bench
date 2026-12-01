@@ -503,7 +503,8 @@ export function runBacktest(
     const grossPnl = priceToUsd(rawDiff, pos.volume, exitPrice);
     const commissionClose = config.commissionPerLot * pos.volume * 0.5;
     const totalComm = pos.commissionOpen + commissionClose;
-    const slippageClose = priceToUsd(slippagePrice, pos.volume, exitPrice);
+    const exitSlipApplied = reason === 'take_profit' || reason === 'end_of_test' ? 0 : slippagePrice;
+    const slippageClose = priceToUsd(exitSlipApplied, pos.volume, exitPrice);
     const totalSlip = pos.slippageOpen + slippageClose;
     const swapCost = computeOvernightSwapUsd(
       pos.entryTime,
@@ -512,9 +513,12 @@ export function runBacktest(
       pos.volume,
       spec,
       is24x7,
-      exitPrice
+      exitPrice,
+      normalizedConfig.symbol
     );
-    const netPnl = grossPnl - totalComm - totalSlip - swapCost;
+    // Entry and exit fill prices already include entry/exit slippage shifts;
+    // deducting totalSlip again would charge slippage twice.
+    const netPnl = grossPnl - totalComm - swapCost;
 
     const prevBalance = balance;
     balance += netPnl;
@@ -589,8 +593,8 @@ export function runBacktest(
       const entryPrice =
         dir === 'long' ? price + spreadUsed + slippagePrice : price - slippagePrice;
       const commOpen = config.commissionPerLot * layerLot * 0.5;
-      const slipOpen = priceToUsd(slippagePrice, layerLot);
-      const spreadCost = priceToUsd(spreadUsed, layerLot);
+      const slipOpen = priceToUsd(slippagePrice, layerLot, entryPrice);
+      const spreadCost = priceToUsd(spreadUsed, layerLot, entryPrice);
       gridPositions.push({
         direction: dir,
         entryTime: time,
@@ -608,8 +612,9 @@ export function runBacktest(
     };
 
     const closeAllGrid = (exitBid: number, spreadUsed: number, time: number, barIdx: number, reason: TradeRecord['exitReason']) => {
+      const exitSlip = reason === 'take_profit' || reason === 'end_of_test' ? 0 : slippagePrice;
       for (const pos of gridPositions) {
-        const fill = pos.direction === 'long' ? exitBid - slippagePrice : exitBid + spreadUsed + slippagePrice;
+        const fill = pos.direction === 'long' ? exitBid - exitSlip : exitBid + spreadUsed + exitSlip;
         closePosition(pos, fill, time, barIdx, reason);
       }
       gridPositions = [];
@@ -670,7 +675,10 @@ export function runBacktest(
         );
 
         if (gapOrTrigger) {
-          closeAllGrid(gapOrTrigger.exitPrice, spreadUsed, bar.time, i, gapOrTrigger.reason);
+          // For short baskets, gapOrTrigger.exitPrice is an Ask quote; convert back to Bid before closeAllGrid adds spreadUsed.
+          const exitBid =
+            gridDir === 'short' ? gapOrTrigger.exitPrice - spreadUsed : gapOrTrigger.exitPrice;
+          closeAllGrid(exitBid, spreadUsed, bar.time, i, gapOrTrigger.reason);
         } else if (gridPositions.length < gridSpec.maxOrders) {
           if (gridDir === 'long' && bar.low <= deepestEntry - stepPrice) {
             const trigger = Math.min(bar.open, deepestEntry - stepPrice);
@@ -707,8 +715,9 @@ export function runBacktest(
       let openLots = 0;
       let usedMargin = 0;
       for (const p of gridPositions) {
-        const diff = p.direction === 'long' ? bar.close - p.entryPrice : p.entryPrice - (bar.close + spreadUsed);
-        unrealized += priceToUsd(diff, p.volume, bar.close);
+        const execExitQuote = p.direction === 'long' ? bar.close : bar.close + spreadUsed;
+        const diff = p.direction === 'long' ? execExitQuote - p.entryPrice : p.entryPrice - execExitQuote;
+        unrealized += priceToUsd(diff, p.volume, execExitQuote);
         openLots += p.volume;
         usedMargin += computeRequiredMarginUsd(p.volume, bar.close, spec, normalizedConfig.symbol);
       }
@@ -751,9 +760,22 @@ export function runBacktest(
       const spreadUsed =
         modelling === 'real_ticks' && lastBar.avgSpread > 0 ? lastBar.avgSpread : configuredSpreadPrice;
       closeAllGrid(lastBar.close, spreadUsed, lastBar.time, bars.length - 1, 'end_of_test');
+      if (balance >= peakEquity) {
+        peakEquity = balance;
+      } else {
+        const ddAbsFinal = peakEquity - balance;
+        const ddPctFinal = peakEquity > 0 ? (ddAbsFinal / peakEquity) * 100 : 0;
+        if (ddAbsFinal > fastMaxDrawdown) fastMaxDrawdown = ddAbsFinal;
+        if (ddPctFinal > fastMaxDrawdownPct) fastMaxDrawdownPct = ddPctFinal;
+      }
       if (!skipLogs && equityCurve.length > 0) {
-        equityCurve[equityCurve.length - 1].balance = balance;
-        equityCurve[equityCurve.length - 1].equity = balance;
+        const lastPt = equityCurve[equityCurve.length - 1];
+        const ddAbsFinal = Math.max(0, peakEquity - balance);
+        const ddPctFinal = peakEquity > 0 ? (ddAbsFinal / peakEquity) * 100 : 0;
+        lastPt.balance = balance;
+        lastPt.equity = balance;
+        lastPt.drawdownAbs = ddAbsFinal;
+        lastPt.drawdownPct = ddPctFinal;
       }
     }
   } else {
@@ -935,11 +957,12 @@ export function runBacktest(
       let unrealized = 0;
       let usedMargin = 0;
       if (openPos) {
+        const execExitQuote = openPos.direction === 'long' ? bar.close : bar.close + spreadUsed;
         const diff =
           openPos.direction === 'long'
-            ? bar.close - openPos.entryPrice
-            : openPos.entryPrice - (bar.close + spreadUsed);
-        unrealized = priceToUsd(diff, openPos.volume, bar.close);
+            ? execExitQuote - openPos.entryPrice
+            : openPos.entryPrice - execExitQuote;
+        unrealized = priceToUsd(diff, openPos.volume, execExitQuote);
         if (openPos.volume > maxOpenLots) maxOpenLots = openPos.volume;
         if (maxBasketLayers < 1) maxBasketLayers = 1;
         usedMargin = computeRequiredMarginUsd(openPos.volume, bar.close, spec, normalizedConfig.symbol);
@@ -997,9 +1020,22 @@ export function runBacktest(
       const finalExit =
         openPos.direction === 'long' ? lastBar.close : lastBar.close + lastSpread;
       closePosition(openPos, finalExit, lastBar.time, bars.length - 1, 'end_of_test');
+      if (balance >= peakEquity) {
+        peakEquity = balance;
+      } else {
+        const ddAbsFinal = peakEquity - balance;
+        const ddPctFinal = peakEquity > 0 ? (ddAbsFinal / peakEquity) * 100 : 0;
+        if (ddAbsFinal > fastMaxDrawdown) fastMaxDrawdown = ddAbsFinal;
+        if (ddPctFinal > fastMaxDrawdownPct) fastMaxDrawdownPct = ddPctFinal;
+      }
       if (!skipLogs && equityCurve.length > 0) {
-        equityCurve[equityCurve.length - 1].balance = balance;
-        equityCurve[equityCurve.length - 1].equity = balance;
+        const lastPt = equityCurve[equityCurve.length - 1];
+        const ddAbsFinal = Math.max(0, peakEquity - balance);
+        const ddPctFinal = peakEquity > 0 ? (ddAbsFinal / peakEquity) * 100 : 0;
+        lastPt.balance = balance;
+        lastPt.equity = balance;
+        lastPt.drawdownAbs = ddAbsFinal;
+        lastPt.drawdownPct = ddPctFinal;
       }
     }
   }

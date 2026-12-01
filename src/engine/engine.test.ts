@@ -908,11 +908,12 @@ test('runMonteCarloSimulation calculates accurate quantiles across bootstrap, pe
   const perm = runMonteCarloSimulation(sampleTrades, 10_000, {
     mode: 'permutation',
     iterations: 500,
-    ruinThresholdPct: 20,
+    drawdownBreachThresholdPct: 20,
     seed: 101,
   });
   assert.equal(perm.iterations, 500);
   assert.equal(perm.tradeCount, sampleTrades.length);
+  assert.equal('riskOfRuinPct' in perm, false);
   // Permutation reorders the exact same trades, so final net profit stays invariant
   assert.equal(Math.round(perm.medianNetProfit), exactTotal);
   assert.equal(Math.round(perm.p5NetProfit), exactTotal);
@@ -925,19 +926,21 @@ test('runMonteCarloSimulation calculates accurate quantiles across bootstrap, pe
   const boot = runMonteCarloSimulation(sampleTrades, 10_000, {
     mode: 'bootstrap',
     iterations: 500,
-    ruinThresholdPct: 15,
+    drawdownBreachThresholdPct: 15,
     seed: 202,
   });
   assert.ok(boot.p95NetProfit >= boot.medianNetProfit);
   assert.ok(boot.medianNetProfit >= boot.p5NetProfit);
   assert.ok(boot.profitProbabilityPct >= 0 && boot.profitProbabilityPct <= 100);
-  assert.ok(boot.riskOfRuinPct >= 0 && boot.riskOfRuinPct <= 100);
+  assert.ok(boot.drawdownBreachProbabilityPct >= 0 && boot.drawdownBreachProbabilityPct <= 100);
+  assert.ok(boot.actualRuinProbabilityPct >= 0 && boot.actualRuinProbabilityPct <= 100);
+  assert.equal('riskOfRuinPct' in boot, false);
   assert.equal(boot.profitHistogram.length, 10);
 
   const stress = runMonteCarloSimulation(sampleTrades, 10_000, {
     mode: 'execution_stress',
     iterations: 500,
-    ruinThresholdPct: 15,
+    drawdownBreachThresholdPct: 15,
     stressNoisePct: 30,
     skipProbabilityPct: 8,
     seed: 303,
@@ -948,6 +951,7 @@ test('runMonteCarloSimulation calculates accurate quantiles across bootstrap, pe
   const emptyMc = runMonteCarloSimulation([], 10_000);
   assert.equal(emptyMc.tradeCount, 0);
   assert.equal(emptyMc.percentileBands.length, 1);
+  assert.equal('riskOfRuinPct' in emptyMc, false);
 });
 
 test('generateMonteCarloCombinations & monte_carlo sweep respect EA bounds and rank Top 10 by profit-to-drawdown', () => {

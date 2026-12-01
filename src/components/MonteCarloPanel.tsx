@@ -63,7 +63,7 @@ export const MonteCarloPanel: React.FC<MonteCarloPanelProps> = ({
 }) => {
   const [mode, setMode] = useState<MonteCarloMode>('bootstrap');
   const [iterations, setIterations] = useState<number>(1000);
-  const [ruinThresholdPct, setRuinThresholdPct] = useState<number>(25);
+  const [drawdownBreachThresholdPct, setDrawdownBreachThresholdPct] = useState<number>(25);
   const [seedNonce, setSeedNonce] = useState<number>(1);
 
   const mcResult: MonteCarloResult = useMemo(
@@ -71,12 +71,12 @@ export const MonteCarloPanel: React.FC<MonteCarloPanelProps> = ({
       runMonteCarloSimulation(trades, initialCapital, {
         mode,
         iterations,
-        ruinThresholdPct,
+        drawdownBreachThresholdPct,
         tradeRegimes,
         neighboringRunProfits,
         seed: 133742 + seedNonce * 977,
       }),
-    [trades, initialCapital, mode, iterations, ruinThresholdPct, tradeRegimes, neighboringRunProfits, seedNonce]
+    [trades, initialCapital, mode, iterations, drawdownBreachThresholdPct, tradeRegimes, neighboringRunProfits, seedNonce]
   );
 
   const svgGeometry = useMemo(() => {
@@ -241,9 +241,9 @@ export const MonteCarloPanel: React.FC<MonteCarloPanelProps> = ({
           </select>
 
           <select
-            aria-label="Monte Carlo ruin drawdown threshold"
-            value={ruinThresholdPct}
-            onChange={(e) => setRuinThresholdPct(Number(e.target.value))}
+            aria-label="Monte Carlo drawdown breach threshold"
+            value={drawdownBreachThresholdPct}
+            onChange={(e) => setDrawdownBreachThresholdPct(Number(e.target.value))}
             className="bg-[#081627] border border-cyan-400/25 rounded-full px-2.5 py-1.5 text-xs font-mono text-slate-200 cursor-pointer"
           >
             {RUIN_CHOICES.map((r) => (
@@ -339,7 +339,7 @@ export const MonteCarloPanel: React.FC<MonteCarloPanelProps> = ({
             <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
               <div className="text-[11px] font-medium text-slate-500 flex items-center gap-1">
                 <ShieldAlert className="w-3.5 h-3.5 text-amber-600" />
-                <span>DD Breach (≥{ruinThresholdPct}% DD)</span>
+                <span>Peak-to-Trough DD Breach (≥{drawdownBreachThresholdPct}%)</span>
               </div>
               <div
                 className={`text-base font-bold font-mono tabular-nums mt-1 ${
@@ -353,7 +353,7 @@ export const MonteCarloPanel: React.FC<MonteCarloPanelProps> = ({
                 {mcResult.drawdownBreachProbabilityPct.toFixed(1)}%
               </div>
               <div className="text-[11px] text-slate-500 font-mono tabular-nums mt-0.5">
-                Actual Ruin (≤10% Cap): {mcResult.actualRuinProbabilityPct.toFixed(1)}%
+                Capital Depletion (≤10% Cap): {mcResult.actualRuinProbabilityPct.toFixed(1)}%
               </div>
             </div>
           </div>

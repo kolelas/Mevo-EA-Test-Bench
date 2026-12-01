@@ -32,7 +32,7 @@ export const QUANT_FORMULA_SPECIFICATIONS: string[] = [
   '4. Combinatorially Symmetric Cross-Validation (CSCV) PBO: Evaluates symmetric half-partitions C(S, S/2) of aligned trial return series.',
   '5. Overnight Rollover Swap: Applied across configurable rolloverHourUtc with tripleSwapDay multiplier (disabled for 24/7 crypto) and currency-converted notional/PnL.',
   '6. Gap-Fill & Short Ask Execution: Bar-open gaps fill at executable Bid (long) / Ask (short); short MTM, MAE/MFE, and stop-outs mark against Ask.',
-  '7. Monte Carlo Separation: Drawdown Breach Probability tracks DD >= ruinThresholdPct; Actual Account Ruin tracks minimum equity <= 10% of initial capital.',
+  '7. Monte Carlo Separation: Peak-to-Trough Drawdown Breach tracks max DD >= drawdownBreachThresholdPct; Capital Depletion (actualRuinProbabilityPct) tracks minimum equity <= 10% of initial capital.',
   '8. Chronological Walk-Forward: Strict trainEndTs < testStartTs with prior-bar indicator warmup and untouched final holdout slice.',
 ];
 

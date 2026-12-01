@@ -436,6 +436,117 @@ export function analyzeTimestampSpacing(
   };
 }
 
+export interface CalmarMetricsResult {
+  calmarRatio: number;
+  annualizedReturnPct: number;
+  yearsObserved: number;
+  isCompoundedAnnualized: boolean;
+  note: string;
+}
+
+/**
+ * Computes Calmar Ratio using Compound Annual Growth Rate (CAGR) over observed calendar span.
+ * Assumptions & edge-case guards:
+ * - Requires >= 2 equity points (>= 5 return periods), positive initialCapital, and maxDdPct > 0 for a defined ratio.
+ * - Uses actual monotonic equityCurve timestamps (spanDays / 365.25) when valid; falls back to bar-count / periodsPerYear only when timestamps are missing or non-increasing.
+ * - Suppresses exponential CAGR extrapolation on short horizons (< 30 days; returns 0 below 1 day, cumulative % return for 1..30 days) to prevent extreme short-window distortion.
+ * - Caps depleted accounts (endingEquity <= 0) at -100% return to avoid fractional powers of negative equity producing NaN.
+ */
+export function computeCalmarMetrics(
+  equityCurve: EquityPoint[],
+  initialCapital: number,
+  timeframe: Timeframe,
+  is24x7 = false,
+  maxDdPctOverride?: number
+): CalmarMetricsResult {
+  const nBars = Math.max(0, equityCurve.length - 1);
+  if (equityCurve.length < 2 || nBars < 5 || !Number.isFinite(initialCapital) || initialCapital <= 0) {
+    return {
+      calmarRatio: 0,
+      annualizedReturnPct: 0,
+      yearsObserved: 0,
+      isCompoundedAnnualized: false,
+      note: 'Calmar ratio set to 0: insufficient observations (< 5 return periods) or non-positive initial capital.',
+    };
+  }
+
+  let maxDdPct = typeof maxDdPctOverride === 'number' && Number.isFinite(maxDdPctOverride) ? maxDdPctOverride : 0;
+  if (maxDdPctOverride === undefined) {
+    let peak = initialCapital;
+    for (const pt of equityCurve) {
+      if (pt.equity > peak) peak = pt.equity;
+      const ddPct = peak > 0 ? ((peak - pt.equity) / peak) * 100 : 0;
+      if (ddPct > maxDdPct) maxDdPct = ddPct;
+    }
+  }
+
+  const endingEquity = equityCurve[equityCurve.length - 1]?.equity;
+  if (!Number.isFinite(endingEquity)) {
+    return {
+      calmarRatio: 0,
+      annualizedReturnPct: 0,
+      yearsObserved: 0,
+      isCompoundedAnnualized: false,
+      note: 'Calmar ratio set to 0: non-finite ending equity.',
+    };
+  }
+
+  const firstTs = equityCurve[0].time;
+  const lastTs = equityCurve[equityCurve.length - 1].time;
+  const hasValidTimestampSpan = Number.isFinite(firstTs) && Number.isFinite(lastTs) && lastTs > firstTs;
+  const periodsPerYear = periodsPerYearForTimeframe(timeframe, is24x7);
+
+  const spanDays = hasValidTimestampSpan
+    ? (lastTs - firstTs) / 86_400_000
+    : (nBars / periodsPerYear) * 365.25;
+  const yearsObserved = spanDays / 365.25;
+
+  if (hasValidTimestampSpan && spanDays < 1) {
+    return {
+      calmarRatio: 0,
+      annualizedReturnPct: 0,
+      yearsObserved: Number(yearsObserved.toFixed(6)),
+      isCompoundedAnnualized: false,
+      note: `Calmar ratio set to 0: observation span (${spanDays.toFixed(2)} days) is below 1 day minimum.`,
+    };
+  }
+
+  if (endingEquity <= 0) {
+    const annualizedReturnPct = -100;
+    const calmarRatio = maxDdPct > 0 ? annualizedReturnPct / maxDdPct : 0;
+    return {
+      calmarRatio,
+      annualizedReturnPct,
+      yearsObserved: Number(yearsObserved.toFixed(4)),
+      isCompoundedAnnualized: false,
+      note: 'Ending equity depleted to <= 0; return floored at -100% to avoid invalid fractional-power CAGR.',
+    };
+  }
+
+  const equityMultiple = endingEquity / initialCapital;
+  if (spanDays < 30) {
+    const cumulativeReturnPct = (equityMultiple - 1) * 100;
+    const calmarRatio = maxDdPct > 0 ? cumulativeReturnPct / maxDdPct : 0;
+    return {
+      calmarRatio,
+      annualizedReturnPct: cumulativeReturnPct,
+      yearsObserved: Number(yearsObserved.toFixed(4)),
+      isCompoundedAnnualized: false,
+      note: `Short observation window (${spanDays.toFixed(1)} days < 30d${hasValidTimestampSpan ? '' : ', bar-count fallback'}): exponential CAGR annualization suppressed; unannualized return (${cumulativeReturnPct.toFixed(2)}%) divided by max DD.`,
+    };
+  }
+
+  const annualizedReturnPct = (Math.pow(equityMultiple, 1 / yearsObserved) - 1) * 100;
+  const calmarRatio = maxDdPct > 0 ? annualizedReturnPct / maxDdPct : 0;
+  return {
+    calmarRatio,
+    annualizedReturnPct,
+    yearsObserved: Number(yearsObserved.toFixed(4)),
+    isCompoundedAnnualized: true,
+    note: `Compounded CAGR (${annualizedReturnPct.toFixed(2)}%/yr over ${yearsObserved.toFixed(2)} yrs${hasValidTimestampSpan ? '' : ' via bar-count fallback'}) divided by max drawdown (${maxDdPct.toFixed(2)}%).`,
+  };
+}
+
 export function computeAdvancedQuantStats(
   trades: TradeRecord[],
   equityCurve: EquityPoint[],
@@ -541,11 +652,8 @@ export function computeAdvancedQuantStats(
   const netProfit = trades.reduce((s, t) => s + t.netPnl, 0);
   const recoveryFactor = maxDd > 0 ? netProfit / maxDd : netProfit > 0 ? 10 : 0;
 
-  // Annualized return for Calmar
-  const totalReturnRatio = initialCapital > 0 ? netProfit / initialCapital : 0;
-  const yearsObserved = Math.max(1 / 365, nBars / periodsPerYear);
-  const annualizedReturnPct = (totalReturnRatio / yearsObserved) * 100;
-  const calmarRatio = maxDdPct > 0 ? annualizedReturnPct / maxDdPct : 0;
+  const calmar = computeCalmarMetrics(equityCurve, initialCapital, timeframe, is24x7, maxDdPct);
+  const calmarRatio = calmar.calmarRatio;
 
   // Linear fit R^2 on equity curve for return consistency
   let returnConsistencyR2 = 0;
@@ -658,6 +766,7 @@ export function computeAdvancedQuantStats(
     methodologyNotes: [
       `Sharpe & Sortino computed from ${nBars} ${timeframe} bar equity returns (effective periods/yr=${timestampSpacing.effectivePeriodsPerYear}, nominal=${periodsPerYear}).`,
       `Newey-West HAC t-stat (${hacTStatistic.toFixed(2)}, p=${hacPValueApprox.toFixed(4)}) accounts for serial autocorrelation alongside IID t-stat (${tStatistic.toFixed(2)}).`,
+      calmar.note,
       `Bayesian win-rate posterior uses conjugate Beta(1+W, 1+L) prior (${wins}W / ${losses}L).`,
       `Deflated Sharpe Ratio (DSR=${dsrDetailed.dsr.toFixed(3)}) adjusts for skewness (${skewness.toFixed(2)}), excess kurtosis (${excessKurtosis.toFixed(2)}), N=${trialCount} trials, trial variance source=${dsrDetailed.varianceSource} (${dsrDetailed.varianceUsed.toFixed(4)}).`,
     ],

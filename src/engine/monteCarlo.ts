@@ -121,7 +121,10 @@ export function runMonteCarloSimulation(
   const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const mode: MonteCarloMode = options?.mode ?? 'bootstrap';
   const iterations = Math.max(50, Math.min(10_000, Math.round(options?.iterations ?? 1000)));
-  const ruinThresholdPct = Math.max(1, Math.min(95, options?.ruinThresholdPct ?? 25));
+  const drawdownBreachThresholdPct = Math.max(
+    1,
+    Math.min(95, options?.drawdownBreachThresholdPct ?? 25)
+  );
   const stressNoisePct = Math.max(0, Math.min(100, options?.stressNoisePct ?? 25));
   const skipProbabilityPct = Math.max(0, Math.min(35, options?.skipProbabilityPct ?? 6));
   const blockLength = Math.max(2, Math.min(20, Math.round(options?.blockLength ?? 4)));
@@ -145,10 +148,11 @@ export function runMonteCarloSimulation(
 
   const assumptions = [
     `Mode: ${mode} across ${iterations.toLocaleString()} deterministic seeded paths (seed=${seed}).`,
-    `Drawdown Breach tracks equity drawdown >= ${ruinThresholdPct}%; Actual Account Ruin tracks equity depletion <= 10% of initial capital ($${(initialCapital * 0.1).toFixed(0)}).`,
+    `Peak-to-Trough Drawdown Breach tracks max path drawdown >= ${drawdownBreachThresholdPct}%; Capital Depletion (actualRuinProbabilityPct) tracks minimum path equity <= 10% of initial capital ($${(initialCapital * 0.1).toFixed(0)}).`,
   ];
   const limitations = [
     'Monte Carlo simulations evaluate historical trade outcomes under resampled or stressed sequences and are NOT predictions or guarantees of future profitability.',
+    'Capital depletion probability is an empirical fixed-lot resampling frequency rather than an analytical closed-form Brownian Risk of Ruin (cannot model dynamic margin calls or lot-sizing shifts).',
     'If the input sample contains fewer than 30 trades or relies on synthetic price paths, tail-risk percentiles carry wide sampling error.',
   ];
 
@@ -189,7 +193,7 @@ export function runMonteCarloSimulation(
       iterations,
       tradeCount: 0,
       initialCapital,
-      ruinThresholdPct,
+      drawdownBreachThresholdPct,
       baselineNetProfit: 0,
       baselineMaxDrawdownPct: 0,
       meanNetProfit: 0,
@@ -206,7 +210,6 @@ export function runMonteCarloSimulation(
       lossProbabilityPct: 0,
       drawdownBreachProbabilityPct: 0,
       actualRuinProbabilityPct: 0,
-      riskOfRuinPct: 0,
       medianReturnToDdRatio: 0,
       percentileBands: [
         {
@@ -353,7 +356,7 @@ export function runMonteCarloSimulation(
 
     if (stats.netProfit > 0) profitableRuns++;
     else if (stats.netProfit < 0) lossRuns++;
-    if (stats.maxDrawdownPct >= ruinThresholdPct) ddBreachedRuns++;
+    if (stats.maxDrawdownPct >= drawdownBreachThresholdPct) ddBreachedRuns++;
     if (stats.minEquity <= actualRuinEquityFloor) actualRuinedRuns++;
 
     for (let s = 0; s < sampleIndices.length; s++) {
@@ -410,7 +413,7 @@ export function runMonteCarloSimulation(
     iterations,
     tradeCount: n,
     initialCapital,
-    ruinThresholdPct,
+    drawdownBreachThresholdPct,
     baselineNetProfit: Number(baselineStats.netProfit.toFixed(2)),
     baselineMaxDrawdownPct: Number(baselineStats.maxDrawdownPct.toFixed(2)),
     meanNetProfit: Number(meanNetProfit.toFixed(2)),
@@ -427,7 +430,6 @@ export function runMonteCarloSimulation(
     lossProbabilityPct: Number(lossProbabilityPct.toFixed(1)),
     drawdownBreachProbabilityPct: Number(drawdownBreachProbabilityPct.toFixed(1)),
     actualRuinProbabilityPct: Number(actualRuinProbabilityPct.toFixed(1)),
-    riskOfRuinPct: Number(drawdownBreachProbabilityPct.toFixed(1)),
     medianReturnToDdRatio: Number(medianReturnToDdRatio.toFixed(2)),
     percentileBands,
     sampledPaths,

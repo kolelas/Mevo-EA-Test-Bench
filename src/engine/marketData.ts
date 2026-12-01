@@ -150,21 +150,28 @@ export function aggregateTicksToBars(
   timeframe: Timeframe
 ): Bar[] {
   if (ticks.length === 0) return [];
+  let orderedTicks = ticks;
+  for (let i = 1; i < ticks.length; i++) {
+    if (ticks[i].timestampUtc < ticks[i - 1].timestampUtc) {
+      orderedTicks = [...ticks].sort((a, b) => a.timestampUtc - b.timestampUtc);
+      break;
+    }
+  }
   const tfMs = TIMEFRAME_MS[timeframe];
   const bars: Bar[] = [];
 
-  let currentBucket = Math.floor(ticks[0].timestampUtc / tfMs) * tfMs;
-  let open = ticks[0].bid;
-  let high = ticks[0].bid;
-  let low = ticks[0].bid;
-  let close = ticks[0].bid;
+  let currentBucket = Math.floor(orderedTicks[0].timestampUtc / tfMs) * tfMs;
+  let open = orderedTicks[0].bid;
+  let high = orderedTicks[0].bid;
+  let low = orderedTicks[0].bid;
+  let close = orderedTicks[0].bid;
   let volume = 0;
   let tickCount = 0;
   let spreadSum = 0;
-  let closeBid = ticks[0].bid;
-  let closeAsk = ticks[0].ask;
+  let closeBid = orderedTicks[0].bid;
+  let closeAsk = orderedTicks[0].ask;
 
-  for (const tick of ticks) {
+  for (const tick of orderedTicks) {
     const bucket = Math.floor(tick.timestampUtc / tfMs) * tfMs;
     if (bucket !== currentBucket) {
       bars.push({

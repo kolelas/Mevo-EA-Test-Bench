@@ -105,12 +105,15 @@ export async function executeMt5ViaAdapter(
 
     if (normalized.status === 'executed') {
       const envelopeCheck = validateMt5BridgeResponseEnvelope(normalized);
-      if (!envelopeCheck.valid) {
+      if (!envelopeCheck.valid || !normalized.verifiedParity) {
+        const parityErrors = !normalized.verifiedParity
+          ? ['EX5/MQ5 parity verification failed or was not confirmed.']
+          : [];
         return {
           ...normalized,
           status: 'failed',
           verifiedParity: false,
-          reason: `MT5 verification rejected: ${envelopeCheck.errors.join(' ')}`,
+          reason: `MT5 verification rejected: ${[...envelopeCheck.errors, ...parityErrors].join(' ')}`,
           trades: [],
         };
       }

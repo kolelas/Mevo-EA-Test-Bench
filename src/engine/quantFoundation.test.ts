@@ -4,6 +4,7 @@ import {
   analyzeTimestampSpacing,
   computeAdvancedQuantStats,
   computeBarReturnSeries,
+  computeCalmarMetrics,
   computeDeflatedSharpeRatio,
   computeDeflatedSharpeRatioDetailed,
   estimatePboFromTrialCurves,
@@ -14,11 +15,12 @@ import {
   computePriceDeltaToUsd,
   computeRequiredMarginUsd,
   evaluateBarGapOrTriggerExit,
+  resolveInstrumentSpec,
   summarizeGridExposure,
 } from './executionModel';
 import { analyzeMarketRegimes, classifyBarRegimes } from './regimes';
 import { auditPineCompatibility, parsePineScript } from './pineRuntime';
-import { buildMt5NotPerformedResult, sha256Hex } from './mt5Adapter';
+import { buildMt5FailedResult, buildMt5NotPerformedResult, sha256Hex } from './mt5Adapter';
 import {
   buildNotConnectedMt5PairingStatus,
   validateMt5BridgeResponseEnvelope,
@@ -32,7 +34,7 @@ import {
   parseSupervisorVerdictInput,
   renderReviewPackageMarkdown,
 } from './supervisor';
-import { generateHistoricalTicks, parseCsvTicks } from './marketData';
+import { aggregateTicksToBars, generateHistoricalTicks, parseCsvTicks, TIMEFRAME_MS } from './marketData';
 import { PRESET_DATASETS, PRESET_STRATEGIES } from './presets';
 import { runBacktest } from './backtestEngine';
 import { buildDefaultParamsRecord, parseImportedStrategyFile } from './strategyImport';
@@ -342,7 +344,7 @@ test('Monte Carlo runs all 7 modes deterministically and separates DD breach fro
     const res = runMonteCarloSimulation(sampleTrades, 1_000, {
       mode,
       iterations: 200,
-      ruinThresholdPct: 10,
+      drawdownBreachThresholdPct: 10,
       blockLength: 3,
       spreadMultiplier: 2.0,
       seed: 777,
@@ -873,4 +875,383 @@ test('Cloud MT5 bridge contract and provider status remain honestly disconnected
   assert.equal(status.providers.find((p) => p.id === 'mt5_local_agent')?.state, 'NOT_CONNECTED');
   assert.equal(status.providers.find((p) => p.id === 'gemini_director')?.state, 'NOT_CONFIGURED');
   assert.equal(status.providers.find((p) => p.id === 'openai_supervisor')?.state, 'NOT_CONFIGURED');
+});
+
+test('Calmar Ratio regression: uses CAGR over 2 years and safely handles short spans, zero/negative equity, and missing timestamps', () => {
+  const start = Date.parse('2024-01-01T00:00:00Z');
+  const twoYearEnd = start + Math.round(730.5 * 86_400_000);
+  // 2-year path: 10,000 -> 14,400 (exact +20% CAGR vs +22% linear), with a 10% drawdown dip in the middle
+  const twoYearCurve: EquityPoint[] = [
+    { time: start, balance: 10_000, equity: 10_000, drawdownAbs: 0, drawdownPct: 0 },
+    { time: start + 150 * 86_400_000, balance: 12_000, equity: 12_000, drawdownAbs: 0, drawdownPct: 0 },
+    { time: start + 300 * 86_400_000, balance: 10_800, equity: 10_800, drawdownAbs: 1200, drawdownPct: 10 },
+    { time: start + 450 * 86_400_000, balance: 12_500, equity: 12_500, drawdownAbs: 0, drawdownPct: 0 },
+    { time: start + 600 * 86_400_000, balance: 13_400, equity: 13_400, drawdownAbs: 0, drawdownPct: 0 },
+    { time: twoYearEnd, balance: 14_400, equity: 14_400, drawdownAbs: 0, drawdownPct: 0 },
+  ];
+  const calmar2y = computeCalmarMetrics(twoYearCurve, 10_000, 'D1', false);
+  assert.equal(calmar2y.isCompoundedAnnualized, true);
+  assert.ok(Math.abs(calmar2y.annualizedReturnPct - 20) < 0.05, `Expected 20% CAGR, got ${calmar2y.annualizedReturnPct}`);
+  assert.ok(Math.abs(calmar2y.calmarRatio - 2.0) < 0.01, `Expected Calmar ~2.0, got ${calmar2y.calmarRatio}`);
+
+  // Short period (< 30 days): suppresses exponential compounding distortion
+  const shortCurve: EquityPoint[] = Array.from({ length: 7 }, (_, i) => ({
+    time: start + i * 86_400_000,
+    balance: i === 2 ? 9_800 : 10_000 + i * 50,
+    equity: i === 2 ? 9_800 : 10_000 + i * 50,
+    drawdownAbs: i === 2 ? 250 : 0,
+    drawdownPct: i === 2 ? (250 / 10_050) * 100 : 0,
+  }));
+  const shortCalmar = computeCalmarMetrics(shortCurve, 10_000, 'D1', false);
+  assert.equal(shortCalmar.isCompoundedAnnualized, false);
+  assert.ok(Math.abs(shortCalmar.annualizedReturnPct - 3.0) < 1e-6);
+
+  // Sub-day timestamp span returns 0 cleanly
+  const subDayCurve: EquityPoint[] = Array.from({ length: 7 }, (_, i) => ({
+    time: start + i * 3600_000,
+    balance: 10_000 + (i === 2 ? -200 : i * 40),
+    equity: 10_000 + (i === 2 ? -200 : i * 40),
+    drawdownAbs: 0,
+    drawdownPct: 0,
+  }));
+  assert.equal(computeCalmarMetrics(subDayCurve, 10_000, 'H1', false).calmarRatio, 0);
+
+  // Insufficient points (< 5 return intervals) and zero drawdown return 0
+  assert.equal(computeCalmarMetrics(twoYearCurve.slice(0, 4), 10_000, 'D1', false).calmarRatio, 0);
+  const flatGainCurve: EquityPoint[] = Array.from({ length: 8 }, (_, i) => ({
+    time: start + i * 10 * 86_400_000,
+    balance: 10_000 + i * 100,
+    equity: 10_000 + i * 100,
+    drawdownAbs: 0,
+    drawdownPct: 0,
+  }));
+  assert.equal(computeCalmarMetrics(flatGainCurve, 10_000, 'D1', false).calmarRatio, 0);
+
+  // Zero and negative ending equity never produce NaN or Infinity
+  const zeroCurve: EquityPoint[] = [
+    { time: start, balance: 10_000, equity: 10_000, drawdownAbs: 0, drawdownPct: 0 },
+    { time: start + 10 * 86_400_000, balance: 7_000, equity: 7_000, drawdownAbs: 3_000, drawdownPct: 30 },
+    { time: start + 20 * 86_400_000, balance: 5_000, equity: 5_000, drawdownAbs: 5_000, drawdownPct: 50 },
+    { time: start + 30 * 86_400_000, balance: 2_000, equity: 2_000, drawdownAbs: 8_000, drawdownPct: 80 },
+    { time: start + 40 * 86_400_000, balance: 500, equity: 500, drawdownAbs: 9_500, drawdownPct: 95 },
+    { time: start + 50 * 86_400_000, balance: 0, equity: 0, drawdownAbs: 10_000, drawdownPct: 100 },
+  ];
+  const zeroCalmar = computeCalmarMetrics(zeroCurve, 10_000, 'D1', false);
+  assert.equal(zeroCalmar.annualizedReturnPct, -100);
+  assert.equal(zeroCalmar.calmarRatio, -1);
+
+  const depletedCurve: EquityPoint[] = [
+    ...zeroCurve.slice(0, 5),
+    { time: start + 50 * 86_400_000, balance: -500, equity: -500, drawdownAbs: 10_500, drawdownPct: 100 },
+  ];
+  const negCalmar = computeCalmarMetrics(depletedCurve, 10_000, 'D1', false);
+  assert.ok(Number.isFinite(negCalmar.calmarRatio));
+  assert.equal(negCalmar.annualizedReturnPct, -100);
+  assert.ok(negCalmar.calmarRatio < 0);
+
+  // Missing/identical timestamps fall back to bar-count horizon cleanly
+  const noTsCurve: EquityPoint[] = twoYearCurve.map((pt) => ({ ...pt, time: NaN }));
+  const fallbackCalmar = computeCalmarMetrics(noTsCurve, 10_000, 'D1', false);
+  assert.ok(Number.isFinite(fallbackCalmar.calmarRatio));
+  assert.ok(fallbackCalmar.note.includes('bar-count fallback'));
+});
+
+test('Execution-model regression: no slippage double-subtraction, accurate Grid short TP spread, USDJPY percentage/points swaps, and unsorted tick guard', () => {
+  const ds = PRESET_DATASETS[0]; // EURUSD
+  const baseTs = Date.parse('2026-09-01T00:00:00Z');
+  const ticks = Array.from({ length: 40 }, (_, i) => {
+    const bid = i < 20 ? 1.09 + i * 0.0002 : 1.094 - (i - 20) * 0.0002;
+    return {
+      timestampUtc: baseTs + i * 3600_000,
+      symbol: ds.symbol,
+      bid,
+      ask: bid + 0.0001,
+      last: bid,
+      volume: 10,
+      flags: 'BID|ASK',
+      source: 'Test',
+      qualityStatus: 'valid' as const,
+    };
+  });
+  const pineEma = parseImportedStrategyFile(
+    'slip_check.pine',
+    `//@version=5\nstrategy("Slippage Check")\nfast = ta.ema(close, 3)\nslow = ta.ema(close, 8)\nif ta.crossover(fast, slow)\n  strategy.entry("L", strategy.long)\nif ta.crossunder(fast, slow)\n  strategy.entry("S", strategy.short)`
+  );
+  const zeroSlip = runBacktest(pineEma, ds, ticks, {
+    strategyId: pineEma.id,
+    strategyName: pineEma.name,
+    engine: 'pine',
+    symbol: ds.symbol,
+    provider: 'Test',
+    timeframe: 'H1',
+    dateFrom: '2026-09-01',
+    dateTo: '2026-09-03',
+    initialCapital: 10_000,
+    lotSize: 0.1,
+    commissionPerLot: 0,
+    spreadPips: 1.0,
+    slippagePips: 0,
+    simulationMode: 'quick_ohlc',
+    params: {},
+  });
+  const withSlip = runBacktest(pineEma, ds, ticks, {
+    strategyId: pineEma.id,
+    strategyName: pineEma.name,
+    engine: 'pine',
+    symbol: ds.symbol,
+    provider: 'Test',
+    timeframe: 'H1',
+    dateFrom: '2026-09-01',
+    dateTo: '2026-09-03',
+    initialCapital: 10_000,
+    lotSize: 0.1,
+    commissionPerLot: 0,
+    spreadPips: 1.0,
+    slippagePips: 1.0,
+    simulationMode: 'quick_ohlc',
+    params: {},
+  });
+  assert.ok(zeroSlip.trades.length > 0 && withSlip.trades.length === zeroSlip.trades.length);
+  for (let i = 0; i < zeroSlip.trades.length; i++) {
+    const zt = zeroSlip.trades[i];
+    const st = withSlip.trades[i];
+    // Reversal trades hit slippage at entry + exit -> grossPnl drops by totalSlip, and netPnl must NOT subtract slippage a second time
+    const expectedNet = st.grossPnl - st.commission - (st.swapCost ?? 0);
+    assert.ok(Math.abs(st.netPnl - expectedNet) < 1e-6, `netPnl=${st.netPnl} vs gross-comm-swap=${expectedNet}`);
+    assert.ok(Math.abs((zt.netPnl - st.netPnl) - st.slippageCost) < 1e-3);
+  }
+
+  // Grid Bot short take-profit must charge spread ONCE (entry at Bid, exit at Ask = Bid + spread)
+  const shortGridEa = parseImportedStrategyFile(
+    'ShortGridCheck.mq5',
+    `input int GridStepPoints = 100;\ninput int MaxGridOrders = 3;\ninput double LotMultiplier = 1.0;\ninput int BasketTakeProfit = 200;\ninput bool AllowBuy = false;\ninput bool AllowSell = true;\ninput bool UseTrendFilter = false;\nvoid OnTick() {}`
+  );
+  // Bars 0..3 stay at 1.1000 so short opens at bar 2 at 1.1000; bar 4 opens at 1.1000 and hits low 1.0965 so TP 1.0980 fills intrabar (not gap)
+  const gridTicks = [
+    ...Array.from({ length: 4 }, (_, idx) => ({
+      timestampUtc: baseTs + idx * 3600_000,
+      symbol: ds.symbol,
+      bid: 1.1,
+      ask: 1.1005,
+      last: 1.1,
+      volume: 5,
+      flags: 'BID|ASK',
+      source: 'Test',
+      qualityStatus: 'valid' as const,
+    })),
+    {
+      timestampUtc: baseTs + 4 * 3600_000,
+      symbol: ds.symbol,
+      bid: 1.1,
+      ask: 1.1005,
+      last: 1.1,
+      volume: 5,
+      flags: 'BID|ASK',
+      source: 'Test',
+      qualityStatus: 'valid' as const,
+    },
+    {
+      timestampUtc: baseTs + 4 * 3600_000 + 60_000,
+      symbol: ds.symbol,
+      bid: 1.0965,
+      ask: 1.097,
+      last: 1.0965,
+      volume: 5,
+      flags: 'BID|ASK',
+      source: 'Test',
+      qualityStatus: 'valid' as const,
+    },
+    {
+      timestampUtc: baseTs + 5 * 3600_000,
+      symbol: ds.symbol,
+      bid: 1.097,
+      ask: 1.0975,
+      last: 1.097,
+      volume: 5,
+      flags: 'BID|ASK',
+      source: 'Test',
+      qualityStatus: 'valid' as const,
+    },
+  ];
+  const gridShortRes = runBacktest(shortGridEa, ds, gridTicks, {
+    strategyId: shortGridEa.id,
+    strategyName: shortGridEa.name,
+    engine: 'mt5',
+    symbol: ds.symbol,
+    provider: 'Test',
+    timeframe: 'H1',
+    dateFrom: '2026-09-01',
+    dateTo: '2026-09-02',
+    initialCapital: 10_000,
+    lotSize: 0.1,
+    commissionPerLot: 0,
+    spreadPips: 5.0,
+    slippagePips: 0,
+    simulationMode: 'quick_ohlc',
+    params: buildDefaultParamsRecord(shortGridEa),
+  });
+  const shortTpTrade = gridShortRes.trades.find((t) => t.direction === 'short' && t.exitReason === 'take_profit');
+  assert.ok(shortTpTrade, 'Expected Grid Bot short TP trade to trigger');
+  // Entry is Bid (1.1000) and TP Ask is 1.1000 - 0.0020 = 1.0980 => profit = +20 pips = +$20 (not $15 from double spread!)
+  assert.ok(Math.abs(shortTpTrade.netPnl - 20) < 0.1, `Expected +$20 short TP PnL, got ${shortTpTrade.netPnl}`);
+
+  // USDJPY percentage & points swap must convert to USD instead of scaling by 150 JPY
+  const usdjpyAutoSpec = resolveInstrumentSpec({
+    ...ds,
+    symbol: 'USDJPY',
+    name: 'USD/JPY Test',
+    pipSize: 0.01,
+    contractSize: 100_000,
+    basePrice: 150,
+    instrumentSpec: undefined as unknown as InstrumentSpec,
+  });
+  assert.ok(usdjpyAutoSpec.tickValue < 2, `Expected USD-calibrated USDJPY tickValue < 2, got ${usdjpyAutoSpec.tickValue}`);
+
+  const pctSpec: InstrumentSpec = { ...usdjpyAutoSpec, swapType: 'percentage', swapLongPerLot: -3.6, tripleSwapDay: null };
+  const pctSwapUsd = computeOvernightSwapUsd(baseTs, baseTs + 86_400_000, 'long', 1, pctSpec, false, 150, 'USDJPY');
+  // 3.6% / 360 * $100,000 = $10/day (NOT $1,500/day!)
+  assert.ok(Math.abs(pctSwapUsd - 10) < 0.05, `Expected $10/day USDJPY percentage swap, got ${pctSwapUsd}`);
+
+  // Unsorted ticks aggregate cleanly into chronological bars without splitting buckets
+  const shuffledTicks = [ticks[3], ticks[0], ticks[2], ticks[1]];
+  const sortedBars = aggregateTicksToBars(shuffledTicks, 'H1');
+  assert.equal(sortedBars.length, 4);
+  for (let i = 1; i < sortedBars.length; i++) {
+    assert.ok(sortedBars[i].time > sortedBars[i - 1].time);
+  }
+});
+
+test('Monte Carlo drawdown breach vs capital depletion separation & terminology verification', () => {
+  // Five -120 and five +120 trades on 1,000 capital: EVERY permutation hits >= 10% peak-to-trough DD (>= 10.7%),
+  // while minimum possible equity stays >= 400 (far above 10% depletion floor of 100).
+  const balancedTrades = Array.from({ length: 10 }, (_, i) => ({
+    netPnl: i % 2 === 0 ? -120 : 120,
+  }));
+  const res = runMonteCarloSimulation(balancedTrades, 1_000, {
+    mode: 'permutation',
+    iterations: 100,
+    drawdownBreachThresholdPct: 10,
+    seed: 55,
+  });
+  assert.equal(res.drawdownBreachThresholdPct, 10);
+  assert.equal(res.drawdownBreachProbabilityPct, 100);
+  assert.equal(res.actualRuinProbabilityPct, 0);
+  assert.equal('riskOfRuinPct' in res, false);
+  assert.ok(res.limitations.some((l) => l.includes('analytical closed-form Brownian Risk of Ruin')));
+});
+
+test('MT5 cloud-disconnected regression: rejects forged/incomplete compilation metadata and preserves TEST NOT PERFORMED / TEST FAILED invariants', () => {
+  const missingHashEnvelope = validateMt5BridgeResponseEnvelope({
+    trades: [],
+    compilation: {
+      status: 'compiled',
+      ex5Path: 'C:\\MT5\\Test.ex5',
+      ex5Exists: true,
+      mq5Sha256: 'abc',
+      ex5Sha256: null,
+      logExcerpt: '',
+      errors: 0,
+      warnings: 0,
+    },
+    execution: {
+      status: 'executed',
+      exitCode: 0,
+      reportGenerated: true,
+    },
+    reportValidation: {
+      valid: true,
+      dealsParsed: 0,
+      pairedTrades: 0,
+      unmatchedOpenDeals: 0,
+      unmatchedCloseDeals: 0,
+      reconciledNetProfit: 0,
+      reportedNetProfit: 0,
+      netProfitDelta: 0,
+      errors: [],
+      warnings: [],
+    },
+  });
+  assert.equal(missingHashEnvelope.valid, false);
+
+  const mt5Ea = PRESET_STRATEGIES.find((s) => s.engine === 'mt5')!;
+  const ds = PRESET_DATASETS[0];
+  const ticks = generateHistoricalTicks(ds, '2026-09-01', '2026-09-03');
+  const failed = buildMt5FailedResult(
+    mt5Ea,
+    ds,
+    ticks,
+    {
+      strategyId: mt5Ea.id,
+      strategyName: mt5Ea.name,
+      engine: 'mt5',
+      symbol: ds.symbol,
+      provider: ds.provider,
+      timeframe: 'H1',
+      dateFrom: '2026-09-01',
+      dateTo: '2026-09-03',
+      initialCapital: 10_000,
+      lotSize: 0.1,
+      commissionPerLot: 3.5,
+      spreadPips: 0.4,
+      slippagePips: 0.2,
+      simulationMode: 'precision_tick',
+      params: buildDefaultParamsRecord(mt5Ea),
+    },
+    'EX5 hash mismatch'
+  );
+  assert.equal(failed.executed, false);
+  assert.equal(failed.executionBackend, 'mt5_failed');
+  assert.equal(failed.trades.length, 0);
+  assert.ok(failed.nonExecutionReason?.includes('EX5 hash mismatch'));
+});
+
+test('Walk-Forward regression: enforces bar-bucket non-overlap and rejects zero-span degenerate ticks', () => {
+  const strat = PRESET_STRATEGIES.find((s) => s.engine === 'pine')!;
+  const ds = PRESET_DATASETS[0];
+  const fullTicks = generateHistoricalTicks(ds, '2026-09-01', '2026-10-15');
+  const axes = axesConfigToOptimisationAxes(buildGenericAxesConfig(strat, 'standard')).slice(0, 1);
+  const cfg = {
+    strategyId: strat.id,
+    strategyName: strat.name,
+    engine: strat.engine,
+    symbol: ds.symbol,
+    provider: ds.provider,
+    timeframe: 'H1' as const,
+    dateFrom: '2026-09-01',
+    dateTo: '2026-10-15',
+    initialCapital: 10_000,
+    lotSize: 0.1,
+    commissionPerLot: 3.5,
+    spreadPips: 0.4,
+    slippagePips: 0.2,
+    simulationMode: 'quick_ohlc' as const,
+    params: buildDefaultParamsRecord(strat),
+  };
+
+  // Equal timestamps -> INSUFFICIENT_DATA with zero holdout metrics
+  const flatTs = fullTicks[0].timestampUtc;
+  const zeroSpanTicks = fullTicks.slice(0, 150).map((t) => ({ ...t, timestampUtc: flatTs }));
+  const badSpanWf = runWalkForwardValidation(strat, ds, zeroSpanTicks, cfg, axes);
+  assert.equal(badSpanWf.status, 'INSUFFICIENT_DATA');
+  assert.equal(badSpanWf.zeroLeakageVerified, false);
+  assert.equal(badSpanWf.holdoutTrades, 0);
+
+  // Valid dataset: verify strict bar-bucket separation across every fold and holdout
+  const tfMs = TIMEFRAME_MS.H1;
+  const okWf = runWalkForwardValidation(strat, ds, fullTicks, cfg, axes, {
+    mode: 'rolling',
+    foldCount: 3,
+    holdoutPct: 15,
+    maxCombinationsPerFold: 12,
+  });
+  assert.equal(okWf.status, 'OK');
+  assert.equal(okWf.zeroLeakageVerified, true);
+  for (const f of okWf.folds) {
+    const trainEndBucket = Math.floor(f.trainEndTs / tfMs) * tfMs;
+    const testStartBucket = Math.floor(f.testStartTs / tfMs) * tfMs;
+    assert.ok(trainEndBucket < testStartBucket, `Bar-bucket overlap in fold ${f.foldIndex}`);
+  }
+  const lastTestBucket = Math.floor(okWf.folds[okWf.folds.length - 1].testEndTs / tfMs) * tfMs;
+  const holdoutStartBucket = Math.floor(okWf.holdoutStartTs / tfMs) * tfMs;
+  assert.ok(lastTestBucket < holdoutStartBucket);
 });

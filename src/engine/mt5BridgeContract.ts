@@ -138,8 +138,16 @@ export function validateMt5BridgeResponseEnvelope(resp: {
   execution?: Mt5ExecutionResponse['execution'];
 }): { valid: boolean; errors: string[] } {
   const errors: string[] = [];
-  if (!resp.compilation || resp.compilation.status !== 'compiled' || !resp.compilation.ex5Exists) {
-    errors.push('MetaEditor compilation success and verified .ex5 artifact are required for native MT5 results.');
+  if (
+    !resp.compilation ||
+    resp.compilation.status !== 'compiled' ||
+    !resp.compilation.ex5Exists ||
+    !resp.compilation.ex5Sha256 ||
+    resp.compilation.errors > 0
+  ) {
+    errors.push(
+      'MetaEditor compilation success (0 errors) and verified .ex5 artifact with SHA-256 parity are required for native MT5 results.'
+    );
   }
   if (!resp.execution || resp.execution.status !== 'executed' || !resp.execution.reportGenerated) {
     errors.push('MT5 terminal execution did not produce a verified Strategy Tester report.');

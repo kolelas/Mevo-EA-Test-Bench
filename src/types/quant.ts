@@ -560,7 +560,7 @@ export interface GeminiCombinationPlan {
 export interface MonteCarloSimulationOptions {
   iterations: number;
   mode: MonteCarloMode;
-  ruinThresholdPct?: number;
+  drawdownBreachThresholdPct?: number;
   stressNoisePct?: number;
   skipProbabilityPct?: number;
   blockLength?: number;
@@ -594,7 +594,7 @@ export interface MonteCarloResult {
   iterations: number;
   tradeCount: number;
   initialCapital: number;
-  ruinThresholdPct: number;
+  drawdownBreachThresholdPct: number;
   baselineNetProfit: number;
   baselineMaxDrawdownPct: number;
   meanNetProfit: number;
@@ -611,7 +611,6 @@ export interface MonteCarloResult {
   lossProbabilityPct: number;
   drawdownBreachProbabilityPct: number;
   actualRuinProbabilityPct: number;
-  riskOfRuinPct: number;
   medianReturnToDdRatio: number;
   percentileBands: MonteCarloPercentilePoint[];
   sampledPaths: number[][];
