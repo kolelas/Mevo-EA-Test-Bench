@@ -58,11 +58,29 @@ export function validateAndNormalizeTicks(
   rawTicks: Omit<TickRecord, 'qualityStatus'>[],
   expectedMaxGapMs = 15 * 60_000
 ): TickValidationSummary {
-  const sorted = [...rawTicks].sort((a, b) => a.timestampUtc - b.timestampUtc);
+  const validSortable: Omit<TickRecord, 'qualityStatus'>[] = [];
+  let badQuotesRemoved = 0;
+
+  for (const t of rawTicks) {
+    if (
+      !Number.isFinite(t.timestampUtc) ||
+      t.timestampUtc <= 0 ||
+      !Number.isFinite(t.bid) ||
+      !Number.isFinite(t.ask) ||
+      t.bid <= 0 ||
+      t.ask <= 0 ||
+      t.ask < t.bid
+    ) {
+      badQuotesRemoved++;
+    } else {
+      validSortable.push(t);
+    }
+  }
+
+  const sorted = [...validSortable].sort((a, b) => a.timestampUtc - b.timestampUtc);
   const cleaned: TickRecord[] = [];
   const missingPeriods: MissingPeriodGap[] = [];
   let duplicatesRemoved = 0;
-  let badQuotesRemoved = 0;
   let gapsDetected = 0;
   let spreadMinPrice = Infinity;
   let spreadMaxPrice = 0;
@@ -73,17 +91,6 @@ export function validateAndNormalizeTicks(
   let prevAsk = -1;
 
   for (const t of sorted) {
-    if (
-      !Number.isFinite(t.timestampUtc) ||
-      !Number.isFinite(t.bid) ||
-      !Number.isFinite(t.ask) ||
-      t.bid <= 0 ||
-      t.ask <= 0 ||
-      t.ask < t.bid
-    ) {
-      badQuotesRemoved++;
-      continue;
-    }
 
     if (t.timestampUtc === prevTs && t.bid === prevBid && t.ask === prevAsk) {
       duplicatesRemoved++;
@@ -149,16 +156,29 @@ export function aggregateTicksToBars(
   ticks: TickRecord[],
   timeframe: Timeframe
 ): Bar[] {
-  if (ticks.length === 0) return [];
-  let orderedTicks = ticks;
-  for (let i = 1; i < ticks.length; i++) {
-    if (ticks[i].timestampUtc < ticks[i - 1].timestampUtc) {
-      orderedTicks = [...ticks].sort((a, b) => a.timestampUtc - b.timestampUtc);
+  const validTicks = ticks.filter(
+    (t) =>
+      Number.isFinite(t.timestampUtc) &&
+      t.timestampUtc > 0 &&
+      Number.isFinite(t.bid) &&
+      t.bid > 0
+  );
+  if (validTicks.length === 0) return [];
+
+  let orderedTicks = validTicks;
+  for (let i = 1; i < validTicks.length; i++) {
+    if (validTicks[i].timestampUtc < validTicks[i - 1].timestampUtc) {
+      orderedTicks = [...validTicks].sort((a, b) => a.timestampUtc - b.timestampUtc);
       break;
     }
   }
   const tfMs = TIMEFRAME_MS[timeframe];
   const bars: Bar[] = [];
+
+  const firstAsk =
+    Number.isFinite(orderedTicks[0].ask) && orderedTicks[0].ask >= orderedTicks[0].bid
+      ? orderedTicks[0].ask
+      : orderedTicks[0].bid;
 
   let currentBucket = Math.floor(orderedTicks[0].timestampUtc / tfMs) * tfMs;
   let open = orderedTicks[0].bid;
@@ -169,10 +189,15 @@ export function aggregateTicksToBars(
   let tickCount = 0;
   let spreadSum = 0;
   let closeBid = orderedTicks[0].bid;
-  let closeAsk = orderedTicks[0].ask;
+  let closeAsk = firstAsk;
 
   for (const tick of orderedTicks) {
     const bucket = Math.floor(tick.timestampUtc / tfMs) * tfMs;
+    const safeAsk =
+      Number.isFinite(tick.ask) && tick.ask >= tick.bid ? tick.ask : tick.bid;
+    const safeVol =
+      Number.isFinite(tick.volume) && tick.volume >= 0 ? tick.volume : 0;
+
     if (bucket !== currentBucket) {
       bars.push({
         time: currentBucket,
@@ -199,9 +224,9 @@ export function aggregateTicksToBars(
     if (tick.bid < low) low = tick.bid;
     close = tick.bid;
     closeBid = tick.bid;
-    closeAsk = tick.ask;
-    volume += tick.volume;
-    spreadSum += Math.max(0, tick.ask - tick.bid);
+    closeAsk = safeAsk;
+    volume += safeVol;
+    spreadSum += Math.max(0, safeAsk - tick.bid);
     tickCount++;
   }
 
@@ -335,7 +360,19 @@ export function parseCsvTicks(
       continue; // Header row
     }
     const parts = line.split(/[,;\t]/).map((p) => p.trim());
-    if (parts.length < 3) continue;
+    if (parts.length < 3) {
+      raw.push({
+        timestampUtc: NaN,
+        symbol,
+        bid: NaN,
+        ask: NaN,
+        last: NaN,
+        volume: 0,
+        flags: 'CSV_MALFORMED_ROW',
+        source: provider,
+      });
+      continue;
+    }
 
     let ts = Number(parts[0]);
     if (!Number.isFinite(ts)) {

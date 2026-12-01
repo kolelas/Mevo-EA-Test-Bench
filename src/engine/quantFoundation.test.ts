@@ -34,7 +34,7 @@ import {
   parseSupervisorVerdictInput,
   renderReviewPackageMarkdown,
 } from './supervisor';
-import { aggregateTicksToBars, generateHistoricalTicks, parseCsvTicks, TIMEFRAME_MS } from './marketData';
+import { aggregateTicksToBars, generateHistoricalTicks, parseCsvTicks, TIMEFRAME_MS, validateAndNormalizeTicks } from './marketData';
 import { PRESET_DATASETS, PRESET_STRATEGIES } from './presets';
 import { runBacktest } from './backtestEngine';
 import { buildDefaultParamsRecord, parseImportedStrategyFile } from './strategyImport';
@@ -1254,4 +1254,291 @@ test('Walk-Forward regression: enforces bar-bucket non-overlap and rejects zero-
   const lastTestBucket = Math.floor(okWf.folds[okWf.folds.length - 1].testEndTs / tfMs) * tfMs;
   const holdoutStartBucket = Math.floor(okWf.holdoutStartTs / tfMs) * tfMs;
   assert.ok(lastTestBucket < holdoutStartBucket);
+});
+
+test('Verification Gate — MarketData: NaN timestamp sort corruption, bad CSV row accounting, and invalid bar tick guards', () => {
+  const t0 = Date.parse('2026-09-01T10:00:00Z');
+  const rawMixed = [
+    { timestampUtc: t0 + 300_000, symbol: 'EURUSD', bid: 1.1005, ask: 1.1007, last: 1.1005, volume: 2, flags: '', source: 't' },
+    { timestampUtc: NaN, symbol: 'EURUSD', bid: 1.1002, ask: 1.1004, last: 1.1002, volume: 1, flags: '', source: 't' },
+    { timestampUtc: t0, symbol: 'EURUSD', bid: 1.1000, ask: 1.1002, last: 1.1000, volume: 3, flags: '', source: 't' },
+    { timestampUtc: t0 + 120_000, symbol: 'EURUSD', bid: 1.1003, ask: 1.1001, last: 1.1003, volume: 1, flags: '', source: 't' }, // crossed quote ask < bid
+    { timestampUtc: 0, symbol: 'EURUSD', bid: 1.1000, ask: 1.1002, last: 1.1000, volume: 1, flags: '', source: 't' }, // invalid epoch 0
+  ];
+
+  const validated = validateAndNormalizeTicks(rawMixed);
+  assert.equal(validated.totalInput, 5);
+  assert.equal(validated.badQuotesRemoved, 3);
+  assert.equal(validated.validCount, 2);
+  assert.ok(validated.ticks[0].timestampUtc < validated.ticks[1].timestampUtc, 'Valid ticks must remain chronologically sorted when NaN timestamps are present');
+
+  const aggregated = aggregateTicksToBars(
+    [
+      { timestampUtc: NaN, symbol: 'EURUSD', bid: 1.1, ask: 1.1002, last: 1.1, volume: NaN, flags: '', source: 't', qualityStatus: 'valid' },
+      { timestampUtc: t0 + 120_000, symbol: 'EURUSD', bid: 1.1010, ask: NaN, last: 1.1010, volume: NaN, flags: '', source: 't', qualityStatus: 'valid' },
+      { timestampUtc: t0, symbol: 'EURUSD', bid: 1.1000, ask: 1.1002, last: 1.1000, volume: 4, flags: '', source: 't', qualityStatus: 'valid' },
+    ],
+    'H1'
+  );
+  assert.equal(aggregated.length, 1);
+  assert.equal(aggregated[0].open, 1.1);
+  assert.equal(aggregated[0].close, 1.101);
+  assert.equal(aggregated[0].volume, 4);
+  assert.ok(Number.isFinite(aggregated[0].avgSpread));
+
+  const csvRes = parseCsvTicks(
+    [
+      'timestamp,bid,ask,last,volume',
+      '1788256800,1.1000,1.1002,1.1000,2',
+      'corrupt_missing_columns',
+      '1788256860,1.1005,1.1007,1.1005,3',
+    ].join('\n'),
+    'EURUSD'
+  );
+  assert.equal(csvRes.totalInput, 3);
+  assert.equal(csvRes.badQuotesRemoved, 1);
+  assert.equal(csvRes.validCount, 2);
+  assert.ok(csvRes.qualityScore < 100);
+});
+
+test('Verification Gate — Statistics: non-finite equity guards, epoch-0 Calmar safety, duplicate timestamps, and independent moment math', () => {
+  const baseTs = Date.parse('2026-01-01T00:00:00Z');
+  // Epoch 0 first timestamp must NOT create false multi-decade timestamp span
+  const epochZeroCurve: EquityPoint[] = [
+    { time: 0, equity: 10_000, balance: 10_000, drawdownAbs: 0, drawdownPct: 0 },
+    { time: baseTs + 3600_000, equity: 10_100, balance: 10_100, drawdownAbs: 0, drawdownPct: 0 },
+    { time: baseTs + 2 * 3600_000, equity: 9_900, balance: 9_900, drawdownAbs: 200, drawdownPct: 1.98 },
+    { time: baseTs + 3 * 3600_000, equity: 10_200, balance: 10_200, drawdownAbs: 0, drawdownPct: 0 },
+    { time: baseTs + 4 * 3600_000, equity: 10_300, balance: 10_300, drawdownAbs: 0, drawdownPct: 0 },
+    { time: baseTs + 5 * 3600_000, equity: 10_400, balance: 10_400, drawdownAbs: 0, drawdownPct: 0 },
+  ];
+  const calmarEpoch0 = computeCalmarMetrics(epochZeroCurve, 10_000, 'H1');
+  // Should fall back to H1 bar-count span (~5 hours < 30 days), so isCompoundedAnnualized must be false and unannualized = +4%
+  assert.equal(calmarEpoch0.isCompoundedAnnualized, false);
+  assert.ok(Math.abs(calmarEpoch0.annualizedReturnPct - 4) < 0.01);
+
+  // Extreme multiplier overflow protection in CAGR
+  const extremeCurve: EquityPoint[] = Array.from({ length: 10 }, (_, i) => ({
+    time: baseTs + i * 5 * 86_400_000,
+    equity: i === 9 ? 1e305 : 10_000 + i * 100,
+    balance: 10_000,
+    drawdownAbs: 0,
+    drawdownPct: 0,
+  }));
+  const overflowCalmar = computeCalmarMetrics(extremeCurve, 1e-10, 'D1', false, 10);
+  assert.ok(Number.isFinite(overflowCalmar.calmarRatio));
+
+  // Infinity inside equity curve must NOT yield NaN in bar returns, Ulcer Index, or R^2
+  const infCurve: EquityPoint[] = [
+    { time: baseTs, equity: 10_000, balance: 10_000, drawdownAbs: 0, drawdownPct: 0 },
+    { time: baseTs + 86_400_000, equity: Infinity, balance: 10_000, drawdownAbs: 0, drawdownPct: 0 },
+    { time: baseTs + 2 * 86_400_000, equity: 10_500, balance: 10_500, drawdownAbs: 0, drawdownPct: 0 },
+    { time: baseTs + 3 * 86_400_000, equity: 11_000, balance: 11_000, drawdownAbs: 0, drawdownPct: 0 },
+    { time: baseTs + 4 * 86_400_000, equity: 11_500, balance: 11_500, drawdownAbs: 0, drawdownPct: 0 },
+  ];
+  assert.equal(computeBarReturnSeries(infCurve).length, 2);
+  const infStats = computeAdvancedQuantStats([makeDummyTrade('t1', 100)], infCurve, 10_000, 'D1');
+  assert.ok(Number.isFinite(infStats.ulcerIndex));
+  assert.ok(Number.isFinite(infStats.returnConsistencyR2));
+
+  // Duplicate/reverse timestamps must report isRegular = false
+  const dupCurve: EquityPoint[] = [
+    { time: baseTs, equity: 10_000, balance: 10_000, drawdownAbs: 0, drawdownPct: 0 },
+    { time: baseTs, equity: 10_100, balance: 10_100, drawdownAbs: 0, drawdownPct: 0 },
+    { time: baseTs, equity: 10_200, balance: 10_200, drawdownAbs: 0, drawdownPct: 0 },
+    { time: baseTs + 86_400_000, equity: 10_300, balance: 10_300, drawdownAbs: 0, drawdownPct: 0 },
+  ];
+  const dupSpacing = analyzeTimestampSpacing(dupCurve, 'D1');
+  assert.equal(dupSpacing.isRegular, false);
+  assert.ok(dupSpacing.irregularIntervals >= 2);
+
+  // Independent hand-checked moments & Ulcer Index: returns [+10%, -10%, +10%, -10%]
+  // Equities: 100, 110 (DD=0), 99 (DD=10%), 108.9 (DD=1%), 98.01 (DD=10.9%)
+  // Mean return = 0, sample var = 4 * 0.01 / 3 -> sd = sqrt(0.04/3) -> Sharpe = 0
+  // Symmetric returns -> skewness = 0; each z_i = +/- sqrt(3)/2 -> (z_i)^4 = 9/16... wait sample vs pop:
+  // mean=0, pop sd = 0.1, z_i = +/-1 -> m4 = 1 -> excessKurtosis = 1 - 3 = -2? Wait: stats divides m4 by sd^4 using sample sd:
+  // m4 = (0.1^4) / (0.1/sqrt(4/3))^4 = (3/4)^2 = 0.5625 -> excessKurtosis = 0.5625 - 3 = -2.4375.
+  // Ulcer Index across 5 points: sqrt((0^2 + 0^2 + 10^2 + 1^2 + 10.9^2)/5) = sqrt((100+1+118.81)/5) = sqrt(43.962) = 6.630
+  const symCurve: EquityPoint[] = [
+    { time: baseTs, equity: 100, balance: 100, drawdownAbs: 0, drawdownPct: 0 },
+    { time: baseTs + 86_400_000, equity: 110, balance: 110, drawdownAbs: 0, drawdownPct: 0 },
+    { time: baseTs + 2 * 86_400_000, equity: 99, balance: 99, drawdownAbs: 11, drawdownPct: 10 },
+    { time: baseTs + 3 * 86_400_000, equity: 108.9, balance: 108.9, drawdownAbs: 1.1, drawdownPct: 1 },
+    { time: baseTs + 4 * 86_400_000, equity: 98.01, balance: 98.01, drawdownAbs: 11.99, drawdownPct: 10.9 },
+  ];
+  const symStats = computeAdvancedQuantStats([], symCurve, 100, 'D1');
+  assert.equal(symStats.sharpeBarAnnualized, 0);
+  assert.equal(symStats.skewness, 0);
+  assert.ok(Math.abs(symStats.ulcerIndex - Math.sqrt((100 + 1 + 118.81) / 5)) < 0.01);
+});
+
+test('Verification Gate — Walk-Forward with corrupted NaN ticks and Grid Bot evalWindow warmup preservation', () => {
+  const ds = PRESET_DATASETS[0];
+  const strat = PRESET_STRATEGIES.find((s) => s.engine === 'pine')!;
+  const axes = axesConfigToOptimisationAxes(buildGenericAxesConfig(strat, 'standard')).slice(0, 1);
+  const validTicks = generateHistoricalTicks(ds, '2026-09-01', '2026-09-25');
+  const injectedWithNaN = [
+    { ...validTicks[0], timestampUtc: NaN },
+    ...validTicks,
+    { ...validTicks[10], timestampUtc: NaN, bid: -5 },
+  ];
+  const wfWithCorrupt = runWalkForwardValidation(
+    strat,
+    ds,
+    injectedWithNaN,
+    {
+      strategyId: strat.id,
+      strategyName: strat.name,
+      engine: strat.engine,
+      symbol: ds.symbol,
+      provider: ds.provider,
+      timeframe: 'H1',
+      dateFrom: '2026-09-01',
+      dateTo: '2026-09-25',
+      initialCapital: 10_000,
+      lotSize: 0.1,
+      commissionPerLot: 3.5,
+      spreadPips: 0.4,
+      slippagePips: 0.2,
+      simulationMode: 'quick_ohlc',
+      params: buildDefaultParamsRecord(strat),
+    },
+    axes,
+    { mode: 'rolling', foldCount: 2, holdoutPct: 20, maxCombinationsPerFold: 12 }
+  );
+  assert.equal(wfWithCorrupt.status, 'OK');
+  assert.equal(wfWithCorrupt.zeroLeakageVerified, true);
+
+  // Grid Bot under evalWindow with 12 prepended warmup bars + 25 OOS bars (=37 > 30) must NOT double-skip first 8 OOS bars
+  const gridEa = parseImportedStrategyFile(
+    'EvalWindowGrid.mq5',
+    `
+    input double Lots = 0.1;
+    input int GridStepPips = 15;
+    input int TakeProfitPips = 15;
+    input int StopLossPips = 0;
+    input int MaxOrders = 3;
+    input bool TradeLong = true;
+    input bool TradeShort = false;
+    input bool UseTrendFilter = false;
+    void OnTick() {}
+  `
+  );
+  const baseTs = Date.parse('2026-09-01T00:00:00Z');
+  const barsForGridTicks = Array.from({ length: 37 }, (_, i) => {
+    // OOS window starts at bar 12; bar 12 opens at 1.1000, bar 13 rallies +20 pips to hit 15p TP immediately
+    const price = i === 13 ? 1.1025 : 1.1000;
+    return {
+      timestampUtc: baseTs + i * 3_600_000,
+      symbol: 'EURUSD',
+      bid: price,
+      ask: price + 0.0001,
+      last: price,
+      volume: 10,
+      flags: 'T',
+      source: 'Test',
+      qualityStatus: 'valid' as const,
+    };
+  });
+  const evalGridRes = runBacktest(
+    gridEa,
+    ds,
+    barsForGridTicks,
+    {
+      strategyId: gridEa.id,
+      strategyName: gridEa.name,
+      engine: 'mt5',
+      symbol: ds.symbol,
+      provider: 'Test',
+      timeframe: 'H1',
+      dateFrom: '2026-09-01',
+      dateTo: '2026-09-03',
+      initialCapital: 10_000,
+      lotSize: 0.1,
+      commissionPerLot: 0,
+      spreadPips: 1,
+      slippagePips: 0,
+      simulationMode: 'quick_ohlc',
+      params: buildDefaultParamsRecord(gridEa),
+    },
+    undefined,
+    undefined,
+    undefined,
+    false,
+    undefined,
+    {
+      startTs: baseTs + 12 * 3_600_000,
+      endTs: baseTs + 36 * 3_600_000,
+    }
+  );
+  assert.ok(evalGridRes.trades.some((t) => t.entryTime === baseTs + 12 * 3_600_000), 'Expected Grid Bot to open trade at first OOS bar instead of double-skipping warmup');
+});
+
+test('Verification Gate — Monte Carlo edge cases: n=1 unique bands, capital <= 0 guard, and negative cost sanitization', () => {
+  // n = 1 single trade -> percentileBands must have unique steps [0, 1] (length 2), no duplicate step 1
+  const singleRes = runMonteCarloSimulation([{ netPnl: 150 }], 10_000, {
+    mode: 'bootstrap',
+    iterations: 60,
+    seed: 99,
+  });
+  assert.equal(singleRes.percentileBands.length, 2);
+  assert.deepEqual(
+    singleRes.percentileBands.map((b) => b.step),
+    [0, 1]
+  );
+
+  // Seeded determinism check across identical calls
+  const sampleTrades = [{ netPnl: 120, spreadCost: -50, slippageCost: -20 }, { netPnl: -80 }, { netPnl: 90 }];
+  const runA = runMonteCarloSimulation(sampleTrades, 5_000, {
+    mode: 'execution_stress',
+    iterations: 100,
+    stressNoisePct: 0,
+    skipProbabilityPct: 0,
+    spreadMultiplier: 2,
+    seed: 777,
+  });
+  const runB = runMonteCarloSimulation(sampleTrades, 5_000, {
+    mode: 'execution_stress',
+    iterations: 100,
+    stressNoisePct: 0,
+    skipProbabilityPct: 0,
+    spreadMultiplier: 2,
+    seed: 777,
+  });
+  assert.equal(runA.medianNetProfit, runB.medianNetProfit);
+  // Clamping negative spreadCost/slippageCost prevents net profits above theoretical best single-trade sum (3 * 120 = 360)
+  assert.ok(runA.maxNetProfit <= 360.01);
+
+  // initialCapital <= 0 guard
+  const zeroCap = runMonteCarloSimulation([{ netPnl: 100 }], 0, { iterations: 60 });
+  assert.equal(zeroCap.actualRuinProbabilityPct, 0);
+  assert.equal(zeroCap.drawdownBreachProbabilityPct, 0);
+  assert.ok(zeroCap.limitations.some((l) => l.includes('Initial capital <= 0')));
+});
+
+test('Verification Gate — Cloud integration readiness invariants when external providers are disconnected', () => {
+  const status = buildServerIntegrationsStatus({
+    platform: 'linux',
+    openAiConfigured: false,
+    openAiSpentToday: 0,
+    openAiDailyCap: 5,
+    geminiConfigured: false,
+    mt5AgentConnected: false,
+  });
+  assert.equal(status.environment, 'cloud_hosted_linux');
+  assert.ok(status.mt5NativeBanner.includes('NOT CONNECTED'));
+  assert.equal(status.providers.find((p) => p.id === 'mt5_local_agent')?.state, 'NOT_CONNECTED');
+  assert.equal(status.providers.find((p) => p.id === 'openai_supervisor')?.state, 'NOT_CONFIGURED');
+  assert.equal(status.providers.find((p) => p.id === 'gemini_director')?.state, 'NOT_CONFIGURED');
+  assert.equal(status.providers.find((p) => p.id === 'historical_tick_provider')?.state, 'NOT_CONNECTED');
+
+  const mt5Pairing = buildNotConnectedMt5PairingStatus({
+    platform: 'linux',
+    localPathConfigured: false,
+    pairingSecretConfigured: false,
+  });
+  assert.equal(mt5Pairing.connectionState, 'NOT_PAIRED');
+  assert.equal(mt5Pairing.isCloudHosted, true);
+  assert.equal(mt5Pairing.canExecuteNatively, false);
+  assert.equal(mt5Pairing.pairedAgentId, null);
 });

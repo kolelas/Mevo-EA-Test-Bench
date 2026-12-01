@@ -39,7 +39,16 @@ export function runWalkForwardValidation(
   const holdoutPct = Math.max(10, Math.min(30, options?.holdoutPct ?? 15));
   const maxCombos = Math.max(12, Math.min(120, options?.maxCombinationsPerFold ?? 40));
 
-  const sortedTicks = [...ticks].sort((a, b) => a.timestampUtc - b.timestampUtc);
+  const validTicks = ticks.filter(
+    (t) =>
+      Number.isFinite(t.timestampUtc) &&
+      t.timestampUtc > 0 &&
+      Number.isFinite(t.bid) &&
+      Number.isFinite(t.ask) &&
+      t.bid > 0 &&
+      t.ask >= t.bid
+  );
+  const sortedTicks = [...validTicks].sort((a, b) => a.timestampUtc - b.timestampUtc);
   const total = sortedTicks.length;
   const tfMs = TIMEFRAME_MS[config.timeframe];
 

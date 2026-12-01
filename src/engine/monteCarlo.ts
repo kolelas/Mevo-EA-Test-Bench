@@ -131,15 +131,24 @@ export function runMonteCarloSimulation(
   const spreadMultiplier = Math.max(1, Math.min(5, options?.spreadMultiplier ?? 1.8));
   const seed = options?.seed ?? 133742;
 
+  const safeInitialCapital =
+    Number.isFinite(initialCapital) && initialCapital > 0 ? initialCapital : 0;
+
   const pnls = trades.map((t) => (Number.isFinite(t.netPnl) ? t.netPnl : 0));
   const extraCosts = trades.map((t) => {
-    const sp = typeof t.spreadCost === 'number' && Number.isFinite(t.spreadCost) ? t.spreadCost : 0;
-    const sl = typeof t.slippageCost === 'number' && Number.isFinite(t.slippageCost) ? t.slippageCost : 0;
+    const sp =
+      typeof t.spreadCost === 'number' && Number.isFinite(t.spreadCost)
+        ? Math.max(0, t.spreadCost)
+        : 0;
+    const sl =
+      typeof t.slippageCost === 'number' && Number.isFinite(t.slippageCost)
+        ? Math.max(0, t.slippageCost)
+        : 0;
     return sp * (spreadMultiplier - 1) + sl;
   });
   const n = pnls.length;
 
-  const stepSlots = Math.min(32, Math.max(2, n));
+  const stepSlots = Math.min(32, Math.max(1, n));
   const sampleIndices: number[] = [];
   for (let s = 0; s <= stepSlots; s++) {
     const idx = n === 0 ? 0 : Math.round((s / stepSlots) * n);
@@ -148,7 +157,7 @@ export function runMonteCarloSimulation(
 
   const assumptions = [
     `Mode: ${mode} across ${iterations.toLocaleString()} deterministic seeded paths (seed=${seed}).`,
-    `Peak-to-Trough Drawdown Breach tracks max path drawdown >= ${drawdownBreachThresholdPct}%; Capital Depletion (actualRuinProbabilityPct) tracks minimum path equity <= 10% of initial capital ($${(initialCapital * 0.1).toFixed(0)}).`,
+    `Peak-to-Trough Drawdown Breach tracks max path drawdown >= ${drawdownBreachThresholdPct}%; Capital Depletion (actualRuinProbabilityPct) tracks minimum path equity <= 10% of initial capital ($${(safeInitialCapital * 0.1).toFixed(0)}).`,
   ];
   const limitations = [
     'Monte Carlo simulations evaluate historical trade outcomes under resampled or stressed sequences and are NOT predictions or guarantees of future profitability.',
@@ -187,12 +196,15 @@ export function runMonteCarloSimulation(
     }
   }
 
-  if (n === 0) {
+  if (n === 0 || safeInitialCapital <= 0) {
+    if (safeInitialCapital <= 0) {
+      limitations.push('Initial capital <= 0 or non-finite; Monte Carlo simulation cannot compute valid account equity paths.');
+    }
     return {
       mode,
       iterations,
-      tradeCount: 0,
-      initialCapital,
+      tradeCount: safeInitialCapital <= 0 ? n : 0,
+      initialCapital: safeInitialCapital,
       drawdownBreachThresholdPct,
       baselineNetProfit: 0,
       baselineMaxDrawdownPct: 0,
@@ -214,15 +226,15 @@ export function runMonteCarloSimulation(
       percentileBands: [
         {
           step: 0,
-          p5: initialCapital,
-          p25: initialCapital,
-          p50: initialCapital,
-          p75: initialCapital,
-          p95: initialCapital,
-          baseline: initialCapital,
+          p5: safeInitialCapital,
+          p25: safeInitialCapital,
+          p50: safeInitialCapital,
+          p75: safeInitialCapital,
+          p95: safeInitialCapital,
+          baseline: safeInitialCapital,
         },
       ],
-      sampledPaths: [[initialCapital]],
+      sampledPaths: [[safeInitialCapital]],
       profitHistogram: [],
       drawdownHistogram: [],
       assumptions,

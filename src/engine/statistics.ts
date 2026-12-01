@@ -50,7 +50,7 @@ export function computeBarReturnSeries(equityCurve: EquityPoint[]): number[] {
   for (let i = 1; i < equityCurve.length; i++) {
     const prev = equityCurve[i - 1].equity;
     const curr = equityCurve[i].equity;
-    if (prev > 0 && Number.isFinite(curr)) {
+    if (Number.isFinite(prev) && prev > 0 && Number.isFinite(curr)) {
       returns.push((curr - prev) / prev);
     }
   }
@@ -372,12 +372,13 @@ export function analyzeTimestampSpacing(
 
   const deltas: number[] = [];
   let irregularIntervals = 0;
+  let nonMonotonicOrDuplicateCount = 0;
   let missingBarIntervals = 0;
   let totalGapsMs = 0;
 
   for (let i = 1; i < equityCurve.length; i++) {
     const dt = equityCurve[i].time - equityCurve[i - 1].time;
-    if (dt > 0) {
+    if (Number.isFinite(dt) && dt > 0) {
       deltas.push(dt);
       if (Math.abs(dt - expectedStepMs) > expectedStepMs * 0.1) {
         irregularIntervals++;
@@ -388,6 +389,9 @@ export function analyzeTimestampSpacing(
         missingBarIntervals++;
         totalGapsMs += dt - expectedStepMs;
       }
+    } else {
+      irregularIntervals++;
+      nonMonotonicOrDuplicateCount++;
     }
   }
 
@@ -395,13 +399,13 @@ export function analyzeTimestampSpacing(
     return {
       expectedStepMs,
       medianStepMs: expectedStepMs,
-      irregularIntervals: 0,
+      irregularIntervals,
       missingBarIntervals: 0,
       totalGapsMinutes: 0,
       coefficientOfVariation: 0,
       effectivePeriodsPerYear: nominalPeriods,
-      isRegular: true,
-      note: 'Zero positive time deltas observed.',
+      isRegular: false,
+      note: 'Zero positive time deltas observed (all intervals duplicate, reversed, or non-finite); nominal timeframe annualization used.',
     };
   }
 
@@ -419,7 +423,10 @@ export function analyzeTimestampSpacing(
     1,
     Math.round(yearMs / Math.max(1000, medianStepMs))
   );
-  const isRegular = missingBarIntervals === 0 && irregularIntervals <= Math.max(2, deltas.length * 0.05);
+  const isRegular =
+    nonMonotonicOrDuplicateCount === 0 &&
+    missingBarIntervals === 0 &&
+    irregularIntervals <= Math.max(2, deltas.length * 0.05);
 
   return {
     expectedStepMs,
@@ -432,7 +439,7 @@ export function analyzeTimestampSpacing(
     isRegular,
     note: isRegular
       ? `Timestamps align closely with ${timeframe} (${deltas.length} intervals, CV=${cv.toFixed(2)}).`
-      : `Detected ${missingBarIntervals} unexpected bar-spacing gaps (${Math.round(totalGapsMs / 60_000)}m missing, ${irregularIntervals} irregular intervals). Annualized ratios should be interpreted with timestamp irregularity in mind.`,
+      : `Detected ${missingBarIntervals} unexpected bar-spacing gaps, ${nonMonotonicOrDuplicateCount} duplicate/non-monotonic steps (${Math.round(totalGapsMs / 60_000)}m missing, ${irregularIntervals} irregular intervals). Annualized ratios should be interpreted with timestamp irregularity in mind.`,
   };
 }
 
@@ -470,10 +477,14 @@ export function computeCalmarMetrics(
     };
   }
 
-  let maxDdPct = typeof maxDdPctOverride === 'number' && Number.isFinite(maxDdPctOverride) ? maxDdPctOverride : 0;
+  let maxDdPct =
+    typeof maxDdPctOverride === 'number' && Number.isFinite(maxDdPctOverride) && maxDdPctOverride > 0
+      ? maxDdPctOverride
+      : 0;
   if (maxDdPctOverride === undefined) {
     let peak = initialCapital;
     for (const pt of equityCurve) {
+      if (!Number.isFinite(pt.equity)) continue;
       if (pt.equity > peak) peak = pt.equity;
       const ddPct = peak > 0 ? ((peak - pt.equity) / peak) * 100 : 0;
       if (ddPct > maxDdPct) maxDdPct = ddPct;
@@ -493,7 +504,11 @@ export function computeCalmarMetrics(
 
   const firstTs = equityCurve[0].time;
   const lastTs = equityCurve[equityCurve.length - 1].time;
-  const hasValidTimestampSpan = Number.isFinite(firstTs) && Number.isFinite(lastTs) && lastTs > firstTs;
+  const hasValidTimestampSpan =
+    Number.isFinite(firstTs) &&
+    Number.isFinite(lastTs) &&
+    firstTs > 0 &&
+    lastTs > firstTs;
   const periodsPerYear = periodsPerYearForTimeframe(timeframe, is24x7);
 
   const spanDays = hasValidTimestampSpan
@@ -537,6 +552,15 @@ export function computeCalmarMetrics(
   }
 
   const annualizedReturnPct = (Math.pow(equityMultiple, 1 / yearsObserved) - 1) * 100;
+  if (!Number.isFinite(annualizedReturnPct)) {
+    return {
+      calmarRatio: 0,
+      annualizedReturnPct: 0,
+      yearsObserved: Number(yearsObserved.toFixed(4)),
+      isCompoundedAnnualized: false,
+      note: 'Calmar ratio set to 0: compounded CAGR overflowed finite IEEE-754 bounds.',
+    };
+  }
   const calmarRatio = maxDdPct > 0 ? annualizedReturnPct / maxDdPct : 0;
   return {
     calmarRatio,
@@ -635,11 +659,14 @@ export function computeAdvancedQuantStats(
         : 0;
 
   // Drawdown / Ulcer Index / Calmar / Recovery Factor
-  let peak = initialCapital;
+  let peak = Number.isFinite(initialCapital) && initialCapital > 0 ? initialCapital : 0;
   let maxDd = 0;
   let maxDdPct = 0;
   let ddSqSum = 0;
+  let finiteCount = 0;
   for (const pt of equityCurve) {
+    if (!Number.isFinite(pt.equity)) continue;
+    finiteCount++;
     if (pt.equity > peak) peak = pt.equity;
     const ddAbs = Math.max(0, peak - pt.equity);
     const ddPct = peak > 0 ? (ddAbs / peak) * 100 : 0;
@@ -647,7 +674,7 @@ export function computeAdvancedQuantStats(
     if (ddPct > maxDdPct) maxDdPct = ddPct;
     ddSqSum += ddPct * ddPct;
   }
-  const ulcerIndex = equityCurve.length > 0 ? Math.sqrt(ddSqSum / equityCurve.length) : 0;
+  const ulcerIndex = finiteCount > 0 ? Math.sqrt(ddSqSum / finiteCount) : 0;
 
   const netProfit = trades.reduce((s, t) => s + t.netPnl, 0);
   const recoveryFactor = maxDd > 0 ? netProfit / maxDd : netProfit > 0 ? 10 : 0;
@@ -657,21 +684,22 @@ export function computeAdvancedQuantStats(
 
   // Linear fit R^2 on equity curve for return consistency
   let returnConsistencyR2 = 0;
-  if (equityCurve.length >= 3) {
-    const m = equityCurve.length;
+  const finiteEquityPoints = equityCurve.filter((p) => Number.isFinite(p.equity));
+  if (finiteEquityPoints.length >= 3) {
+    const m = finiteEquityPoints.length;
     const meanX = (m - 1) / 2;
-    const meanY = equityCurve.reduce((s, p) => s + p.equity, 0) / m;
+    const meanY = finiteEquityPoints.reduce((s, p) => s + p.equity, 0) / m;
     let sxx = 0;
     let sxy = 0;
     let syy = 0;
     for (let i = 0; i < m; i++) {
       const dx = i - meanX;
-      const dy = equityCurve[i].equity - meanY;
+      const dy = finiteEquityPoints[i].equity - meanY;
       sxx += dx * dx;
       sxy += dx * dy;
       syy += dy * dy;
     }
-    if (sxx > 0 && syy > 0) {
+    if (sxx > 0 && syy > 0 && Number.isFinite(sxy) && Number.isFinite(syy)) {
       returnConsistencyR2 = Math.max(0, Math.min(1, (sxy * sxy) / (sxx * syy)));
     }
   }

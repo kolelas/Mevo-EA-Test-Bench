@@ -585,7 +585,7 @@ export function runBacktest(
     const stepPrice = gridSpec.gridStepPips * dataset.pipSize;
     const tpDist = gridSpec.basketTpPips * dataset.pipSize;
     const slDist = gridSpec.basketSlPips > 0 ? gridSpec.basketSlPips * dataset.pipSize : 0;
-    const warmup = Math.min(bars.length > 30 ? 20 : 2, bars.length);
+    const warmup = evalWindow ? 0 : Math.min(bars.length > 30 ? 20 : 2, bars.length);
 
     const openGridLayer = (dir: 'long' | 'short', price: number, time: number, barIdx: number, spreadUsed: number) => {
       const layerIdx = gridPositions.length;
