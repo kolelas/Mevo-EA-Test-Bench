@@ -644,6 +644,45 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                     ))}
                   </div>
 
+                  {result.analytics.metricValidity &&
+                    result.analytics.metricValidity.undefinedReasons.length > 0 && (
+                      <div className="text-[11px] bg-amber-50 border border-amber-200 rounded-xl p-3 text-amber-900">
+                        <div className="font-bold mb-1">Bounded / Undefined Metric Disclosures</div>
+                        <ul className="list-disc list-inside space-y-0.5">
+                          {result.analytics.metricValidity.undefinedReasons.map((r, i) => (
+                            <li key={i}>{r}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+
+                  {result.dataQuality.summary && (
+                    <div className="text-[11px] bg-slate-50 border border-slate-200 rounded-xl p-3.5 text-slate-700 space-y-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-bold text-slate-800">
+                          Simulation Input Data Quality Audit
+                        </span>
+                        <span className="font-mono text-slate-500">
+                          Fingerprint: {result.dataQuality.summary.fingerprint}
+                        </span>
+                      </div>
+                      <div className="font-mono tabular-nums text-slate-600">
+                        Received {result.dataQuality.summary.recordsReceived.toLocaleString()} · Accepted{' '}
+                        {result.dataQuality.summary.recordsAccepted.toLocaleString()} · Rejected{' '}
+                        {result.dataQuality.summary.recordsRejected.toLocaleString()} · Normalized{' '}
+                        {result.dataQuality.summary.recordsNormalized.toLocaleString()} · Gaps{' '}
+                        {result.dataQuality.gapsDetected}
+                      </div>
+                      {result.dataQuality.summary.validationWarnings.length > 0 && (
+                        <ul className="list-disc list-inside text-slate-600 space-y-0.5">
+                          {result.dataQuality.summary.validationWarnings.map((w, idx) => (
+                            <li key={idx}>{w}</li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+
                   {result.analytics.advancedStats.descriptiveVsValidatedNotes && (
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-[11px] bg-slate-50 border border-slate-200 rounded-xl p-3.5 text-slate-600">
                       <div>

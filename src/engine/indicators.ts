@@ -1,14 +1,26 @@
 export function calcSMA(values: number[], period: number): (number | null)[] {
   const out: (number | null)[] = new Array(values.length).fill(null);
-  if (period <= 0) return out;
+  const p = Math.floor(period);
+  if (!Number.isFinite(period) || p <= 0 || values.length < p) return out;
   let sum = 0;
+  let invalidInWindow = 0;
   for (let i = 0; i < values.length; i++) {
-    sum += values[i];
-    if (i >= period) {
-      sum -= values[i - period];
+    const v = values[i];
+    if (Number.isFinite(v)) {
+      sum += v;
+    } else {
+      invalidInWindow++;
     }
-    if (i >= period - 1) {
-      out[i] = sum / period;
+    if (i >= p) {
+      const old = values[i - p];
+      if (Number.isFinite(old)) {
+        sum -= old;
+      } else {
+        invalidInWindow--;
+      }
+    }
+    if (i >= p - 1 && invalidInWindow === 0) {
+      out[i] = sum / p;
     }
   }
   return out;
@@ -16,48 +28,76 @@ export function calcSMA(values: number[], period: number): (number | null)[] {
 
 export function calcEMA(values: number[], period: number): (number | null)[] {
   const out: (number | null)[] = new Array(values.length).fill(null);
-  if (period <= 0 || values.length < period) return out;
-  const k = 2 / (period + 1);
-  let seed = 0;
-  for (let i = 0; i < period; i++) {
-    seed += values[i];
-  }
-  let prev = seed / period;
-  out[period - 1] = prev;
-  for (let i = period; i < values.length; i++) {
-    prev = values[i] * k + prev * (1 - k);
-    out[i] = prev;
+  const p = Math.floor(period);
+  if (!Number.isFinite(period) || p <= 0 || values.length < p) return out;
+  const k = 2 / (p + 1);
+  let prev: number | null = null;
+  let runSum = 0;
+  let runCount = 0;
+
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i];
+    if (!Number.isFinite(v)) {
+      prev = null;
+      runSum = 0;
+      runCount = 0;
+      continue;
+    }
+    if (prev === null) {
+      runSum += v;
+      runCount++;
+      if (runCount === p) {
+        prev = runSum / p;
+        out[i] = prev;
+      }
+    } else {
+      prev = v * k + prev * (1 - k);
+      out[i] = prev;
+    }
   }
   return out;
 }
 
 export function calcRSI(values: number[], period = 14): (number | null)[] {
   const out: (number | null)[] = new Array(values.length).fill(null);
-  if (period <= 0 || values.length <= period) return out;
+  const p = Math.floor(period);
+  if (!Number.isFinite(period) || p <= 0 || values.length <= p) return out;
 
   let avgGain = 0;
   let avgLoss = 0;
-  for (let i = 1; i <= period; i++) {
-    const diff = values[i] - values[i - 1];
-    if (diff >= 0) avgGain += diff;
-    else avgLoss += Math.abs(diff);
-  }
-  avgGain /= period;
-  avgLoss /= period;
+  let seeded = false;
+  let seedCount = 0;
+  let gainSum = 0;
+  let lossSum = 0;
 
-  out[period] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
-
-  for (let i = period + 1; i < values.length; i++) {
-    const diff = values[i] - values[i - 1];
+  for (let i = 1; i < values.length; i++) {
+    const cur = values[i];
+    const prev = values[i - 1];
+    if (!Number.isFinite(cur) || !Number.isFinite(prev)) {
+      seeded = false;
+      seedCount = 0;
+      gainSum = 0;
+      lossSum = 0;
+      continue;
+    }
+    const diff = cur - prev;
     const gain = diff > 0 ? diff : 0;
     const loss = diff < 0 ? Math.abs(diff) : 0;
-    avgGain = (avgGain * (period - 1) + gain) / period;
-    avgLoss = (avgLoss * (period - 1) + loss) / period;
-    if (avgLoss === 0) {
-      out[i] = 100;
+
+    if (!seeded) {
+      gainSum += gain;
+      lossSum += loss;
+      seedCount++;
+      if (seedCount === p) {
+        avgGain = gainSum / p;
+        avgLoss = lossSum / p;
+        seeded = true;
+        out[i] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+      }
     } else {
-      const rs = avgGain / avgLoss;
-      out[i] = 100 - 100 / (1 + rs);
+      avgGain = (avgGain * (p - 1) + gain) / p;
+      avgLoss = (avgLoss * (p - 1) + loss) / p;
+      out[i] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
     }
   }
   return out;
@@ -69,12 +109,23 @@ export function calcATR(
   closes: number[],
   period = 14
 ): (number | null)[] {
+  const len = Math.min(highs.length, lows.length, closes.length);
   const out: (number | null)[] = new Array(closes.length).fill(null);
-  if (period <= 0 || closes.length <= period) return out;
+  const p = Math.floor(period);
+  if (!Number.isFinite(period) || p <= 0 || len <= p) return out;
 
-  const tr: number[] = new Array(closes.length).fill(0);
-  tr[0] = highs[0] - lows[0];
-  for (let i = 1; i < closes.length; i++) {
+  const tr: number[] = new Array(len).fill(NaN);
+  if (Number.isFinite(highs[0]) && Number.isFinite(lows[0])) {
+    tr[0] = Math.max(0, highs[0] - lows[0]);
+  }
+  for (let i = 1; i < len; i++) {
+    if (
+      !Number.isFinite(highs[i]) ||
+      !Number.isFinite(lows[i]) ||
+      !Number.isFinite(closes[i - 1])
+    ) {
+      continue;
+    }
     const hl = highs[i] - lows[i];
     const hc = Math.abs(highs[i] - closes[i - 1]);
     const lc = Math.abs(lows[i] - closes[i - 1]);
@@ -82,15 +133,30 @@ export function calcATR(
   }
 
   let atr = 0;
-  for (let i = 1; i <= period; i++) {
-    atr += tr[i];
-  }
-  atr /= period;
-  out[period] = atr;
+  let seeded = false;
+  let seedCount = 0;
+  let trSum = 0;
 
-  for (let i = period + 1; i < closes.length; i++) {
-    atr = (atr * (period - 1) + tr[i]) / period;
-    out[i] = atr;
+  for (let i = 1; i < len; i++) {
+    const val = tr[i];
+    if (!Number.isFinite(val)) {
+      seeded = false;
+      seedCount = 0;
+      trSum = 0;
+      continue;
+    }
+    if (!seeded) {
+      trSum += val;
+      seedCount++;
+      if (seedCount === p) {
+        atr = trSum / p;
+        seeded = true;
+        out[i] = atr;
+      }
+    } else {
+      atr = (atr * (p - 1) + val) / p;
+      out[i] = atr;
+    }
   }
   return out;
 }
@@ -104,19 +170,27 @@ export function calcBollingerBands(
   upper: (number | null)[];
   lower: (number | null)[];
 } {
-  const middle = calcSMA(values, period);
+  const p = Math.floor(period);
+  const middle = calcSMA(values, p);
   const upper: (number | null)[] = new Array(values.length).fill(null);
   const lower: (number | null)[] = new Array(values.length).fill(null);
+  if (!Number.isFinite(mult) || p <= 0) return { middle, upper, lower };
 
-  for (let i = period - 1; i < values.length; i++) {
+  for (let i = p - 1; i < values.length; i++) {
     const mean = middle[i];
     if (mean === null) continue;
     let sqSum = 0;
-    for (let j = i - period + 1; j <= i; j++) {
+    let valid = true;
+    for (let j = i - p + 1; j <= i; j++) {
+      if (!Number.isFinite(values[j])) {
+        valid = false;
+        break;
+      }
       const d = values[j] - mean;
       sqSum += d * d;
     }
-    const std = Math.sqrt(sqSum / period);
+    if (!valid) continue;
+    const std = Math.sqrt(sqSum / p);
     upper[i] = mean + mult * std;
     lower[i] = mean - mult * std;
   }

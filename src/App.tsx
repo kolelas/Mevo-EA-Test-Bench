@@ -10,7 +10,7 @@ import {
   TickRecord,
 } from './types/quant';
 import { PRESET_DATASETS, PRESET_STRATEGIES } from './engine/presets';
-import { generateHistoricalTicks, TickValidationSummary } from './engine/marketData';
+import { buildDataQualitySummary, generateHistoricalTicks, TickValidationSummary } from './engine/marketData';
 import { runBacktest } from './engine/backtestEngine';
 import { sanitizeParamsToStrategy } from './engine/genericOptimiser';
 import {
@@ -402,6 +402,27 @@ export default function App() {
                 gapsDetected: data.validation?.gapsDetected ?? 0,
                 duplicatesRemoved: data.validation?.duplicatesRemoved ?? 0,
                 missingPeriods: data.validation?.missingPeriods ?? [],
+                dataQualityReport:
+                  data.validation && typeof data.validation.recordsReceived === 'number'
+                    ? {
+                        datasetSource: data.provider,
+                        recordsReceived: data.validation.recordsReceived,
+                        recordsAccepted: data.validation.recordsAccepted,
+                        recordsRejected: data.validation.recordsRejected,
+                        recordsNormalized: data.validation.recordsNormalized,
+                        headerSkipped: false,
+                        rejectionReasons: data.validation.rejectionReasons || {
+                          malformedRow: 0,
+                          invalidTimestamp: 0,
+                          invalidQuote: 0,
+                          crossedSpread: 0,
+                          duplicate: data.validation.duplicatesRemoved ?? 0,
+                        },
+                        validationWarnings: data.validation.validationWarnings || [],
+                        fingerprint: data.validation.fingerprint || 'LIVE',
+                        validatedAtUtc: data.validation.validatedAtUtc || new Date().toISOString(),
+                      }
+                    : undefined,
                 spreadMinPips: data.validation?.spreadMinPips,
                 spreadMaxPips: data.validation?.spreadMaxPips,
                 avgSpreadPips: data.validation?.avgSpreadPips ?? d.avgSpreadPips,
@@ -532,6 +553,7 @@ export default function App() {
           gapsDetected: summary.gapsDetected,
           duplicatesRemoved: summary.duplicatesRemoved,
           missingPeriods: summary.missingPeriods,
+          dataQualityReport: buildDataQualitySummary(summary),
           avgSpreadPips: Number.isFinite(avgSpreadPips) && avgSpreadPips > 0 ? avgSpreadPips : d.avgSpreadPips,
           spreadMinPips: Number.isFinite(spreadMinPips) ? spreadMinPips : undefined,
           spreadMaxPips: Number.isFinite(spreadMaxPips) ? spreadMaxPips : undefined,

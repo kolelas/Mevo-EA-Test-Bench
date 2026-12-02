@@ -379,6 +379,7 @@ export function detectGridBotSpec(
 }
 
 export interface IndicatorCache {
+  barsKey?: string;
   ema: Map<number, (number | null)[]>;
   rsi: Map<number, (number | null)[]>;
   atr: Map<number, (number | null)[]>;
@@ -386,18 +387,39 @@ export interface IndicatorCache {
 
 export function createIndicatorCache(): IndicatorCache {
   return {
+    barsKey: undefined,
     ema: new Map(),
     rsi: new Map(),
     atr: new Map(),
   };
 }
 
+function computeBarsCacheSignature(
+  bars: { open: number; high: number; low: number; close: number; time?: number }[]
+): string {
+  const n = bars.length;
+  if (n === 0) return '0';
+  const first = bars[0];
+  const mid = bars[Math.floor(n / 2)];
+  const last = bars[n - 1];
+  return `${n}|${first.time ?? ''}:${first.close}|${mid.time ?? ''}:${mid.close}|${last.time ?? ''}:${last.close}`;
+}
+
 export function evaluateMql5StrategyBars(
   code: string,
-  bars: { open: number; high: number; low: number; close: number }[],
+  bars: { open: number; high: number; low: number; close: number; time?: number }[],
   params: Record<string, StrategyParamValue>,
   cache?: IndicatorCache
 ): StrategySignalResult {
+  if (cache) {
+    const sig = computeBarsCacheSignature(bars);
+    if (cache.barsKey !== sig) {
+      cache.barsKey = sig;
+      cache.ema.clear();
+      cache.rsi.clear();
+      cache.atr.clear();
+    }
+  }
   const closes = bars.map((b) => b.close);
   const highs = bars.map((b) => b.high);
   const lows = bars.map((b) => b.low);

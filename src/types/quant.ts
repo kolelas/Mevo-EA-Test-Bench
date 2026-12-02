@@ -46,6 +46,36 @@ export interface MissingPeriodGap {
   durationMinutes: number;
 }
 
+export interface DataRejectionReasons {
+  malformedRow: number;
+  invalidTimestamp: number;
+  invalidQuote: number;
+  crossedSpread: number;
+  duplicate: number;
+}
+
+export interface DataQualitySummary {
+  datasetSource: string;
+  recordsReceived: number;
+  recordsAccepted: number;
+  recordsRejected: number;
+  recordsNormalized: number;
+  headerSkipped: boolean;
+  rejectionReasons: DataRejectionReasons;
+  validationWarnings: string[];
+  fingerprint: string;
+  validatedAtUtc: string;
+}
+
+export interface AnalyticsMetricValidity {
+  profitFactorDefined: boolean;
+  sharpeDefined: boolean;
+  sortinoDefined: boolean;
+  calmarDefined: boolean;
+  recoveryFactorDefined: boolean;
+  undefinedReasons: string[];
+}
+
 export interface InstrumentSpec {
   contractSize: number;
   tickSize: number;
@@ -402,6 +432,7 @@ export interface BacktestAnalytics {
   advancedStats?: AdvancedQuantStats;
   regimeAnalysis?: MarketRegimeAnalysis;
   gridExposure?: GridExposureMetrics;
+  metricValidity?: AnalyticsMetricValidity;
 }
 
 export interface BacktestLogEntry {
@@ -427,6 +458,7 @@ export interface BacktestResult {
     gapsDetected: number;
     duplicatesRemoved: number;
     isIncomplete: boolean;
+    summary?: DataQualitySummary;
   };
   bars: Bar[];
   trades: TradeRecord[];
@@ -453,6 +485,7 @@ export interface DatasetInfo {
   gapsDetected: number;
   duplicatesRemoved: number;
   missingPeriods?: MissingPeriodGap[];
+  dataQualityReport?: DataQualitySummary;
   avgSpreadPips: number;
   spreadMinPips?: number;
   spreadMaxPips?: number;

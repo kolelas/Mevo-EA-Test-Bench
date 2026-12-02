@@ -248,7 +248,7 @@ function getIntegrationFlags() {
   };
 }
 
-async function startServer() {
+export async function createApp(options?: { enableVite?: boolean; allowStatic?: boolean }) {
   const app = express();
   const smallJson = express.json({ limit: '512kb' });
   const uploadJson = express.json({ limit: '5mb' });
@@ -421,6 +421,14 @@ async function startServer() {
         tickCount: validation.ticks.length,
         ticks: validation.ticks,
         validation: {
+          recordsReceived: validation.recordsReceived,
+          recordsAccepted: validation.recordsAccepted,
+          recordsRejected: validation.recordsRejected,
+          recordsNormalized: validation.recordsNormalized,
+          rejectionReasons: validation.rejectionReasons,
+          validationWarnings: validation.validationWarnings,
+          fingerprint: validation.fingerprint,
+          validatedAtUtc: validation.validatedAtUtc,
           gapsDetected: validation.gapsDetected,
           duplicatesRemoved: validation.duplicatesRemoved,
           missingPeriods: validation.missingPeriods,
@@ -445,15 +453,31 @@ async function startServer() {
   });
 
   app.post('/api/backtests', (req, res) => {
-    const item = req.body as BacktestResult;
-    if (!item || typeof item.id !== 'string' || !item.id.trim() || !item.config) {
-      res.status(400).json({ error: 'Invalid backtest payload' });
+    const item = req.body as Partial<BacktestResult> | undefined;
+    const rawId = typeof item?.id === 'string' ? item.id.trim() : '';
+    const cfg = item?.config as Record<string, unknown> | undefined;
+    const validConfig =
+      Boolean(cfg && typeof cfg === 'object' && !Array.isArray(cfg)) &&
+      typeof cfg?.symbol === 'string' &&
+      Boolean(cfg.symbol.trim()) &&
+      typeof cfg?.strategyId === 'string' &&
+      (cfg?.engine === 'pine' || cfg?.engine === 'mt5');
+
+    if (!item || !/^[a-zA-Z0-9._-]{1,80}$/.test(rawId) || !validConfig) {
+      res.status(400).json({
+        error: 'Invalid backtest payload: id must match [a-zA-Z0-9._-]{1,80} and config must include symbol, strategyId, and engine.',
+      });
       return;
     }
-    const existing = readStoredBacktests().filter((b) => b.id !== item.id);
-    const updated = [item, ...existing].slice(0, 20);
+
+    const sanitizedItem: BacktestResult = {
+      ...(item as BacktestResult),
+      id: rawId,
+    };
+    const existing = readStoredBacktests().filter((b) => b.id !== rawId);
+    const updated = [sanitizedItem, ...existing].slice(0, 20);
     writeStoredBacktests(updated);
-    res.status(201).json({ saved: true, id: item.id });
+    res.status(201).json({ saved: true, id: rawId });
   });
 
   app.delete('/api/backtests', (req, res) => {
@@ -479,36 +503,60 @@ async function startServer() {
   });
 
   app.post('/api/mt5/parse-report', uploadJson, (req, res) => {
-    const html = String(req.body?.html || req.body?.reportHtml || '');
-    if (Buffer.byteLength(html, 'utf8') > MAX_UPLOAD_BYTES) {
+    const rawHtml = req.body?.html ?? req.body?.reportHtml;
+    if (typeof rawHtml !== 'string') {
+      res.status(400).json({ error: 'Invalid MT5 HTML report payload: expected string field.' });
+      return;
+    }
+    if (Buffer.byteLength(rawHtml, 'utf8') > MAX_UPLOAD_BYTES) {
       res.status(413).json({ error: 'MT5 HTML report exceeds the 5 MB upload limit.' });
       return;
     }
-    if (!html.trim()) {
+    if (!rawHtml.trim()) {
       res.status(400).json({ error: 'Empty MT5 HTML report content' });
       return;
     }
-    const parsed = parseMt5HtmlReport(html);
-    res.json(parsed);
+    try {
+      const parsed = parseMt5HtmlReport(rawHtml);
+      res.json(parsed);
+    } catch (err) {
+      res.status(422).json({
+        error: sanitizeServerError(err, 'Unable to parse MT5 HTML report.'),
+      });
+    }
   });
 
   app.post('/api/data/parse-csv', csvRateLimit, uploadJson, (req, res) => {
-    const csv = String(req.body?.csv || '');
-    if (Buffer.byteLength(csv, 'utf8') > MAX_UPLOAD_BYTES) {
+    const rawCsv = req.body?.csv;
+    if (typeof rawCsv !== 'string') {
+      res.status(400).json({ error: 'Invalid CSV tick payload: expected string field.' });
+      return;
+    }
+    if (Buffer.byteLength(rawCsv, 'utf8') > MAX_UPLOAD_BYTES) {
       res.status(413).json({ error: 'CSV tick payload exceeds the 5 MB upload limit.' });
       return;
     }
-    const symbol = String(req.body?.symbol || 'CUSTOM')
+    const symbol = (typeof req.body?.symbol === 'string' ? req.body.symbol : 'CUSTOM')
       .toUpperCase()
       .replace(/[^A-Z0-9._-]/g, '')
       .slice(0, 24);
-    const provider = String(req.body?.provider || 'Uploaded CSV Feed').slice(0, 80);
-    if (!csv.trim()) {
+    const provider = (
+      typeof req.body?.provider === 'string' && req.body.provider.trim()
+        ? req.body.provider.trim()
+        : 'Uploaded CSV Feed'
+    ).slice(0, 80);
+    if (!rawCsv.trim()) {
       res.status(400).json({ error: 'Empty CSV tick payload' });
       return;
     }
-    const summary = parseCsvTicks(csv, symbol || 'CUSTOM', provider);
-    res.json(summary);
+    try {
+      const summary = parseCsvTicks(rawCsv, symbol || 'CUSTOM', provider);
+      res.json(summary);
+    } catch (err) {
+      res.status(422).json({
+        error: sanitizeServerError(err, 'Unable to parse CSV tick payload.'),
+      });
+    }
   });
 
   // MetaTrader 5 Execution Status & Bridge Contract
@@ -1236,14 +1284,17 @@ async function startServer() {
     next(err);
   });
 
-  if (process.env.NODE_ENV !== 'production') {
+  const useVite = options?.enableVite ?? process.env.NODE_ENV !== 'production';
+  const useStatic = options?.allowStatic ?? process.env.NODE_ENV === 'production';
+
+  if (useVite) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else {
+  } else if (useStatic) {
     const distPath = path.join(__dirname, 'dist');
     app.use(express.static(distPath));
     app.get('*', (_req, res) => {
@@ -1251,9 +1302,16 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  return app;
+}
+
+export async function startServer() {
+  const app = await createApp();
+  return app.listen(PORT, '0.0.0.0', () => {
     console.log(`MEVO QUANT LAB server listening on http://localhost:${PORT}`);
   });
 }
 
-startServer();
+if (process.env.MEVO_SKIP_SERVER_LISTEN !== '1') {
+  startServer();
+}

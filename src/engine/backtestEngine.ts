@@ -1,9 +1,11 @@
 import {
+  AnalyticsMetricValidity,
   BacktestAnalytics,
   BacktestConfig,
   BacktestLogEntry,
   BacktestResult,
   Bar,
+  DataQualitySummary,
   DatasetInfo,
   DirectionBreakdown,
   EquityPoint,
@@ -24,6 +26,7 @@ import {
 } from '../types/quant';
 import {
   aggregateTicksToBars,
+  computeTicksFingerprint,
   synthesizeTicksFromBars,
   TIMEFRAME_MS,
 } from './marketData';
@@ -97,13 +100,15 @@ function calcDirectionStats(trades: TradeRecord[]): DirectionBreakdown {
 }
 
 function calcBarSharpe(barReturns: number[], periodsPerYear: number): number {
-  if (barReturns.length < 2) return 0;
-  const mean = barReturns.reduce((a, b) => a + b, 0) / barReturns.length;
+  const finite = barReturns.filter(Number.isFinite);
+  if (finite.length < 2 || !Number.isFinite(periodsPerYear) || periodsPerYear <= 0) return 0;
+  const mean = finite.reduce((a, b) => a + b, 0) / finite.length;
   const variance =
-    barReturns.reduce((acc, r) => acc + (r - mean) ** 2, 0) / (barReturns.length - 1);
+    finite.reduce((acc, r) => acc + (r - mean) ** 2, 0) / (finite.length - 1);
   const std = Math.sqrt(variance);
-  if (std <= 1e-12) return 0;
-  return (mean / std) * Math.sqrt(periodsPerYear);
+  if (!Number.isFinite(std) || std <= 1e-12) return 0;
+  const sr = (mean / std) * Math.sqrt(periodsPerYear);
+  return Number.isFinite(sr) ? sr : 0;
 }
 
 export function computeBacktestAnalytics(
@@ -116,6 +121,8 @@ export function computeBacktestAnalytics(
   is24x7 = false,
   trialCount = 1
 ): BacktestAnalytics {
+  const safeInitialCapital =
+    Number.isFinite(initialCapital) && initialCapital > 0 ? initialCapital : 0;
   let grossProfit = 0;
   let grossLoss = 0;
   let netProfit = 0;
@@ -133,29 +140,30 @@ export function computeBacktestAnalytics(
   let maxConsecutiveLosses = 0;
 
   for (const t of trades) {
-    netProfit += t.netPnl;
-    totalCommission += t.commission;
-    totalSlippage += t.slippageCost;
-    totalSpreadCost += t.spreadCost;
-    totalSwapCost += t.swapCost ?? 0;
-    totalHoldingMinutes += t.holdingMinutes;
+    const pnl = Number.isFinite(t.netPnl) ? t.netPnl : 0;
+    netProfit += pnl;
+    totalCommission += Number.isFinite(t.commission) ? t.commission : 0;
+    totalSlippage += Number.isFinite(t.slippageCost) ? t.slippageCost : 0;
+    totalSpreadCost += Number.isFinite(t.spreadCost) ? t.spreadCost : 0;
+    totalSwapCost += Number.isFinite(t.swapCost) ? (t.swapCost ?? 0) : 0;
+    totalHoldingMinutes += Number.isFinite(t.holdingMinutes) ? t.holdingMinutes : 0;
 
-    if (t.netPnl > 0) {
+    if (pnl > 0) {
       winningTrades++;
-      grossProfit += t.netPnl;
+      grossProfit += pnl;
       curConsecWin++;
       curConsecLoss = 0;
       if (curConsecWin > maxConsecutiveWins) maxConsecutiveWins = curConsecWin;
-    } else if (t.netPnl < 0) {
+    } else if (pnl < 0) {
       losingTrades++;
-      grossLoss += Math.abs(t.netPnl);
+      grossLoss += Math.abs(pnl);
       curConsecLoss++;
       curConsecWin = 0;
       if (curConsecLoss > maxConsecutiveLosses) maxConsecutiveLosses = curConsecLoss;
     }
   }
 
-  let peakEquity = initialCapital;
+  let peakEquity = safeInitialCapital;
   let maxDrawdown = 0;
   let maxDrawdownPct = 0;
   let ddStartIdx = 0;
@@ -163,6 +171,7 @@ export function computeBacktestAnalytics(
 
   for (let i = 0; i < equityCurve.length; i++) {
     const pt = equityCurve[i];
+    if (!Number.isFinite(pt.equity)) continue;
     if (pt.equity >= peakEquity) {
       peakEquity = pt.equity;
       ddStartIdx = i;
@@ -235,16 +244,56 @@ export function computeBacktestAnalytics(
   const advancedStats = computeAdvancedQuantStats(
     trades,
     equityCurve,
-    initialCapital,
+    safeInitialCapital,
     timeframe,
     is24x7,
     trialCount
   );
   const regimeAnalysis = analyzeMarketRegimes(bars, trades);
 
+  const finiteBarReturns = computeBarReturnSeries(equityCurve);
+  const hasStdBar = advancedStats.barReturnStdDevPct > 1e-9 && finiteBarReturns.length >= 2;
+  const hasDownside = finiteBarReturns.some((r) => r < 0) && finiteBarReturns.length >= 2;
+  const undefinedReasons: string[] = [];
+  const profitFactorDefined = grossLoss > 0;
+  if (!profitFactorDefined) {
+    undefinedReasons.push(
+      totalTrades === 0
+        ? 'Profit Factor undefined (0 closed trades; bounded numeric value 0).'
+        : 'Profit Factor undefined (zero gross loss; capped numeric display).'
+    );
+  }
+  const sharpeDefined = hasStdBar;
+  if (!sharpeDefined) {
+    undefinedReasons.push('Sharpe Ratio undefined (fewer than 2 bars or zero return dispersion).');
+  }
+  const sortinoDefined = hasDownside;
+  if (!sortinoDefined) {
+    undefinedReasons.push('Sortino Ratio undefined (zero negative-return bar periods).');
+  }
+  const calmarDefined = maxDrawdownPct > 0 && finiteBarReturns.length >= 5;
+  if (!calmarDefined) {
+    undefinedReasons.push('Calmar Ratio undefined (zero max drawdown % or fewer than 5 return bars).');
+  }
+  const recoveryFactorDefined = maxDrawdown > 0;
+  if (!recoveryFactorDefined) {
+    undefinedReasons.push('Recovery Factor undefined (zero peak-to-trough dollar drawdown).');
+  }
+  const metricValidity: AnalyticsMetricValidity = {
+    profitFactorDefined,
+    sharpeDefined,
+    sortinoDefined,
+    calmarDefined,
+    recoveryFactorDefined,
+    undefinedReasons,
+  };
+  if (undefinedReasons.length > 0) {
+    advancedStats.methodologyNotes = [...advancedStats.methodologyNotes, ...undefinedReasons];
+  }
+
   return {
     netProfit,
-    netProfitPct: initialCapital > 0 ? (netProfit / initialCapital) * 100 : 0,
+    netProfitPct: safeInitialCapital > 0 ? (netProfit / safeInitialCapital) * 100 : 0,
     grossProfit,
     grossLoss,
     maxDrawdown,
@@ -284,6 +333,40 @@ export function computeBacktestAnalytics(
     },
     advancedStats,
     regimeAnalysis,
+    metricValidity,
+  };
+}
+
+function buildResultDataQualitySummary(
+  dataset: DatasetInfo,
+  ticks: TickRecord[]
+): DataQualitySummary {
+  if (dataset.dataQualityReport) {
+    return dataset.dataQualityReport;
+  }
+  const accepted = ticks.length;
+  const duplicates = dataset.duplicatesRemoved || 0;
+  return {
+    datasetSource: dataset.provider,
+    recordsReceived: accepted + duplicates,
+    recordsAccepted: accepted,
+    recordsRejected: duplicates,
+    recordsNormalized: 0,
+    headerSkipped: false,
+    rejectionReasons: {
+      malformedRow: 0,
+      invalidTimestamp: 0,
+      invalidQuote: 0,
+      crossedSpread: 0,
+      duplicate: duplicates,
+    },
+    validationWarnings: dataset.isSynthetic
+      ? ['Synthetic sandbox tick generator active (non-historical development dataset).']
+      : dataset.gapsDetected > 0
+        ? [`Detected ${dataset.gapsDetected} timestamp gap(s) in dataset.`]
+        : [],
+    fingerprint: computeTicksFingerprint(ticks),
+    validatedAtUtc: new Date().toISOString(),
   };
 }
 
@@ -436,6 +519,7 @@ export function runBacktest(
         gapsDetected: dataset.gapsDetected,
         duplicatesRemoved: dataset.duplicatesRemoved,
         isIncomplete: dataset.isIncomplete,
+        summary: skipLogs ? undefined : buildResultDataQualitySummary(dataset, ticks),
       },
       bars,
       trades: [],
@@ -1163,6 +1247,7 @@ export function runBacktest(
       gapsDetected: dataset.gapsDetected,
       duplicatesRemoved: dataset.duplicatesRemoved,
       isIncomplete: dataset.isIncomplete,
+      summary: skipLogs ? undefined : buildResultDataQualitySummary(dataset, ticks),
     },
     bars: scoredBars,
     trades,
@@ -2283,6 +2368,30 @@ export function runOptimisationGrid(
   return summary.runs;
 }
 
+function escapeCsvCell(value: string | number | null | undefined, isNumeric = false): string {
+  if (value === null || value === undefined) return '';
+  if (isNumeric && typeof value === 'number') {
+    return Number.isFinite(value) ? String(value) : '';
+  }
+  let s = String(value);
+  if (!isNumeric && /^[=+\-@\t\r]/.test(s)) {
+    s = `'${s}`;
+  }
+  if (/[",\r\n]/.test(s)) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
+function escapeHtml(text: unknown): string {
+  return String(text ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 export function exportReportCsv(result: BacktestResult): string {
   const header = [
     'Trade ID',
@@ -2302,12 +2411,16 @@ export function exportReportCsv(result: BacktestResult): string {
     'Exit Reason',
   ].join(',');
 
-  const rows = result.trades.map((t) =>
-    [
-      t.id,
-      t.direction.toUpperCase(),
-      new Date(t.entryTime).toISOString(),
-      new Date(t.exitTime).toISOString(),
+  const rows = result.trades.map((t) => {
+    const entryIso =
+      Number.isFinite(t.entryTime) && t.entryTime > 0 ? new Date(t.entryTime).toISOString() : '';
+    const exitIso =
+      Number.isFinite(t.exitTime) && t.exitTime > 0 ? new Date(t.exitTime).toISOString() : '';
+    return [
+      escapeCsvCell(t.id),
+      escapeCsvCell(t.direction.toUpperCase()),
+      escapeCsvCell(entryIso),
+      escapeCsvCell(exitIso),
       t.entryPrice.toFixed(5),
       t.exitPrice.toFixed(5),
       t.volume.toFixed(2),
@@ -2318,9 +2431,9 @@ export function exportReportCsv(result: BacktestResult): string {
       t.slippageCost.toFixed(2),
       t.netPnl.toFixed(2),
       t.returnPct.toFixed(2),
-      t.exitReason,
-    ].join(',')
-  );
+      escapeCsvCell(t.exitReason),
+    ].join(',');
+  });
 
   return [header, ...rows].join('\n');
 }
@@ -2332,27 +2445,35 @@ export function exportReportHtml(result: BacktestResult): string {
 
   const tradeRows = result.trades
     .slice(0, 150)
-    .map(
-      (t) => `
+    .map((t) => {
+      const entryIso =
+        Number.isFinite(t.entryTime) && t.entryTime > 0
+          ? new Date(t.entryTime).toISOString().replace('T', ' ').slice(0, 19)
+          : 'N/A';
+      const exitIso =
+        Number.isFinite(t.exitTime) && t.exitTime > 0
+          ? new Date(t.exitTime).toISOString().replace('T', ' ').slice(0, 19)
+          : 'N/A';
+      return `
       <tr>
-        <td>${t.id}</td>
-        <td>${t.direction.toUpperCase()}</td>
-        <td>${new Date(t.entryTime).toISOString().replace('T', ' ').slice(0, 19)}</td>
-        <td>${new Date(t.exitTime).toISOString().replace('T', ' ').slice(0, 19)}</td>
+        <td>${escapeHtml(t.id)}</td>
+        <td>${escapeHtml(t.direction.toUpperCase())}</td>
+        <td>${escapeHtml(entryIso)}</td>
+        <td>${escapeHtml(exitIso)}</td>
         <td>${t.entryPrice.toFixed(5)}</td>
         <td>${t.exitPrice.toFixed(5)}</td>
         <td>${t.volume.toFixed(2)}</td>
         <td style="color:${t.netPnl >= 0 ? '#16a34a' : '#dc2626'}">${t.netPnl.toFixed(2)}</td>
-        <td>${t.exitReason}</td>
-      </tr>`
-    )
+        <td>${escapeHtml(t.exitReason)}</td>
+      </tr>`;
+    })
     .join('');
 
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
-<title>MEVO QUANT LAB Report — ${c.strategyName} (${c.symbol})</title>
+<title>MEVO QUANT LAB Report — ${escapeHtml(c.strategyName)} (${escapeHtml(c.symbol)})</title>
 <style>
   body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background:#0b0f17; color:#f1f5f9; padding:32px; }
   h1,h2 { margin:0 0 8px 0; }
@@ -2369,8 +2490,8 @@ export function exportReportHtml(result: BacktestResult): string {
 <body>
   <h1>MEVO QUANT LAB — Strategy Backtest Report</h1>
   <div class="meta">
-    Strategy: ${c.strategyName} · Engine: ${result.engineVersion} · Symbol: ${c.symbol} (${c.timeframe}) ·
-    Mode: ${modeLabel} · Provider: ${result.dataQuality.provider} (${result.dataQuality.validTicksPct}% valid)
+    Strategy: ${escapeHtml(c.strategyName)} · Engine: ${escapeHtml(result.engineVersion)} · Symbol: ${escapeHtml(c.symbol)} (${escapeHtml(c.timeframe)}) ·
+    Mode: ${escapeHtml(modeLabel)} · Provider: ${escapeHtml(result.dataQuality.provider)} (${result.dataQuality.validTicksPct}% valid)
   </div>
   <div class="grid">
     <div class="card"><div class="label">Net Simulated Profit</div><div class="val">$${a.netProfit.toFixed(2)} (${a.netProfitPct.toFixed(2)}%)</div></div>

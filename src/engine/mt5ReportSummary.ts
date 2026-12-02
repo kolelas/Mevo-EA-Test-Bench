@@ -373,15 +373,18 @@ export function buildFullMt5ReportFromBacktest(
       }
     }
 
-    const d = new Date(t.entryTime);
-    const hr = byHour[d.getUTCHours()];
-    const wd = byWeekday[d.getUTCDay()];
-    const mo = byMonth[d.getUTCMonth()];
-    for (const bucket of [hr, wd, mo]) {
-      bucket.entries += 1;
-      bucket.netProfit += t.netPnl;
-      if (t.netPnl >= 0) bucket.grossProfit += t.netPnl;
-      else bucket.grossLoss += Math.abs(t.netPnl);
+    if (Number.isFinite(t.entryTime) && t.entryTime > 0) {
+      const d = new Date(t.entryTime);
+      const hr = byHour[d.getUTCHours()];
+      const wd = byWeekday[d.getUTCHours() >= 0 ? d.getUTCDay() : 0];
+      const mo = byMonth[d.getUTCMonth()];
+      for (const bucket of [hr, wd, mo]) {
+        if (!bucket) continue;
+        bucket.entries += 1;
+        bucket.netProfit += t.netPnl;
+        if (t.netPnl >= 0) bucket.grossProfit += t.netPnl;
+        else bucket.grossLoss += Math.abs(t.netPnl);
+      }
     }
   }
   if (curWinCount > 0) winStreaks.push(curWinCount);

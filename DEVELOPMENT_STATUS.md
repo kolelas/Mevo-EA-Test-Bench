@@ -72,8 +72,12 @@ These capabilities execute deterministically inside the hosted cloud workspace w
 
 ### Untested on Local Windows PC & Cloud Verification Summary
 - **Not Verified Externally:** Native `terminal64.exe` / MetaEditor compilation, `.ex5` SHA-256 verification, live Windows Strategy Tester runs, OpenAI Mode B API requests, Gemini Combination Director live API requests, and institutional broker tick connectors remain disconnected/untested in this hosted Linux container.
-- **Verified Automated Cloud Checks (Post-Final-Edit):**
-  - `npx --yes tsx --test src/engine/engine.test.ts src/engine/quantFoundation.test.ts` — **50/50 passed**
+- **Verified Automated Cloud Checks (Post-QA Hardening Pass):**
+  - `src/engine/marketData.ts`: Fixed ISO-8601 headerless CSV row-0 retention bug; added explicit `recordsReceived`, `recordsAccepted`, `recordsRejected`, `recordsNormalized`, structured `rejectionReasons` (`malformedRow`, `invalidTimestamp`, `invalidQuote`, `crossedSpread`, `duplicate`), `validationWarnings`, deterministic `fingerprint`, and `validatedAtUtc`, surfaced in `MarketDataView.tsx` and `AnalyticsView.tsx`.
+  - `src/engine/indicators.ts`, `src/engine/mt5Bridge.ts`, `src/engine/mt5ReportSummary.ts`, `src/engine/backtestEngine.ts`: Hardened `calcSMA`/`calcEMA`/`calcRSI`/`calcATR`/`calcBollingerBands` against `NaN`/`Infinity` poisoning; guarded `mt5ReportSummary` against `entryTime <= 0`/`NaN`; bound `IndicatorCache` to bar-series signatures; added `metricValidity` flags distinguishing undefined metrics; neutralized CSV formula prefixes & escaped HTML exports; tightened `server.ts` API schema validation + `createApp()` factory; added `npm test` (`engine.test.ts`, `quantFoundation.test.ts`, `qaHardening.test.ts`, `serverIntegration.test.ts`), `test:coverage`, `verify`, and `.github/workflows/ci.yml`.
+  - `bun audit`: **0 advisories** across 330 packages.
+  - `npm run test:coverage` — **61/61 tests passed (90.65% line coverage across tested modules)**
   - `npm run lint` (`tsc --noEmit`) — **0 errors**
-  - `npm run build` (`vite build`) — **clean build**
-  - Headless Chromium browser check (`playwright-cli`) verifying `/api/integrations/status` readiness payload, Dashboard, and Analytics Monte Carlo UI with zero console errors.
+  - `npm run build` (`vite build`) — **clean production bundle**
+  - Headless Chromium browser verification (`playwright-cli`) across `?section=market-data` and `?section=analytics` with zero console errors.
+

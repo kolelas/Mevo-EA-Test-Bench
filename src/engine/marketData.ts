@@ -1,5 +1,7 @@
 import {
   Bar,
+  DataQualitySummary,
+  DataRejectionReasons,
   DatasetInfo,
   MissingPeriodGap,
   TickQualityStatus,
@@ -37,9 +39,38 @@ function hashString(str: string): number {
   return h >>> 0;
 }
 
+export function computeTicksFingerprint(
+  ticks: Pick<TickRecord, 'timestampUtc' | 'symbol' | 'bid' | 'ask' | 'volume'>[]
+): string {
+  let h1 = 2166136261;
+  let h2 = 0x811c9dc5 ^ ticks.length;
+  for (let i = 0; i < ticks.length; i++) {
+    const t = ticks[i];
+    const sample = `${t.symbol}|${t.timestampUtc}|${t.bid}|${t.ask}|${t.volume}`;
+    for (let j = 0; j < sample.length; j++) {
+      const c = sample.charCodeAt(j);
+      h1 ^= c;
+      h1 = Math.imul(h1, 16777619);
+      h2 ^= c + i;
+      h2 = Math.imul(h2, 16777619);
+    }
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
 export interface TickValidationSummary {
   ticks: TickRecord[];
   totalInput: number;
+  recordsReceived: number;
+  recordsAccepted: number;
+  recordsRejected: number;
+  recordsNormalized: number;
+  headerSkipped: boolean;
+  datasetSource: string;
+  rejectionReasons: DataRejectionReasons;
+  validationWarnings: string[];
+  fingerprint: string;
+  validatedAtUtc: string;
   validCount: number;
   duplicatesRemoved: number;
   badQuotesRemoved: number;
@@ -54,30 +85,86 @@ export interface TickValidationSummary {
   qualityScore: number;
 }
 
+interface NormalizationHints {
+  headerSkipped?: boolean;
+  malformedRowsRejected?: number;
+  normalizedCount?: number;
+  warnings?: string[];
+  datasetSource?: string;
+}
+
 export function validateAndNormalizeTicks(
   rawTicks: Omit<TickRecord, 'qualityStatus'>[],
-  expectedMaxGapMs = 15 * 60_000
+  expectedMaxGapMs = 15 * 60_000,
+  hints?: NormalizationHints
 ): TickValidationSummary {
-  const validSortable: Omit<TickRecord, 'qualityStatus'>[] = [];
+  const validSortable: { tick: Omit<TickRecord, 'qualityStatus'>; origIdx: number }[] = [];
   let badQuotesRemoved = 0;
+  let malformedRow = hints?.malformedRowsRejected ?? 0;
+  let invalidTimestamp = 0;
+  let invalidQuote = 0;
+  let crossedSpread = 0;
+  let recordsNormalized = hints?.normalizedCount ?? 0;
 
-  for (const t of rawTicks) {
-    if (
-      !Number.isFinite(t.timestampUtc) ||
-      t.timestampUtc <= 0 ||
-      !Number.isFinite(t.bid) ||
-      !Number.isFinite(t.ask) ||
-      t.bid <= 0 ||
-      t.ask <= 0 ||
-      t.ask < t.bid
-    ) {
+  for (let i = 0; i < rawTicks.length; i++) {
+    const t = rawTicks[i];
+    if (t.flags === 'CSV_MALFORMED_ROW') {
+      malformedRow++;
       badQuotesRemoved++;
-    } else {
-      validSortable.push(t);
+      continue;
     }
+    if (!Number.isFinite(t.timestampUtc) || t.timestampUtc <= 0) {
+      invalidTimestamp++;
+      badQuotesRemoved++;
+      continue;
+    }
+    if (!Number.isFinite(t.bid) || !Number.isFinite(t.ask) || t.bid <= 0 || t.ask <= 0) {
+      invalidQuote++;
+      badQuotesRemoved++;
+      continue;
+    }
+    if (t.ask < t.bid) {
+      crossedSpread++;
+      badQuotesRemoved++;
+      continue;
+    }
+
+    let normLast = t.last;
+    let normVol = t.volume;
+    let rowNormalized = false;
+    if (normLast === undefined || !Number.isFinite(normLast) || normLast <= 0) {
+      normLast = t.bid;
+      rowNormalized = true;
+    }
+    if (!Number.isFinite(normVol) || normVol < 0) {
+      normVol = 1.0;
+      rowNormalized = true;
+    }
+    if (rowNormalized) {
+      recordsNormalized++;
+    }
+
+    validSortable.push({
+      tick: {
+        ...t,
+        last: normLast,
+        volume: normVol,
+      },
+      origIdx: i,
+    });
   }
 
-  const sorted = [...validSortable].sort((a, b) => a.timestampUtc - b.timestampUtc);
+  let outOfOrderCount = 0;
+  for (let i = 1; i < validSortable.length; i++) {
+    if (validSortable[i].tick.timestampUtc < validSortable[i - 1].tick.timestampUtc) {
+      outOfOrderCount++;
+    }
+  }
+  if (outOfOrderCount > 0) {
+    recordsNormalized += outOfOrderCount;
+  }
+
+  const sorted = [...validSortable].sort((a, b) => a.tick.timestampUtc - b.tick.timestampUtc);
   const cleaned: TickRecord[] = [];
   const missingPeriods: MissingPeriodGap[] = [];
   let duplicatesRemoved = 0;
@@ -90,8 +177,8 @@ export function validateAndNormalizeTicks(
   let prevBid = -1;
   let prevAsk = -1;
 
-  for (const t of sorted) {
-
+  for (const item of sorted) {
+    const t = item.tick;
     if (t.timestampUtc === prevTs && t.bid === prevBid && t.ask === prevAsk) {
       duplicatesRemoved++;
       continue;
@@ -124,7 +211,9 @@ export function validateAndNormalizeTicks(
   }
 
   const totalInput = rawTicks.length;
+  const recordsReceived = totalInput + (hints?.malformedRowsRejected ? 0 : 0);
   const validCount = cleaned.length;
+  const recordsRejected = badQuotesRemoved + duplicatesRemoved;
   const issueCount = duplicatesRemoved + badQuotesRemoved + gapsDetected;
   const qualityScore =
     totalInput === 0
@@ -134,9 +223,56 @@ export function validateAndNormalizeTicks(
           Math.min(100, Number((((totalInput - issueCount) / totalInput) * 100).toFixed(2)))
         );
 
+  const rejectionReasons: DataRejectionReasons = {
+    malformedRow,
+    invalidTimestamp,
+    invalidQuote,
+    crossedSpread,
+    duplicate: duplicatesRemoved,
+  };
+
+  const validationWarnings: string[] = [...(hints?.warnings ?? [])];
+  if (malformedRow > 0) {
+    validationWarnings.push(`Rejected ${malformedRow} malformed row(s) missing required timestamp/bid/ask fields.`);
+  }
+  if (invalidTimestamp > 0) {
+    validationWarnings.push(`Rejected ${invalidTimestamp} record(s) with non-finite or non-positive timestamps.`);
+  }
+  if (invalidQuote > 0) {
+    validationWarnings.push(`Rejected ${invalidQuote} record(s) with non-finite or non-positive Bid/Ask prices.`);
+  }
+  if (crossedSpread > 0) {
+    validationWarnings.push(`Rejected ${crossedSpread} crossed-quote record(s) where Ask < Bid.`);
+  }
+  if (duplicatesRemoved > 0) {
+    validationWarnings.push(`Removed ${duplicatesRemoved} exact duplicate tick(s).`);
+  }
+  if (outOfOrderCount > 0) {
+    validationWarnings.push(`Re-sorted ${outOfOrderCount} out-of-order timestamp transition(s) chronologically.`);
+  }
+  if (gapsDetected > 0) {
+    validationWarnings.push(`Detected ${gapsDetected} time gap(s) exceeding ${(expectedMaxGapMs / 60_000).toFixed(0)}m threshold.`);
+  }
+  if (validCount === 0 && totalInput > 0) {
+    validationWarnings.push('All ingested rows failed data integrity validation.');
+  }
+
+  const datasetSource =
+    hints?.datasetSource || cleaned[0]?.source || rawTicks[0]?.source || 'Normalized Tick Stream';
+
   return {
     ticks: cleaned,
     totalInput,
+    recordsReceived,
+    recordsAccepted: validCount,
+    recordsRejected,
+    recordsNormalized,
+    headerSkipped: Boolean(hints?.headerSkipped),
+    datasetSource,
+    rejectionReasons,
+    validationWarnings,
+    fingerprint: computeTicksFingerprint(cleaned),
+    validatedAtUtc: new Date().toISOString(),
     validCount,
     duplicatesRemoved,
     badQuotesRemoved,
@@ -149,6 +285,21 @@ export function validateAndNormalizeTicks(
     spreadAvgPrice: validCount > 0 ? spreadSum / validCount : 0,
     isIncomplete: validCount === 0 || gapsDetected > 0,
     qualityScore,
+  };
+}
+
+export function buildDataQualitySummary(summary: TickValidationSummary): DataQualitySummary {
+  return {
+    datasetSource: summary.datasetSource,
+    recordsReceived: summary.recordsReceived,
+    recordsAccepted: summary.recordsAccepted,
+    recordsRejected: summary.recordsRejected,
+    recordsNormalized: summary.recordsNormalized,
+    headerSkipped: summary.headerSkipped,
+    rejectionReasons: { ...summary.rejectionReasons },
+    validationWarnings: [...summary.validationWarnings],
+    fingerprint: summary.fingerprint,
+    validatedAtUtc: summary.validatedAtUtc,
   };
 }
 
@@ -342,6 +493,16 @@ export function synthesizeTicksFromBars(
   return ticks;
 }
 
+function isLikelyCsvHeaderFirstColumn(firstCol: string): boolean {
+  const trimmed = firstCol.trim();
+  if (!trimmed) return false;
+  const num = Number(trimmed);
+  if (Number.isFinite(num)) return false;
+  const parsedDate = Date.parse(trimmed);
+  if (Number.isFinite(parsedDate)) return false;
+  return /[a-zA-Z]/.test(trimmed);
+}
+
 export function parseCsvTicks(
   csvText: string,
   symbol: string,
@@ -353,13 +514,19 @@ export function parseCsvTicks(
     .filter((l) => l.length > 0);
 
   const raw: Omit<TickRecord, 'qualityStatus'>[] = [];
+  let headerSkipped = false;
+  let normalizedCount = 0;
+  let missingLastCount = 0;
+  let missingOrInvalidVolumeCount = 0;
+  let secondsTimestampCount = 0;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    if (i === 0 && /[a-zA-Z]/.test(line.split(/[,;\t]/)[0])) {
+    const parts = line.split(/[,;\t]/).map((p) => p.trim());
+    if (i === 0 && isLikelyCsvHeaderFirstColumn(parts[0] || '')) {
+      headerSkipped = true;
       continue; // Header row
     }
-    const parts = line.split(/[,;\t]/).map((p) => p.trim());
     if (parts.length < 3) {
       raw.push({
         timestampUtc: NaN,
@@ -377,26 +544,54 @@ export function parseCsvTicks(
     let ts = Number(parts[0]);
     if (!Number.isFinite(ts)) {
       ts = Date.parse(parts[0]);
-    } else if (ts < 10_000_000_000) {
+    } else if (ts > 0 && ts < 10_000_000_000) {
       ts *= 1000;
+      secondsTimestampCount++;
+      normalizedCount++;
     }
 
     const bid = Number(parts[1]);
     const ask = Number(parts[2]);
-    const last = parts[3] ? Number(parts[3]) : bid;
-    const volume = parts[4] ? Number(parts[4]) : 1.0;
+    const rawLast = parts[3] !== undefined && parts[3] !== '' ? Number(parts[3]) : NaN;
+    const rawVolume = parts[4] !== undefined && parts[4] !== '' ? Number(parts[4]) : NaN;
+
+    const lastOk = Number.isFinite(rawLast) && rawLast > 0;
+    const volOk = Number.isFinite(rawVolume) && rawVolume >= 0;
+
+    if (!lastOk && Number.isFinite(bid) && bid > 0) {
+      missingLastCount++;
+    }
+    if (!volOk && Number.isFinite(bid) && bid > 0 && Number.isFinite(ask) && ask >= bid) {
+      missingOrInvalidVolumeCount++;
+    }
 
     raw.push({
       timestampUtc: ts,
       symbol,
       bid,
       ask,
-      last: Number.isFinite(last) ? last : bid,
-      volume: Number.isFinite(volume) ? volume : 1.0,
+      last: lastOk ? rawLast : NaN,
+      volume: volOk ? rawVolume : NaN,
       flags: 'CSV_UPLOADED_BID_ASK',
       source: provider,
     });
   }
 
-  return validateAndNormalizeTicks(raw);
+  const warnings: string[] = [];
+  if (secondsTimestampCount > 0) {
+    warnings.push(`Normalized ${secondsTimestampCount} Unix-seconds timestamp(s) to UTC milliseconds.`);
+  }
+  if (missingLastCount > 0) {
+    warnings.push(`Filled missing/non-finite 'last' price with Bid on ${missingLastCount} row(s).`);
+  }
+  if (missingOrInvalidVolumeCount > 0) {
+    warnings.push(`Normalized missing/negative volume to 1.0 on ${missingOrInvalidVolumeCount} row(s).`);
+  }
+
+  return validateAndNormalizeTicks(raw, 15 * 60_000, {
+    headerSkipped,
+    normalizedCount,
+    warnings,
+    datasetSource: provider,
+  });
 }
