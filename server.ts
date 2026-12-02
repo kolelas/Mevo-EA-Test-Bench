@@ -44,15 +44,18 @@ const __dirname = path.dirname(__filename);
 
 const PORT = 3000;
 const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MB strict cap on upload/report endpoints
-const DATA_DIR = path.join(__dirname, '.data');
-const BACKTESTS_FILE = path.join(DATA_DIR, 'backtests.json');
-const STRATEGIES_FILE = path.join(DATA_DIR, 'strategies.json');
-const DATASETS_FILE = path.join(DATA_DIR, 'datasets.json');
-const OPTIMISATIONS_FILE = path.join(DATA_DIR, 'optimisations.json');
-const ROADMAP_CHECKLIST_FILE = path.join(DATA_DIR, 'roadmap_checklist.json');
-const SUPERVISOR_LOGS_FILE = path.join(DATA_DIR, 'supervisor_logs.json');
+const DEFAULT_DATA_DIR = path.join(__dirname, '.data');
 const MT5_SANDBOX_DIR = path.join(__dirname, '.mt5_sandbox');
 const AGENT_HEARTBEAT_TTL_MS = 45_000;
+
+function getDataDir(): string {
+  const override = (process.env.MEVO_DATA_DIR || '').trim();
+  return override || DEFAULT_DATA_DIR;
+}
+
+function getDataFilePath(filename: string): string {
+  return path.join(getDataDir(), filename);
+}
 
 const ALLOWED_OPENAI_MODELS = ['gpt-4.1', 'gpt-4o', 'o4-mini', 'o3'] as const;
 type AllowedOpenAiModel = (typeof ALLOWED_OPENAI_MODELS)[number];
@@ -117,17 +120,42 @@ function createSlidingWindowRateLimiter(windowMs: number, maxRequests: number, s
   };
 }
 
-function ensureDataDir() {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+function ensureDataDir(): string {
+  const dir = getDataDir();
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  } else {
+    const stat = fs.statSync(dir);
+    if (!stat.isDirectory()) {
+      throw new Error(`Storage path "${path.basename(dir)}" exists and is not a directory.`);
+    }
+  }
+  return dir;
+}
+
+function writeJsonFileStrict(filePath: string, payload: unknown) {
+  ensureDataDir();
+  const serialized = JSON.stringify(payload, null, 2);
+  const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  try {
+    fs.writeFileSync(tmpPath, serialized, 'utf-8');
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // Ignore temp cleanup error
+    }
+    throw err;
   }
 }
 
 function readStoredBacktests(): BacktestResult[] {
   try {
     ensureDataDir();
-    if (!fs.existsSync(BACKTESTS_FILE)) return [];
-    const raw = fs.readFileSync(BACKTESTS_FILE, 'utf-8');
+    const filePath = getDataFilePath('backtests.json');
+    if (!fs.existsSync(filePath)) return [];
+    const raw = fs.readFileSync(filePath, 'utf-8');
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed : [];
   } catch {
@@ -136,12 +164,7 @@ function readStoredBacktests(): BacktestResult[] {
 }
 
 function writeStoredBacktests(items: BacktestResult[]) {
-  try {
-    ensureDataDir();
-    fs.writeFileSync(BACKTESTS_FILE, JSON.stringify(items.slice(0, 20), null, 2), 'utf-8');
-  } catch {
-    // Non-fatal persistence error
-  }
+  writeJsonFileStrict(getDataFilePath('backtests.json'), items.slice(0, 20));
 }
 
 interface StoredStrategiesState {
@@ -172,17 +195,8 @@ function readJsonFileSafe<T>(filePath: string, fallback: T): T {
   }
 }
 
-function writeJsonFileSafe(filePath: string, payload: unknown) {
-  try {
-    ensureDataDir();
-    fs.writeFileSync(filePath, JSON.stringify(payload, null, 2), 'utf-8');
-  } catch {
-    // Non-fatal persistence error
-  }
-}
-
 function readStoredStrategies(): StoredStrategiesState {
-  const parsed = readJsonFileSafe<StoredStrategiesState>(STRATEGIES_FILE, {
+  const parsed = readJsonFileSafe<StoredStrategiesState>(getDataFilePath('strategies.json'), {
     activeStrategyId: null,
     items: [],
   });
@@ -193,44 +207,51 @@ function readStoredStrategies(): StoredStrategiesState {
 }
 
 function writeStoredStrategies(state: StoredStrategiesState) {
-  writeJsonFileSafe(STRATEGIES_FILE, {
+  writeJsonFileStrict(getDataFilePath('strategies.json'), {
     activeStrategyId: state.activeStrategyId,
     items: state.items.slice(0, 30),
   });
 }
 
 function readStoredDatasets(): StoredDatasetEntry[] {
-  const parsed = readJsonFileSafe<StoredDatasetEntry[]>(DATASETS_FILE, []);
+  const parsed = readJsonFileSafe<StoredDatasetEntry[]>(getDataFilePath('datasets.json'), []);
   return Array.isArray(parsed) ? parsed : [];
 }
 
 function writeStoredDatasets(entries: StoredDatasetEntry[]) {
-  writeJsonFileSafe(DATASETS_FILE, entries.slice(0, 12));
+  writeJsonFileStrict(getDataFilePath('datasets.json'), entries.slice(0, 12));
 }
 
 function readStoredOptimisations(): Record<string, OptimisationSearchSummary> {
-  const parsed = readJsonFileSafe<Record<string, OptimisationSearchSummary>>(OPTIMISATIONS_FILE, {});
+  const parsed = readJsonFileSafe<Record<string, OptimisationSearchSummary>>(
+    getDataFilePath('optimisations.json'),
+    {}
+  );
   return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
 }
 
 function writeStoredOptimisations(map: Record<string, OptimisationSearchSummary>) {
-  writeJsonFileSafe(OPTIMISATIONS_FILE, map);
+  writeJsonFileStrict(getDataFilePath('optimisations.json'), map);
 }
 
 function readStoredRoadmapChecklist(): StoredRoadmapChecklistItem[] | null {
-  const parsed = readJsonFileSafe<StoredRoadmapChecklistItem[] | null>(ROADMAP_CHECKLIST_FILE, null);
+  const parsed = readJsonFileSafe<StoredRoadmapChecklistItem[] | null>(
+    getDataFilePath('roadmap_checklist.json'),
+    null
+  );
   return Array.isArray(parsed) ? parsed : null;
 }
 
 function writeStoredRoadmapChecklist(items: StoredRoadmapChecklistItem[]) {
-  writeJsonFileSafe(ROADMAP_CHECKLIST_FILE, items.slice(0, 40));
+  writeJsonFileStrict(getDataFilePath('roadmap_checklist.json'), items.slice(0, 40));
 }
 
 function readSupervisorLogs(): SupervisorLogEntry[] {
   try {
     ensureDataDir();
-    if (!fs.existsSync(SUPERVISOR_LOGS_FILE)) return [];
-    const raw = fs.readFileSync(SUPERVISOR_LOGS_FILE, 'utf-8');
+    const filePath = getDataFilePath('supervisor_logs.json');
+    if (!fs.existsSync(filePath)) return [];
+    const raw = fs.readFileSync(filePath, 'utf-8');
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed : [];
   } catch {
@@ -238,14 +259,16 @@ function readSupervisorLogs(): SupervisorLogEntry[] {
   }
 }
 
-function appendSupervisorLog(entry: SupervisorLogEntry) {
+function appendSupervisorLog(entry: SupervisorLogEntry): { ok: true } | { ok: false; warning: string } {
   try {
-    ensureDataDir();
     const existing = readSupervisorLogs();
     const next = [entry, ...existing].slice(0, 50);
-    fs.writeFileSync(SUPERVISOR_LOGS_FILE, JSON.stringify(next, null, 2), 'utf-8');
-  } catch {
-    // Non-fatal logging error
+    writeJsonFileStrict(getDataFilePath('supervisor_logs.json'), next);
+    return { ok: true };
+  } catch (err) {
+    const warning = sanitizeServerError(err, 'Failed to persist supervisor audit log.');
+    console.error('[MEVO] Supervisor log write failure:', warning);
+    return { ok: false, warning };
   }
 }
 
@@ -966,10 +989,17 @@ export async function createApp(options?: { enableVite?: boolean; allowStatic?: 
       ...(item as BacktestResult),
       id: rawId,
     };
-    const existing = readStoredBacktests().filter((b) => b.id !== rawId);
-    const updated = [sanitizedItem, ...existing].slice(0, 20);
-    writeStoredBacktests(updated);
-    res.status(201).json({ saved: true, id: rawId });
+    try {
+      const existing = readStoredBacktests().filter((b) => b.id !== rawId);
+      const updated = [sanitizedItem, ...existing].slice(0, 20);
+      writeStoredBacktests(updated);
+      res.status(201).json({ saved: true, id: rawId });
+    } catch (err) {
+      res.status(500).json({
+        saved: false,
+        error: sanitizeServerError(err, 'Failed to persist backtest result to disk.'),
+      });
+    }
   });
 
   app.delete('/api/backtests', (req, res) => {
@@ -979,8 +1009,15 @@ export async function createApp(options?: { enableVite?: boolean; allowStatic?: 
       });
       return;
     }
-    writeStoredBacktests([]);
-    res.json({ cleared: true });
+    try {
+      writeStoredBacktests([]);
+      res.json({ cleared: true });
+    } catch (err) {
+      res.status(500).json({
+        cleared: false,
+        error: sanitizeServerError(err, 'Failed to clear persisted backtests.'),
+      });
+    }
   });
 
   app.delete('/api/backtests/:id', (req, res) => {
@@ -989,9 +1026,16 @@ export async function createApp(options?: { enableVite?: boolean; allowStatic?: 
       res.status(400).json({ error: 'Invalid backtest id format.' });
       return;
     }
-    const updated = readStoredBacktests().filter((b) => b.id !== id);
-    writeStoredBacktests(updated);
-    res.json({ deleted: true, id });
+    try {
+      const updated = readStoredBacktests().filter((b) => b.id !== id);
+      writeStoredBacktests(updated);
+      res.json({ deleted: true, id });
+    } catch (err) {
+      res.status(500).json({
+        deleted: false,
+        error: sanitizeServerError(err, 'Failed to delete persisted backtest.'),
+      });
+    }
   });
 
   app.post('/api/mt5/parse-report', uploadJson, (req, res) => {
@@ -1081,14 +1125,21 @@ export async function createApp(options?: { enableVite?: boolean; allowStatic?: 
       params: Array.isArray(strategy.params) ? strategy.params.slice(0, 160) : [],
       diagnostics: Array.isArray(strategy.diagnostics) ? strategy.diagnostics.slice(0, 60) : [],
     };
-    const state = readStoredStrategies();
-    const updatedItems = [cleanStrat, ...state.items.filter((s) => s.id !== rawId)].slice(0, 30);
-    const nextState: StoredStrategiesState = {
-      activeStrategyId: setActive ? rawId : state.activeStrategyId,
-      items: updatedItems,
-    };
-    writeStoredStrategies(nextState);
-    res.status(201).json({ saved: true, id: rawId, activeStrategyId: nextState.activeStrategyId });
+    try {
+      const state = readStoredStrategies();
+      const updatedItems = [cleanStrat, ...state.items.filter((s) => s.id !== rawId)].slice(0, 30);
+      const nextState: StoredStrategiesState = {
+        activeStrategyId: setActive ? rawId : state.activeStrategyId,
+        items: updatedItems,
+      };
+      writeStoredStrategies(nextState);
+      res.status(201).json({ saved: true, id: rawId, activeStrategyId: nextState.activeStrategyId });
+    } catch (err) {
+      res.status(500).json({
+        saved: false,
+        error: sanitizeServerError(err, 'Failed to persist strategy definition to disk.'),
+      });
+    }
   });
 
   app.delete('/api/strategies/:id', (req, res) => {
@@ -1097,13 +1148,20 @@ export async function createApp(options?: { enableVite?: boolean; allowStatic?: 
       res.status(400).json({ error: 'Invalid strategy id format.' });
       return;
     }
-    const state = readStoredStrategies();
-    const updatedItems = state.items.filter((s) => s.id !== id);
-    writeStoredStrategies({
-      activeStrategyId: state.activeStrategyId === id ? null : state.activeStrategyId,
-      items: updatedItems,
-    });
-    res.json({ deleted: true, id });
+    try {
+      const state = readStoredStrategies();
+      const updatedItems = state.items.filter((s) => s.id !== id);
+      writeStoredStrategies({
+        activeStrategyId: state.activeStrategyId === id ? null : state.activeStrategyId,
+        items: updatedItems,
+      });
+      res.json({ deleted: true, id });
+    } catch (err) {
+      res.status(500).json({
+        deleted: false,
+        error: sanitizeServerError(err, 'Failed to delete strategy definition from disk.'),
+      });
+    }
   });
 
   // Custom & Synced Market Dataset Archive Persistence API
@@ -1120,24 +1178,36 @@ export async function createApp(options?: { enableVite?: boolean; allowStatic?: 
       res.status(400).json({ error: 'Invalid dataset payload: valid symbol and provider are required.' });
       return;
     }
-    const boundedTicks = rawTicks
-      .filter(
-        (t) =>
-          t &&
-          Number.isFinite(t.timestampUtc) &&
-          Number.isFinite(t.bid) &&
-          Number.isFinite(t.ask) &&
-          t.ask >= t.bid
-      )
-      .slice(0, 5000);
+    const validTicks = rawTicks.filter(
+      (t) =>
+        t &&
+        Number.isFinite(t.timestampUtc) &&
+        Number.isFinite(t.bid) &&
+        Number.isFinite(t.ask) &&
+        t.ask >= t.bid
+    );
+    const truncated = validTicks.length > 5000;
+    const boundedTicks = validTicks.slice(0, 5000);
     const entry: StoredDatasetEntry = {
       dataset: { ...(ds as DatasetInfo), symbol },
       ticks: boundedTicks,
       updatedAtUtc: new Date().toISOString(),
     };
-    const existing = readStoredDatasets().filter((e) => e.dataset.symbol !== symbol);
-    writeStoredDatasets([entry, ...existing]);
-    res.status(201).json({ saved: true, symbol, tickCount: boundedTicks.length });
+    try {
+      const existing = readStoredDatasets().filter((e) => e.dataset.symbol !== symbol);
+      writeStoredDatasets([entry, ...existing]);
+      res.status(201).json({
+        saved: true,
+        symbol,
+        tickCount: boundedTicks.length,
+        truncated,
+      });
+    } catch (err) {
+      res.status(500).json({
+        saved: false,
+        error: sanitizeServerError(err, 'Failed to persist market dataset to disk.'),
+      });
+    }
   });
 
   app.delete('/api/market/datasets/:symbol', (req, res) => {
@@ -1146,9 +1216,16 @@ export async function createApp(options?: { enableVite?: boolean; allowStatic?: 
       res.status(400).json({ error: 'Invalid symbol format.' });
       return;
     }
-    const existing = readStoredDatasets().filter((e) => e.dataset.symbol !== symbol);
-    writeStoredDatasets(existing);
-    res.json({ deleted: true, symbol });
+    try {
+      const existing = readStoredDatasets().filter((e) => e.dataset.symbol !== symbol);
+      writeStoredDatasets(existing);
+      res.json({ deleted: true, symbol });
+    } catch (err) {
+      res.status(500).json({
+        deleted: false,
+        error: sanitizeServerError(err, 'Failed to delete persisted market dataset.'),
+      });
+    }
   });
 
   // Optimisation Search Summary Persistence API
@@ -1182,10 +1259,17 @@ export async function createApp(options?: { enableVite?: boolean; allowStatic?: 
       top10ByProfitToDrawdown: summary.top10ByProfitToDrawdown.slice(0, 10),
       runs: Array.isArray(summary.runs) ? summary.runs.slice(0, 150) : [],
     };
-    const existing = readStoredOptimisations();
-    existing[strategyId] = boundedSummary;
-    writeStoredOptimisations(existing);
-    res.status(201).json({ saved: true, strategyId });
+    try {
+      const existing = readStoredOptimisations();
+      existing[strategyId] = boundedSummary;
+      writeStoredOptimisations(existing);
+      res.status(201).json({ saved: true, strategyId });
+    } catch (err) {
+      res.status(500).json({
+        saved: false,
+        error: sanitizeServerError(err, 'Failed to persist optimisation summary to disk.'),
+      });
+    }
   });
 
   // Persisted Roadmap MVP Checklist API
@@ -1207,8 +1291,15 @@ export async function createApp(options?: { enableVite?: boolean; allowStatic?: 
         label: String(it.label).slice(0, 200),
         done: Boolean(it.done),
       }));
-    writeStoredRoadmapChecklist(sanitized);
-    res.json({ saved: true, count: sanitized.length });
+    try {
+      writeStoredRoadmapChecklist(sanitized);
+      res.json({ saved: true, count: sanitized.length });
+    } catch (err) {
+      res.status(500).json({
+        saved: false,
+        error: sanitizeServerError(err, 'Failed to persist roadmap checklist to disk.'),
+      });
+    }
   });
 
   // Outbound Windows MT5 Agent Pairing & Job Dispatch Endpoints
@@ -1952,7 +2043,7 @@ export async function createApp(options?: { enableVite?: boolean; allowStatic?: 
         estimatedCostUsd,
       });
 
-      appendSupervisorLog({
+      const logWrite = appendSupervisorLog({
         id: `sup_${Date.now().toString(36)}`,
         timestamp: new Date().toISOString(),
         packageId: pkg.packageId,
@@ -1965,7 +2056,7 @@ export async function createApp(options?: { enableVite?: boolean; allowStatic?: 
         status: 'ok',
       });
 
-      res.json(verdict);
+      res.json(logWrite.ok ? verdict : { ...verdict, logPersistenceWarning: logWrite.warning });
     } catch (err) {
       const latencyMs = Date.now() - startedMs;
       const message = sanitizeServerError(err, 'OpenAI supervisor call failed.');

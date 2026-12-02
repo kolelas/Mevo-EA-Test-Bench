@@ -42,8 +42,8 @@ These capabilities execute deterministically inside the hosted cloud workspace w
    - Real `/api/supervisor/git-context` inspection (truthfully reports `UNAVAILABLE` when `.git` is absent in hosted runtime).
    - Cryptographic SHA-256 / package-hash & commit binding on imported ChatGPT verdicts (`MATCHED` / `MISMATCH` / `UNBOUND`), strips untrusted `resolved: true` claims on import, and auto-blocks `APPROVE` when any `CRITICAL`/`HIGH` finding remains open.
 
-8. **Persistence & Security Guards (`server.ts`, `src/engine/storage.ts`)**
-   - Local `.data/` persistence for strategy library & backtest ledger, 512 KB JSON / 5 MB CSV payload guards (`HTTP 413`), `#import "*.dll"` sandbox rejection, and `X-Confirm-Destructive: true` check on ledger deletion.
+8. **Persistence & Security Guards (`server.ts`, `App.tsx`, `RoadmapView.tsx`)**
+   - Atomic temp-file JSON persistence in `.data/` (configurable via `MEVO_DATA_DIR`) for strategy library, custom/synced market datasets, backtest ledger, optimisation sweeps, and roadmap checklist; write failures propagate HTTP `500` and surface non-blocking session banners instead of silent swallowing, alongside 512 KB JSON / 5 MB CSV payload guards (`HTTP 413`), `#import "*.dll"` sandbox rejection, and `X-Confirm-Destructive: true` check on ledger deletion.
 
 ---
 

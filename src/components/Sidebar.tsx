@@ -6,6 +6,7 @@ import {
   Database,
   LayoutDashboard,
   Map,
+  ShieldCheck,
   SlidersHorizontal,
   X,
 } from 'lucide-react';
@@ -25,7 +26,8 @@ const NAV_ITEMS: { id: AppSection; label: string; index: string; icon: React.Com
   { id: 'market-data', label: 'Market Data Centre', index: '04', icon: Database },
   { id: 'optimisation', label: 'Optimisation Lab', index: '05', icon: SlidersHorizontal },
   { id: 'analytics', label: 'Analytics', index: '06', icon: BarChart3 },
-  { id: 'roadmap', label: 'Roadmap & Stack', index: '07', icon: Map },
+  { id: 'supervisor', label: 'Supervisor', index: '07', icon: ShieldCheck },
+  { id: 'roadmap', label: 'Roadmap & Stack', index: '08', icon: Map },
 ];
 
 export const Sidebar: React.FC<SidebarProps> = ({

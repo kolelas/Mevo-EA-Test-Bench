@@ -36,6 +36,12 @@
 - [x] `src/engine/indicators.ts` + `src/engine/pineRuntime.ts`: Implemented causal deterministic `ta.supertrend()`, `ta.stoch()`, and `ta.dmi()` support alongside `ta.ema`, `ta.sma`, `ta.bb`, and `ta.macd` (keeping unsupported constructs like `request.security()`, `ta.ichimoku`, `array.*`, `varip`, loops strictly rejected).
 - [x] `OptimisationView.tsx`: Bulk **Export Sweep CSV** button for swept parameter combinations and risk metrics.
 
+### Batch 4 — Workflow Continuity, Market Symbol Completeness & Honest Persistence Reporting
+- [x] `server.ts` + `App.tsx` + `RoadmapView.tsx`: Replaced silent JSON write error swallowing with atomic temp-file/rename writes that propagate HTTP `500` errors on disk write failure, surfaced non-blocking session save-error & >5,000-tick truncation banners in UI, and added `MEVO_DATA_DIR` support for isolated storage testing.
+- [x] `presets.ts` + `MarketDataView.tsx` + `App.tsx`: Added `ETHUSDT` preset dataset (matching `server.ts` & UI live-sync support), enabled uploading Bid/Ask CSV ticks to custom symbols outside presets, restored custom symbols across reloads, and added per-row override reset/delete (`DELETE /api/market/datasets/:symbol`).
+- [x] `StrategyLabView.tsx` + `App.tsx`: Surfaced persisted **Saved Strategy Library** selector & delete action (`GET`/`DELETE /api/strategies/:id`) without wiping unrelated `.data/backtests.json` history on strategy switch.
+- [x] `AnalyticsView.tsx` + `OptimisationView.tsx` + `D3EquityChart.tsx` + `Sidebar.tsx`: Preserved persisted backtests/imported MT5 reports as active default in Analytics across page reloads, added direct MT5 HTML upload button in Analytics, used custom dataset `pipSize` on the equity curve, fixed `OptimisationView` parameter edit resets wiping hydrated sweeps, increased `D3EquityChart` callout clearance with overlap avoidance, and synced `Sidebar.tsx` with `Supervisor`.
+
 ---
 
 ## 3. External Connections Awaiting User Configuration / Hardware Pairing
@@ -43,12 +49,13 @@
 These modules have complete server/client contracts and UI status badges, and cleanly report disconnected/unconfigured states until credentials or hardware are supplied:
 1. **Local Windows 10 MT5 Agent (`MT5_AGENT_PAIRING_SECRET` + `mevo-mt5-agent.mjs`)**: Required because cloud Linux hosting cannot execute Windows `terminal64.exe` on the user's PC.
 2. **OpenAI Supervisor Mode B (`OPENAI_API_KEY`)**: Server secret only. Mode A manual ChatGPT review works without any key.
-3. **Gemini Combination Director (`GEMINI_API_KEY`)**: Server secret only. Genetic, Monte Carlo, and Grid sweeps work without any key.
+3. **Gemini Combination Director (`GEMINI_API_KEY`)**: Server secret only when enabled in server Secrets (`server.ts`); Genetic, Monte Carlo, and Grid sweeps work without any key.
 4. **Institutional Historical Broker Tick Vendor (`historical_tick_provider`)**: Interface contract ready; authentic Bid/Ask CSV upload and Binance Spot OHLC bars work without any paid subscription.
 
 ---
 
-## 4. Known Non-Critical Defects Deferred to Final QA / Polish Phase
+## 4. Remaining Verification Items Before Declaring Production Complete
 
-1. `D3EquityChart` peak callout label slightly touches the peak marker dot at certain viewport aspect ratios (`AnalyticsView`).
-2. Legacy unmounted `src/components/Sidebar.tsx` does not list the `Supervisor` tab (active navigation uses `TopHeader.tsx`).
+1. **Deployed Container `.data/` Durability Verification**: Verify whether the deployed Cloud Run container mounts persistent disk storage across container restarts/redeploys; ephemeral container filesystems still retain session writes during an active instance while losing `.data/` on container eviction unless backed by a persistent volume or database.
+2. **External Hardware & Key Acceptance Tests**: Execute one end-to-end live paired Windows 10 `terminal64.exe` backtest via `mevo-mt5-agent.mjs` and verify Mode B OpenAI / Gemini API calls once user credentials are provisioned.
+

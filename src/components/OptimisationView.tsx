@@ -140,15 +140,20 @@ export const OptimisationView: React.FC<OptimisationViewProps> = ({
     setOptModelling(resolveModellingMode(config));
   }, [config.symbol, config.timeframe, config.dateFrom, config.dateTo, config.modellingMode, config.simulationMode]);
 
+  const paramSchemaSignature = useMemo(
+    () => strategy.params.map((p) => `${p.key}:${p.type}`).join('|'),
+    [strategy.params]
+  );
+
   useEffect(() => {
     if (!isSearching) {
       setSummary(savedSummary ?? null);
     }
-  }, [savedSummary]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [savedSummary, isSearching]);
 
   useEffect(() => {
     abortRef.current?.abort();
-    setSummary(null);
+    setSummary(savedSummary ?? null);
     setProgress(null);
     setAppliedId(null);
     setGeminiPlan(null);
@@ -156,7 +161,7 @@ export const OptimisationView: React.FC<OptimisationViewProps> = ({
     setMcTargetRun(null);
     setMcTargetResult(null);
     setGenericAxes(buildGenericAxesConfig(strategy, scaleMode));
-  }, [strategy.id, strategy.params]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [strategy.id, paramSchemaSignature]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const activeAxes: OptimisationAxis[] = useMemo(
     () => axesConfigToOptimisationAxes(genericAxes),

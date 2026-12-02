@@ -399,3 +399,128 @@ test('HTTP API: authenticated outbound Windows MT5 Agent registration, job poll,
     }
   }
 });
+
+test('HTTP API: JSON persistence reports HTTP 500 write failures honestly and tracks >5000-tick dataset truncation', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { PRESET_DATASETS } = await import('./presets');
+
+  assert.ok(
+    PRESET_DATASETS.some((d) => d.symbol === 'ETHUSDT'),
+    'PRESET_DATASETS must expose ETHUSDT to match MarketDataView live-sync copy'
+  );
+
+  // 1. Custom symbol persistence + truncation disclosure (>5000 ticks)
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mevo-qa-data-'));
+  const prevDataDir = process.env.MEVO_DATA_DIR;
+  process.env.MEVO_DATA_DIR = tmpDir;
+
+  try {
+    const startTs = Date.UTC(2026, 8, 1, 0, 0, 0);
+    const over5kTicks = Array.from({ length: 5010 }, (_, idx) => ({
+      timestampUtc: startTs + idx * 1000,
+      symbol: 'GBPUSD',
+      bid: 1.3000,
+      ask: 1.3002,
+      volume: 1,
+      flags: 'BID_ASK',
+      source: 'Integration CSV',
+      qualityStatus: 'valid',
+    }));
+
+    const saveDs = await fetch(`${baseUrl}/api/market/datasets`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        dataset: {
+          symbol: 'GBPUSD',
+          name: 'GBPUSD Custom Feed',
+          assetClass: 'Forex',
+          provenanceType: 'uploaded',
+          isSynthetic: false,
+          isIncomplete: false,
+          provider: 'Integration CSV',
+          licenseNote: 'Test CSV',
+          tickCount: 5010,
+          dateFrom: '2026-09-01',
+          dateTo: '2026-09-01',
+          qualityScore: 100,
+          gapsDetected: 0,
+          duplicatesRemoved: 0,
+          avgSpreadPips: 2,
+          pipSize: 0.0001,
+          contractSize: 100_000,
+          basePrice: 1.3,
+          volatility: 0.7,
+        },
+        ticks: over5kTicks,
+      }),
+    });
+    assert.equal(saveDs.status, 201);
+    const saveDsJson = (await saveDs.json()) as {
+      saved: boolean;
+      tickCount: number;
+      truncated: boolean;
+    };
+    assert.equal(saveDsJson.saved, true);
+    assert.equal(saveDsJson.tickCount, 5000);
+    assert.equal(saveDsJson.truncated, true);
+
+    const listDs = await fetch(`${baseUrl}/api/market/datasets`);
+    const listDsJson = (await listDs.json()) as { items: { dataset: { symbol: string } }[] };
+    assert.ok(listDsJson.items.some((e) => e.dataset.symbol === 'GBPUSD'));
+
+    const delDs = await fetch(`${baseUrl}/api/market/datasets/GBPUSD`, { method: 'DELETE' });
+    assert.equal(delDs.status, 200);
+
+    // 2. Point MEVO_DATA_DIR to a regular file to force write failures and verify HTTP 500 reporting
+    const blockingFile = path.join(tmpDir, 'not-a-directory');
+    fs.writeFileSync(blockingFile, 'locked', 'utf-8');
+    process.env.MEVO_DATA_DIR = blockingFile;
+
+    const failStrat = await fetch(`${baseUrl}/api/strategies`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        strategy: {
+          id: 'fail-write-ea',
+          name: 'Fail Write EA',
+          engine: 'pine',
+          code: '//@version=5\nstrategy("Fail Write")',
+          params: [],
+          diagnostics: [],
+        },
+      }),
+    });
+    assert.equal(failStrat.status, 500);
+    const failStratJson = (await failStrat.json()) as { saved: boolean; error: string };
+    assert.equal(failStratJson.saved, false);
+    assert.ok(failStratJson.error.length > 0);
+
+    const failBacktest = await fetch(`${baseUrl}/api/backtests`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'fail-bt-1',
+        config: { symbol: 'EURUSD', strategyId: 'fail-write-ea', engine: 'pine' },
+      }),
+    });
+    assert.equal(failBacktest.status, 500);
+
+    const failChecklist = await fetch(`${baseUrl}/api/roadmap/checklist`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ items: [{ id: 'mvp-1', label: 'Test', done: true }] }),
+    });
+    assert.equal(failChecklist.status, 500);
+  } finally {
+    if (prevDataDir === undefined) {
+      delete process.env.MEVO_DATA_DIR;
+    } else {
+      process.env.MEVO_DATA_DIR = prevDataDir;
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+

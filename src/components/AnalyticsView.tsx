@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -7,6 +7,7 @@ import {
   FileBarChart2,
   ShieldAlert,
   Sparkles,
+  Upload,
 } from 'lucide-react';
 import {
   BacktestResult,
@@ -38,6 +39,7 @@ interface AnalyticsViewProps {
   dataset?: DatasetInfo;
   activeTicks?: TickRecord[];
   preferBenchmarkReport?: boolean;
+  onImportMt5Report?: (html: string) => Promise<{ ok: boolean; message: string }>;
   onGoToWorkspace: () => void;
 }
 
@@ -50,6 +52,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   dataset,
   activeTicks,
   preferBenchmarkReport = true,
+  onImportMt5Report,
   onGoToWorkspace,
 }) => {
   const [audienceMode, setAudienceMode] = useState<AudienceMode>('simple');
@@ -58,6 +61,8 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   );
   const [wfMode, setWfMode] = useState<'rolling' | 'anchored'>('rolling');
   const [wfReport, setWfReport] = useState<WalkForwardReport | null>(null);
+  const [importStatus, setImportStatus] = useState<{ ok: boolean; text: string } | null>(null);
+  const mt5ReportInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     setWfReport(null);
@@ -70,6 +75,18 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       setReportSource('uploaded_mt5');
     }
   }, [preferBenchmarkReport, result?.id]);
+
+  const handleMt5ReportUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !onImportMt5Report) return;
+    const html = await file.text();
+    const res = await onImportMt5Report(html);
+    setImportStatus({ ok: res.ok, text: `${file.name}: ${res.message}` });
+    if (res.ok) {
+      setReportSource('active_backtest');
+    }
+    e.target.value = '';
+  };
 
   const effectiveSource: ReportSource =
     reportSource === 'active_backtest' && result ? 'active_backtest' : 'uploaded_mt5';
@@ -245,6 +262,26 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             )}
           </div>
 
+          {onImportMt5Report && (
+            <>
+              <input
+                ref={mt5ReportInputRef}
+                type="file"
+                accept=".htm,.html"
+                onChange={handleMt5ReportUpload}
+                className="hidden"
+              />
+              <button
+                type="button"
+                onClick={() => mt5ReportInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-full whitespace-nowrap cursor-pointer"
+              >
+                <Upload className="w-3.5 h-3.5 text-sky-600" />
+                <span>Import MT5 Report</span>
+              </button>
+            </>
+          )}
+
           {effectiveSource === 'active_backtest' && result && (
             <div className="flex items-center gap-1.5">
               <button
@@ -316,6 +353,23 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
           )}
         </div>
       </div>
+
+      {importStatus && (
+        <div
+          className={`rounded-xl px-4 py-2.5 text-xs border flex items-center gap-2 ${
+            importStatus.ok
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+              : 'bg-amber-50 border-amber-200 text-amber-900'
+          }`}
+        >
+          {importStatus.ok ? (
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+          ) : (
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+          )}
+          <span>{importStatus.text}</span>
+        </div>
+      )}
 
       {/* MODE 1: FIRST-TIME NON-TECHNICAL SUMMARY */}
       {audienceMode === 'simple' ? (
@@ -527,6 +581,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                   trades={result.trades}
                   initialCapital={result.config.initialCapital}
                   pipSize={
+                    dataset?.pipSize ??
                     PRESET_DATASETS.find((d) => d.symbol === result.config.symbol)?.pipSize ??
                     0.0001
                   }

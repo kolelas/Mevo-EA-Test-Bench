@@ -6,6 +6,7 @@ import {
   FileCode2,
   Play,
   Plus,
+  Trash2,
   Upload,
 } from 'lucide-react';
 import { BacktestConfig, StrategyDefinition } from '../types/quant';
@@ -16,23 +17,29 @@ import { generateMt5SetFile } from '../engine/strategyImport';
 
 interface StrategyLabViewProps {
   activeStrategy: StrategyDefinition;
+  savedStrategies?: StrategyDefinition[];
   importedMode: boolean;
   config: BacktestConfig;
   onUpdateStrategy: (updated: StrategyDefinition) => void;
   onReplaceWithNewStrategy: (created: StrategyDefinition) => void;
   onImportStrategyFile: (fileName: string, code: string) => StrategyDefinition;
   onLoadTemplate: (templateId: string) => void;
+  onSelectSavedStrategy?: (strategyId: string) => void;
+  onDeleteSavedStrategy?: (strategyId: string) => void;
   onLoadAndRunInWorkspace: (updatedStrategy?: StrategyDefinition) => void;
   onImportMt5Report?: (html: string) => Promise<{ ok: boolean; message: string }>;
 }
 
 export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
   activeStrategy,
+  savedStrategies = [],
   config,
   onUpdateStrategy,
   onReplaceWithNewStrategy,
   onImportStrategyFile,
   onLoadTemplate,
+  onSelectSavedStrategy,
+  onDeleteSavedStrategy,
   onLoadAndRunInWorkspace,
   onImportMt5Report,
 }) => {
@@ -255,13 +262,44 @@ void OnTick() { }`;
             }}
             className="bg-slate-50 border border-slate-300 text-slate-800 text-xs rounded-full px-3 py-2 focus:outline-none focus:border-sky-500"
           >
-            <option value="">Load Template (Replaces EA)...</option>
+            <option value="">Load Template...</option>
             {PRESET_STRATEGIES.map((s) => (
               <option key={s.id} value={s.id}>
                 [{s.engine === 'pine' ? 'Pine' : 'MT5'}] {s.name}
               </option>
             ))}
           </select>
+
+          {savedStrategies.length > 0 && onSelectSavedStrategy && (
+            <div className="inline-flex items-center gap-1">
+              <select
+                aria-label="Saved strategy library"
+                value={savedStrategies.some((s) => s.id === activeStrategy.id) ? activeStrategy.id : ''}
+                onChange={(e) => {
+                  if (e.target.value) onSelectSavedStrategy(e.target.value);
+                }}
+                className="bg-sky-50 border border-sky-200 text-sky-900 text-xs font-medium rounded-full px-3 py-2 focus:outline-none focus:border-sky-500 max-w-[220px]"
+              >
+                <option value="">Saved Library ({savedStrategies.length})...</option>
+                {savedStrategies.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    [{s.engine === 'pine' ? 'Pine' : 'MT5'}] {s.name}
+                  </option>
+                ))}
+              </select>
+              {onDeleteSavedStrategy && savedStrategies.some((s) => s.id === activeStrategy.id) && (
+                <button
+                  type="button"
+                  title="Delete active strategy from saved library"
+                  aria-label="Delete active strategy from saved library"
+                  onClick={() => onDeleteSavedStrategy(activeStrategy.id)}
+                  className="p-2 text-slate-500 hover:text-rose-600 hover:bg-rose-50 border border-slate-200 rounded-full cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -444,7 +482,7 @@ void OnTick() { }`;
               <p className="text-xs text-slate-600">
                 Generated <code className="text-slate-900 font-semibold">tester.ini</code> for isolated Windows MT5 agent execution.
               </p>
-              <pre className="bg-slate-900 text-cyan-100 rounded-xl p-3 text-[11px] font-mono overflow-x-auto max-h-48">
+              <pre className="bg-slate-900 text-cyan-100 rounded-xl p-3 text-[11px] font-mono whitespace-pre-wrap break-words overflow-x-auto max-h-48">
                 {mt5IniPreview}
               </pre>
 

@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, CheckCircle2, Download, RefreshCw, Upload } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Download, RefreshCw, Trash2, Upload } from 'lucide-react';
 import { DatasetInfo, TickRecord } from '../types/quant';
 import { parseCsvTicks, TickValidationSummary } from '../engine/marketData';
 import type { IntegrationSystemStatus } from '../engine/providerContracts';
@@ -11,6 +11,7 @@ interface MarketDataViewProps {
   onSelectSymbol: (symbol: string) => void;
   onSyncLiveMarket: (symbol: string) => Promise<{ ok: boolean; message: string }>;
   onLoadCustomTicks: (symbol: string, summary: TickValidationSummary, provider: string) => void;
+  onDeleteDatasetOverride?: (symbol: string) => void;
 }
 
 const TICK_SCHEMA_FIELDS = [
@@ -32,8 +33,10 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
   onSelectSymbol,
   onSyncLiveMarket,
   onLoadCustomTicks,
+  onDeleteDatasetOverride,
 }) => {
   const [syncing, setSyncing] = useState(false);
+  const [customUploadSymbol, setCustomUploadSymbol] = useState('');
   const [statusMessage, setStatusMessage] = useState<{ text: string; ok: boolean } | null>(null);
   const [integrations, setIntegrations] = useState<IntegrationSystemStatus | null>(null);
   const csvInputRef = useRef<HTMLInputElement>(null);
@@ -63,18 +66,22 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
   const handleCsvUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    const targetSymbol =
+      customUploadSymbol.trim().toUpperCase().replace(/[^A-Z0-9._-]/g, '').slice(0, 24) ||
+      selectedSymbol;
     const text = await file.text();
-    const summary = parseCsvTicks(text, selectedSymbol, `CSV: ${file.name}`);
+    const summary = parseCsvTicks(text, targetSymbol, `CSV: ${file.name}`);
     if (summary.ticks.length === 0) {
       setStatusMessage({
         ok: false,
-        text: `No valid tick rows parsed from ${file.name} (${summary.recordsReceived} rows inspected, ${summary.recordsRejected} rejected). Expected CSV columns: timestamp,bid,ask,last,volume.`,
+        text: `No valid tick rows parsed from ${file.name} for ${targetSymbol} (${summary.recordsReceived} rows inspected, ${summary.recordsRejected} rejected). Expected CSV columns: timestamp,bid,ask,last,volume.`,
       });
     } else {
-      onLoadCustomTicks(selectedSymbol, summary, `Uploaded CSV: ${file.name}`);
+      onLoadCustomTicks(targetSymbol, summary, `Uploaded CSV: ${file.name}`);
+      setCustomUploadSymbol('');
       setStatusMessage({
         ok: true,
-        text: `Ingested ${summary.recordsAccepted}/${summary.recordsReceived} rows (${summary.recordsRejected} rejected, ${summary.recordsNormalized} normalized, ${summary.gapsDetected} gaps; fingerprint ${summary.fingerprint}).`,
+        text: `Ingested ${summary.recordsAccepted}/${summary.recordsReceived} rows into ${targetSymbol} (${summary.recordsRejected} rejected, ${summary.recordsNormalized} normalized, ${summary.gapsDetected} gaps; fingerprint ${summary.fingerprint}).`,
       });
     }
     e.target.value = '';
@@ -185,6 +192,15 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
             <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
             <span>{syncing ? 'Syncing Public Feed...' : `Sync Live History (${selectedSymbol})`}</span>
           </button>
+
+          <input
+            type="text"
+            aria-label="Custom CSV upload symbol override"
+            placeholder={`Symbol (${selectedSymbol})`}
+            value={customUploadSymbol}
+            onChange={(e) => setCustomUploadSymbol(e.target.value.toUpperCase())}
+            className="w-36 bg-white/10 border border-cyan-400/30 text-white placeholder:text-slate-300/80 rounded-full px-3 py-2 text-xs font-mono focus:outline-none focus:border-cyan-300"
+          />
 
           <input
             ref={csvInputRef}
@@ -308,7 +324,27 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
                         ds.isSynthetic ? 'text-amber-700' : 'text-emerald-700'
                       }`}
                     >
-                      {ds.isSynthetic ? 'SYNTH' : `${ds.qualityScore.toFixed(1)}%`}
+                      <div className="inline-flex items-center justify-end gap-2">
+                        <span>{ds.isSynthetic ? 'SYNTH' : `${ds.qualityScore.toFixed(1)}%`}</span>
+                        {!ds.isSynthetic && onDeleteDatasetOverride && (
+                          <button
+                            type="button"
+                            title={`Clear uploaded/synced data for ${ds.symbol}`}
+                            aria-label={`Clear saved dataset ${ds.symbol}`}
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              onDeleteDatasetOverride(ds.symbol);
+                              setStatusMessage({
+                                ok: true,
+                                text: `Cleared saved market data override for ${ds.symbol}.`,
+                              });
+                            }}
+                            className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 );

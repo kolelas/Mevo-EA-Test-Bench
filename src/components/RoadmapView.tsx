@@ -36,6 +36,7 @@ export const RoadmapView: React.FC = () => {
   const [loadingStatus, setLoadingStatus] = useState(false);
   const [probingId, setProbingId] = useState<ExternalProviderId | null>(null);
   const [probeResults, setProbeResults] = useState<Record<string, ProbeOutcome>>({});
+  const [checklistSaveError, setChecklistSaveError] = useState<string | null>(null);
 
   const refreshIntegrations = useCallback(async () => {
     setLoadingStatus(true);
@@ -65,15 +66,25 @@ export const RoadmapView: React.FC = () => {
   }, [refreshIntegrations]);
 
   const toggleMvp = (id: string) => {
+    setChecklistSaveError(null);
     setMvpItems((prev) => {
       const updated = prev.map((item) =>
         item.id === id ? { ...item, done: !item.done } : item
       );
-      fetch('/api/roadmap/checklist', {
+      void fetch('/api/roadmap/checklist', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ items: updated }),
-      }).catch(() => {});
+      })
+        .then(async (resp) => {
+          if (!resp.ok) {
+            const payload = (await resp.json().catch(() => ({}))) as { error?: string };
+            setChecklistSaveError(payload.error || `Failed to persist checklist (HTTP ${resp.status}).`);
+          }
+        })
+        .catch(() => {
+          setChecklistSaveError('Failed to persist checklist due to network or server error.');
+        });
       return updated;
     });
   };
@@ -373,6 +384,11 @@ node mevo-mt5-agent.mjs`}
               {completedCount}/{mvpItems.length} completed
             </span>
           </div>
+          {checklistSaveError && (
+            <div className="rounded-lg px-3 py-2 text-[11px] bg-rose-50 border border-rose-200 text-rose-800">
+              {checklistSaveError}
+            </div>
+          )}
           <div className="space-y-2">
             {mvpItems.map((item) => (
               <button

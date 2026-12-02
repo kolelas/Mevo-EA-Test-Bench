@@ -661,66 +661,80 @@ export const D3EquityChart: React.FC<D3EquityChartProps> = ({
 
             {/* Trade Event Markers on Timeline (unclipped horizontally by 4px via range padding) */}
             <g>
-              {events.map((evt) => {
-                const cx = xScale(evt.date);
-                const cy = yScale(eventValueAccessor(evt));
-                if (cx < 0 || cx > innerWidth || cy < -6 || cy > eqHeight + 6) return null;
-                const isSelected = selectedEvent?.id === evt.id;
-                const fill = getEventColor(evt.category);
-                const isLoss = evt.netPnl < 0 && evt.category !== 'peak_equity';
-                const showCallout =
-                  eventMode === 'key' &&
-                  (evt.category === 'largest_win' ||
-                    evt.category === 'largest_loss' ||
-                    evt.category === 'peak_equity');
-                const anchor =
-                  cx > innerWidth - 78 ? 'end' : cx < 78 ? 'start' : 'middle';
-                const dx = anchor === 'end' ? -6 : anchor === 'start' ? 6 : 0;
-                const labelY = cy < 22 ? 16 : isLoss ? 16 : -11;
+              {(() => {
+                const placedCallouts: { x: number; side: 'above' | 'below' }[] = [];
+                return events.map((evt) => {
+                  const cx = xScale(evt.date);
+                  const cy = yScale(eventValueAccessor(evt));
+                  if (cx < 0 || cx > innerWidth || cy < -6 || cy > eqHeight + 6) return null;
+                  const isSelected = selectedEvent?.id === evt.id;
+                  const fill = getEventColor(evt.category);
+                  const isLoss = evt.netPnl < 0 && evt.category !== 'peak_equity';
+                  const wantsCallout =
+                    eventMode === 'key' &&
+                    (evt.category === 'largest_win' ||
+                      evt.category === 'largest_loss' ||
+                      evt.category === 'peak_equity');
+                  const anchor =
+                    cx > innerWidth - 88 ? 'end' : cx < 88 ? 'start' : 'middle';
+                  const dx = anchor === 'end' ? -6 : anchor === 'start' ? 6 : 0;
+                  const side: 'above' | 'below' = cy < 32 ? 'below' : isLoss ? 'below' : 'above';
+                  const labelY = side === 'below' ? 21 : -16;
 
-                return (
-                  <g
-                    key={evt.id}
-                    transform={`translate(${cx},${cy})`}
-                    className="cursor-pointer"
-                    data-testid={`trade-event-${evt.tradeId}`}
-                    onClick={(ev) => {
-                      ev.stopPropagation();
-                      setSelectedEvent(evt);
-                    }}
-                    onMouseEnter={() => setSelectedEvent(evt)}
-                  >
-                    {isSelected && (
-                      <circle
-                        r={9}
-                        fill="none"
-                        stroke={isLight ? '#0F233C' : '#F8FAFC'}
-                        strokeWidth={1.5}
-                      />
-                    )}
-                    <path
-                      d={renderEventSymbol(evt)}
-                      transform={isLoss ? 'rotate(180)' : undefined}
-                      fill={fill}
-                      stroke={isLight ? '#FFFFFF' : '#0B0F17'}
-                      strokeWidth={1.25}
-                    />
-                    {showCallout && (
-                      <text
-                        x={dx}
-                        y={labelY}
-                        textAnchor={anchor}
+                  const overlaps =
+                    wantsCallout &&
+                    placedCallouts.some(
+                      (c) => c.side === side && Math.abs(c.x - cx) < 92
+                    );
+                  const showCallout = wantsCallout && !overlaps;
+                  if (showCallout) {
+                    placedCallouts.push({ x: cx, side });
+                  }
+
+                  return (
+                    <g
+                      key={evt.id}
+                      transform={`translate(${cx},${cy})`}
+                      className="cursor-pointer"
+                      data-testid={`trade-event-${evt.tradeId}`}
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        setSelectedEvent(evt);
+                      }}
+                      onMouseEnter={() => setSelectedEvent(evt)}
+                    >
+                      {isSelected && (
+                        <circle
+                          r={9}
+                          fill="none"
+                          stroke={isLight ? '#0F233C' : '#F8FAFC'}
+                          strokeWidth={1.5}
+                        />
+                      )}
+                      <path
+                        d={renderEventSymbol(evt)}
+                        transform={isLoss ? 'rotate(180)' : undefined}
                         fill={fill}
-                        fontSize="10px"
-                        fontFamily='"JetBrains Mono", monospace'
-                        fontWeight="600"
-                      >
-                        {evt.shortLabel}
-                      </text>
-                    )}
-                  </g>
-                );
-              })}
+                        stroke={isLight ? '#FFFFFF' : '#0B0F17'}
+                        strokeWidth={1.25}
+                      />
+                      {showCallout && (
+                        <text
+                          x={dx}
+                          y={labelY}
+                          textAnchor={anchor}
+                          fill={fill}
+                          fontSize="10px"
+                          fontFamily='"JetBrains Mono", monospace'
+                          fontWeight="600"
+                        >
+                          {evt.shortLabel}
+                        </text>
+                      )}
+                    </g>
+                  );
+                });
+              })()}
             </g>
 
             {/* Drawdown Sub-Pane */}

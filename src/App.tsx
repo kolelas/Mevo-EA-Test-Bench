@@ -85,11 +85,50 @@ export default function App() {
 
   const [recentResults, setRecentResults] = useState<BacktestResult[]>([]);
   const [activeResult, setActiveResult] = useState<BacktestResult | null>(null);
+  const [savedStrategies, setSavedStrategies] = useState<StrategyDefinition[]>([]);
+  const [hydratedUserResult, setHydratedUserResult] = useState(false);
+  const [storageNotice, setStorageNotice] = useState<{
+    tone: 'error' | 'warn';
+    text: string;
+  } | null>(null);
   const [optimisationSummary, setOptimisationSummary] =
     useState<OptimisationSearchSummary | null>(null);
   const [optimisationAutoRunToken, setOptimisationAutoRunToken] = useState(0);
   const [hasUserRunBacktest, setHasUserRunBacktest] = useState(false);
   const [isRunning, setIsRunning] = useState(false);
+
+  const reportPersistenceFailure = useCallback((actionLabel: string, detail?: string) => {
+    setStorageNotice({
+      tone: 'error',
+      text: `${actionLabel} failed to save to disk (${detail || 'storage write error'}). Changes remain active only in this browser session.`,
+    });
+  }, []);
+
+  const persistRequest = useCallback(
+    async (
+      url: string,
+      options: RequestInit,
+      actionLabel: string
+    ): Promise<Record<string, unknown> | null> => {
+      try {
+        const resp = await fetch(url, options);
+        const payload = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+        if (!resp.ok) {
+          const errMsg = typeof payload.error === 'string' ? payload.error : `HTTP ${resp.status}`;
+          reportPersistenceFailure(actionLabel, errMsg);
+          return null;
+        }
+        return payload;
+      } catch (err) {
+        reportPersistenceFailure(
+          actionLabel,
+          err instanceof Error ? err.message : 'network unreachable'
+        );
+        return null;
+      }
+    },
+    [reportPersistenceFailure]
+  );
 
   const activeDataset = useMemo(
     () => datasets.find((d) => d.symbol === config.symbol) || datasets[0],
@@ -214,16 +253,20 @@ export default function App() {
                 })),
               }
             : res;
-        fetch('/api/backtests', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(persistPayload),
-        }).catch(() => {});
+        void persistRequest(
+          '/api/backtests',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(persistPayload),
+          },
+          'Backtest result'
+        );
       } finally {
         setIsRunning(false);
       }
     },
-    [config, activeStrategy, datasets, activeDataset, customTicksMap]
+    [config, activeStrategy, datasets, activeDataset, customTicksMap, persistRequest]
   );
 
   // Bootstrap active strategy, custom market datasets, optimisation summaries, and backtest ledger
@@ -239,6 +282,7 @@ export default function App() {
             items?: StrategyDefinition[];
           };
           if (!cancelled && Array.isArray(stratData.items) && stratData.items.length > 0) {
+            setSavedStrategies(stratData.items);
             const match =
               (stratData.activeStrategyId &&
                 stratData.items.find((s) => s.id === stratData.activeStrategyId)) ||
@@ -262,7 +306,7 @@ export default function App() {
           }
         }
       } catch {
-        // Ignore non-fatal strategy hydration failure
+        // Ignore non-fatal strategy hydration failure on initial boot
       }
 
       try {
@@ -286,14 +330,19 @@ export default function App() {
               setCustomTicksMap((prev) => ({ ...prev, ...nextTickMap }));
             }
             if (restoredBySymbol.size > 0) {
-              setDatasets((prev) =>
-                prev.map((d) => restoredBySymbol.get(d.symbol) ?? d)
-              );
+              setDatasets((prev) => {
+                const updatedPresets = prev.map((d) => restoredBySymbol.get(d.symbol) ?? d);
+                const knownSymbols = new Set(updatedPresets.map((d) => d.symbol));
+                const customExtras = Array.from(restoredBySymbol.values()).filter(
+                  (d) => !knownSymbols.has(d.symbol)
+                );
+                return [...updatedPresets, ...customExtras];
+              });
             }
           }
         }
       } catch {
-        // Ignore non-fatal dataset hydration failure
+        // Ignore non-fatal dataset hydration failure on initial boot
       }
 
       try {
@@ -308,7 +357,7 @@ export default function App() {
           }
         }
       } catch {
-        // Ignore non-fatal optimisation hydration failure
+        // Ignore non-fatal optimisation hydration failure on initial boot
       }
 
       try {
@@ -322,6 +371,7 @@ export default function App() {
             if (matching.length > 0) {
               setRecentResults(matching);
               setActiveResult(matching[0]);
+              setHydratedUserResult(true);
               return;
             }
           }
@@ -395,29 +445,59 @@ export default function App() {
     }));
   };
 
-  const persistStrategy = useCallback((strat: StrategyDefinition) => {
-    fetch('/api/strategies', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ strategy: strat, setActive: true }),
-    }).catch(() => {});
+  const persistStrategy = useCallback(
+    (strat: StrategyDefinition) => {
+      setSavedStrategies((prev) => [strat, ...prev.filter((s) => s.id !== strat.id)].slice(0, 30));
+      void persistRequest(
+        '/api/strategies',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ strategy: strat, setActive: true }),
+        },
+        `Strategy "${strat.name}"`
+      );
+    },
+    [persistRequest]
+  );
+
+  const hydrateStrategyArtifacts = useCallback(async (strategyId: string) => {
+    try {
+      const [btResp, optResp] = await Promise.all([
+        fetch('/api/backtests'),
+        fetch('/api/optimisations'),
+      ]);
+      if (btResp.ok) {
+        const btData = (await btResp.json()) as { items?: BacktestResult[] };
+        const matching = Array.isArray(btData.items)
+          ? btData.items.filter((item) => item.config?.strategyId === strategyId)
+          : [];
+        setRecentResults(matching);
+        setActiveResult(matching[0] ?? null);
+        setHydratedUserResult(matching.length > 0);
+      }
+      if (optResp.ok) {
+        const optData = (await optResp.json()) as {
+          byStrategy?: Record<string, OptimisationSearchSummary>;
+        };
+        setOptimisationSummary(optData?.byStrategy?.[strategyId] ?? null);
+      }
+    } catch {
+      // Leave clean empty state if server fetch unavailable
+    }
   }, []);
 
   const activateSingleStrategy = useCallback(
     (nextStrategy: StrategyDefinition, isImported: boolean, navigateTo?: AppSection) => {
       const cleanStrat = resetStrategyParamsToDefaults(nextStrategy);
-      // Immediately replace the single active EA and forget all prior tests/scripts
       setActiveStrategy(cleanStrat);
       setImportedMode(isImported);
       setActiveResult(null);
       setRecentResults([]);
+      setHydratedUserResult(false);
       setOptimisationSummary(null);
       setOptimisationAutoRunToken(0);
       persistStrategy(cleanStrat);
-      fetch('/api/backtests', {
-        method: 'DELETE',
-        headers: { 'X-Confirm-Destructive': 'true' },
-      }).catch(() => {});
 
       setConfig((prev) => ({
         ...prev,
@@ -435,6 +515,60 @@ export default function App() {
     [persistStrategy]
   );
 
+  const handleSelectSavedStrategy = useCallback(
+    (strategyId: string) => {
+      const found = savedStrategies.find((s) => s.id === strategyId);
+      if (!found) return;
+      const isPreset = PRESET_STRATEGIES.some((p) => p.id === found.id);
+      setActiveStrategy(found);
+      setImportedMode(!isPreset);
+      setOptimisationAutoRunToken(0);
+      persistStrategy(found);
+      setConfig((prev) => ({
+        ...prev,
+        strategyId: found.id,
+        strategyName: found.name,
+        engine: found.engine,
+        params: sanitizeParamsToStrategy(
+          found,
+          Object.fromEntries((found.params || []).map((p) => [p.key, p.value]))
+        ),
+      }));
+      void hydrateStrategyArtifacts(found.id);
+    },
+    [savedStrategies, persistStrategy, hydrateStrategyArtifacts]
+  );
+
+  const handleDeleteSavedStrategy = useCallback(
+    (strategyId: string) => {
+      setSavedStrategies((prev) => prev.filter((s) => s.id !== strategyId));
+      void persistRequest(
+        `/api/strategies/${encodeURIComponent(strategyId)}`,
+        { method: 'DELETE' },
+        `Delete strategy "${strategyId}"`
+      );
+      if (activeStrategy.id === strategyId) {
+        const remaining = savedStrategies.filter((s) => s.id !== strategyId);
+        const fallback = remaining[0] || resetStrategyParamsToDefaults(PRESET_STRATEGIES[0]);
+        const isPreset = PRESET_STRATEGIES.some((p) => p.id === fallback.id);
+        setActiveStrategy(fallback);
+        setImportedMode(!isPreset);
+        setConfig((prev) => ({
+          ...prev,
+          strategyId: fallback.id,
+          strategyName: fallback.name,
+          engine: fallback.engine,
+          params: sanitizeParamsToStrategy(
+            fallback,
+            Object.fromEntries((fallback.params || []).map((p) => [p.key, p.value]))
+          ),
+        }));
+        void hydrateStrategyArtifacts(fallback.id);
+      }
+    },
+    [activeStrategy.id, savedStrategies, persistRequest, hydrateStrategyArtifacts]
+  );
+
   const handleImportStrategyFile = useCallback(
     (fileName: string, code: string, navigateTo?: AppSection) => {
       const created = parseImportedStrategyFile(fileName, code);
@@ -447,9 +581,10 @@ export default function App() {
     (templateId: string, navigateTo?: AppSection) => {
       const found = PRESET_STRATEGIES.find((s) => s.id === templateId);
       if (!found) return;
-      activateSingleStrategy({ ...found }, false, navigateTo);
+      const loaded = activateSingleStrategy({ ...found }, false, navigateTo);
+      void hydrateStrategyArtifacts(loaded.id);
     },
-    [activateSingleStrategy]
+    [activateSingleStrategy, hydrateStrategyArtifacts]
   );
 
   const handleDeleteResult = (id: string) => {
@@ -457,7 +592,11 @@ export default function App() {
     if (activeResult?.id === id) {
       setActiveResult((prev) => (prev?.id === id ? null : prev));
     }
-    fetch(`/api/backtests/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
+    void persistRequest(
+      `/api/backtests/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+      `Delete backtest "${id}"`
+    );
   };
 
   const handleSyncLiveMarket = async (
@@ -488,12 +627,10 @@ export default function App() {
       }
 
       setCustomTicksMap((prev) => ({ ...prev, [symbol]: data.ticks }));
-      let persistedDataset: DatasetInfo | null = null;
-      setDatasets((prev) =>
-        prev.map((d) => {
-          if (d.symbol !== symbol) return d;
-          const updated: DatasetInfo = {
-            ...d,
+      const existingDs = datasets.find((d) => d.symbol === symbol);
+      const updatedDataset: DatasetInfo | null = existingDs
+        ? {
+            ...existingDs,
             provider: data.provider,
             provenanceType: data.provenanceType || 'downloaded',
             isSynthetic: Boolean(data.isSynthetic),
@@ -526,22 +663,25 @@ export default function App() {
                 : undefined,
             spreadMinPips: data.validation?.spreadMinPips,
             spreadMaxPips: data.validation?.spreadMaxPips,
-            avgSpreadPips: data.validation?.avgSpreadPips ?? d.avgSpreadPips,
+            avgSpreadPips: data.validation?.avgSpreadPips ?? existingDs.avgSpreadPips,
             isLiveSynced: true,
-          };
-          persistedDataset = updated;
-          return updated;
-        })
-      );
-      if (persistedDataset) {
-        fetch('/api/market/datasets', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            dataset: persistedDataset,
-            ticks: (data.ticks as TickRecord[]).slice(-5000),
-          }),
-        }).catch(() => {});
+          }
+        : null;
+
+      if (updatedDataset) {
+        setDatasets((prev) => prev.map((d) => (d.symbol === symbol ? updatedDataset : d)));
+        void persistRequest(
+          '/api/market/datasets',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              dataset: updatedDataset,
+              ticks: (data.ticks as TickRecord[]).slice(-5000),
+            }),
+          },
+          `Market feed "${symbol}"`
+        );
       }
       if (config.symbol === symbol) {
         setConfig((prev) => ({
@@ -624,11 +764,15 @@ export default function App() {
               equityCurve: importedRes.equityCurve.slice(-1500),
             }
           : importedRes;
-      fetch('/api/backtests', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(persistCopy),
-      }).catch(() => {});
+      void persistRequest(
+        '/api/backtests',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(persistCopy),
+        },
+        'Imported MT5 report'
+      );
       return {
         ok: true,
         message: `Imported authentic MT5 report (${parsed.trades.length} paired trades, net=$${importedRes.analytics.netProfit.toFixed(2)}).`,
@@ -642,58 +786,163 @@ export default function App() {
   };
 
   const handleLoadCustomTicks = (
-    symbol: string,
+    rawSymbol: string,
     summary: TickValidationSummary,
     provider: string
   ) => {
+    const symbol = rawSymbol.trim().toUpperCase().replace(/[^A-Z0-9._-]/g, '').slice(0, 24);
+    if (!symbol) return;
+
     setCustomTicksMap((prev) => ({ ...prev, [symbol]: summary.ticks }));
-    let persistedDataset: DatasetInfo | null = null;
+    const firstTick = summary.ticks[0];
+    const defaultPipSize =
+      /JPY/i.test(symbol) || /XAU|BTC|ETH|NAS|US30|SP500/i.test(symbol) ? 0.01 : 0.0001;
+    const defaultContractSize = /BTC|ETH|NAS|US30|SP500/i.test(symbol)
+      ? 1
+      : /XAU/i.test(symbol)
+        ? 100
+        : 100_000;
+    const basePrice = firstTick ? Number(((firstTick.bid + firstTick.ask) / 2).toFixed(5)) : 1.0;
+
+    const existing = datasets.find((d) => d.symbol === symbol);
+    const pip = existing?.pipSize || defaultPipSize;
+    const avgSpreadPips = Number((summary.spreadAvgPrice / pip).toFixed(2));
+    const spreadMinPips = Number((summary.spreadMinPrice / pip).toFixed(2));
+    const spreadMaxPips = Number((summary.spreadMaxPrice / pip).toFixed(2));
+    const baseDataset: DatasetInfo = existing || {
+      symbol,
+      name: `${symbol} Uploaded Broker Tick Feed`,
+      assetClass: /BTC|ETH|USDT/i.test(symbol)
+        ? 'Crypto'
+        : /XAU|XAG/i.test(symbol)
+          ? 'Commodities'
+          : /NAS|US30|SP500|GER/i.test(symbol)
+            ? 'Indices'
+            : 'Forex',
+      provenanceType: 'uploaded',
+      isSynthetic: false,
+      isIncomplete: summary.isIncomplete,
+      provider,
+      licenseNote: 'User-uploaded historical Bid/Ask CSV tick archive.',
+      tickCount: summary.ticks.length,
+      dateFrom: summary.firstTimestampUtc
+        ? new Date(summary.firstTimestampUtc).toISOString().slice(0, 10)
+        : '2026-09-01',
+      dateTo: summary.lastTimestampUtc
+        ? new Date(summary.lastTimestampUtc).toISOString().slice(0, 10)
+        : '2026-10-15',
+      qualityScore: summary.qualityScore,
+      gapsDetected: summary.gapsDetected,
+      duplicatesRemoved: summary.duplicatesRemoved,
+      avgSpreadPips: Number.isFinite(avgSpreadPips) && avgSpreadPips > 0 ? avgSpreadPips : 1.0,
+      pipSize: pip,
+      contractSize: defaultContractSize,
+      basePrice,
+      volatility: 0.85,
+      instrumentSpec: {
+        contractSize: defaultContractSize,
+        tickSize: pip / 10,
+        tickValue: 1.0,
+        pipSize: pip,
+        marginLeverage: /BTC|ETH/i.test(symbol) ? 10 : 100,
+        stopOutLevelPct: 50,
+        swapLongPerLot: -3.5,
+        swapShortPerLot: -1.5,
+        accountCurrency: 'USD',
+        baseCurrency: symbol.slice(0, 3),
+        quoteCurrency: symbol.slice(3, 6) || 'USD',
+        tripleSwapDay: /BTC|ETH|USDT/i.test(symbol) ? null : 3,
+        rolloverHourUtc: 0,
+        swapType: 'usd_per_lot',
+      },
+    };
+    const updatedDataset: DatasetInfo = {
+      ...baseDataset,
+      provider,
+      provenanceType: 'uploaded',
+      isSynthetic: false,
+      isIncomplete: summary.isIncomplete,
+      tickCount: summary.ticks.length,
+      qualityScore: summary.qualityScore,
+      gapsDetected: summary.gapsDetected,
+      duplicatesRemoved: summary.duplicatesRemoved,
+      missingPeriods: summary.missingPeriods,
+      dataQualityReport: buildDataQualitySummary(summary),
+      avgSpreadPips:
+        Number.isFinite(avgSpreadPips) && avgSpreadPips > 0
+          ? avgSpreadPips
+          : baseDataset.avgSpreadPips,
+      spreadMinPips: Number.isFinite(spreadMinPips) ? spreadMinPips : undefined,
+      spreadMaxPips: Number.isFinite(spreadMaxPips) ? spreadMaxPips : undefined,
+      dateFrom: summary.firstTimestampUtc
+        ? new Date(summary.firstTimestampUtc).toISOString().slice(0, 10)
+        : baseDataset.dateFrom,
+      dateTo: summary.lastTimestampUtc
+        ? new Date(summary.lastTimestampUtc).toISOString().slice(0, 10)
+        : baseDataset.dateTo,
+    };
+
     setDatasets((prev) =>
-      prev.map((d) => {
-        if (d.symbol !== symbol) return d;
-        const pip = d.pipSize || 0.0001;
-        const avgSpreadPips = Number((summary.spreadAvgPrice / pip).toFixed(2));
-        const spreadMinPips = Number((summary.spreadMinPrice / pip).toFixed(2));
-        const spreadMaxPips = Number((summary.spreadMaxPrice / pip).toFixed(2));
-        const updated: DatasetInfo = {
-          ...d,
-          provider,
-          provenanceType: 'uploaded',
-          isSynthetic: false,
-          isIncomplete: summary.isIncomplete,
-          tickCount: summary.ticks.length,
-          qualityScore: summary.qualityScore,
-          gapsDetected: summary.gapsDetected,
-          duplicatesRemoved: summary.duplicatesRemoved,
-          missingPeriods: summary.missingPeriods,
-          dataQualityReport: buildDataQualitySummary(summary),
-          avgSpreadPips: Number.isFinite(avgSpreadPips) && avgSpreadPips > 0 ? avgSpreadPips : d.avgSpreadPips,
-          spreadMinPips: Number.isFinite(spreadMinPips) ? spreadMinPips : undefined,
-          spreadMaxPips: Number.isFinite(spreadMaxPips) ? spreadMaxPips : undefined,
-          dateFrom: summary.firstTimestampUtc
-            ? new Date(summary.firstTimestampUtc).toISOString().slice(0, 10)
-            : d.dateFrom,
-          dateTo: summary.lastTimestampUtc
-            ? new Date(summary.lastTimestampUtc).toISOString().slice(0, 10)
-            : d.dateTo,
-        };
-        persistedDataset = updated;
-        return updated;
-      })
+      prev.some((d) => d.symbol === symbol)
+        ? prev.map((d) => (d.symbol === symbol ? updatedDataset : d))
+        : [...prev, updatedDataset]
     );
-    if (persistedDataset) {
-      fetch('/api/market/datasets', {
+
+    if (summary.ticks.length > 5000) {
+      setStorageNotice({
+        tone: 'warn',
+        text: `Loaded all ${summary.ticks.length.toLocaleString()} ${symbol} ticks into the active session. Disk persistence stores up to 5,000 ticks per symbol; re-upload the full CSV after a reload for complete tick depth.`,
+      });
+    }
+
+    void persistRequest(
+      '/api/market/datasets',
+      {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          dataset: persistedDataset,
+          dataset: updatedDataset,
           ticks: summary.ticks.slice(0, 5000),
         }),
-      }).catch(() => {});
-    }
+      },
+      `Market dataset "${symbol}"`
+    );
+
+    setConfig((prev) => ({
+      ...prev,
+      symbol,
+      provider,
+      spreadPips: updatedDataset.avgSpreadPips,
+    }));
+  };
+
+  const handleDeleteDatasetOverride = (symbol: string) => {
+    setCustomTicksMap((prev) => {
+      const next = { ...prev };
+      delete next[symbol];
+      return next;
+    });
+    const presetDefault = PRESET_DATASETS.find((p) => p.symbol === symbol);
+    setDatasets((prev) => {
+      if (presetDefault) {
+        return prev.map((d) => (d.symbol === symbol ? presetDefault : d));
+      }
+      return prev.filter((d) => d.symbol !== symbol);
+    });
     if (config.symbol === symbol) {
-      setConfig((prev) => ({ ...prev, provider }));
+      const fallback = presetDefault || PRESET_DATASETS[0];
+      setConfig((prev) => ({
+        ...prev,
+        symbol: fallback.symbol,
+        provider: fallback.provider,
+        spreadPips: fallback.avgSpreadPips,
+      }));
     }
+    void persistRequest(
+      `/api/market/datasets/${encodeURIComponent(symbol)}`,
+      { method: 'DELETE' },
+      `Reset dataset "${symbol}"`
+    );
   };
 
   // Map the 3 visual panels from the reference image:
@@ -741,6 +990,27 @@ export default function App() {
           onToggleMobileMenu={() => setMobileMenuOpen((o) => !o)}
         />
 
+        {storageNotice && (
+          <div
+            role="status"
+            data-testid="storage-notice-banner"
+            className={`px-4 py-2 text-xs flex items-center justify-between gap-3 border-b ${
+              storageNotice.tone === 'error'
+                ? 'bg-rose-950/90 text-rose-100 border-rose-500/40'
+                : 'bg-amber-950/90 text-amber-100 border-amber-500/40'
+            }`}
+          >
+            <span>{storageNotice.text}</span>
+            <button
+              type="button"
+              onClick={() => setStorageNotice(null)}
+              className="px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[11px] font-semibold shrink-0 cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
         <main className="flex-1 overflow-y-auto">
           {activeSection === 'dashboard' && (
             <DashboardView
@@ -786,6 +1056,7 @@ export default function App() {
           {activeSection === 'strategy-lab' && (
             <StrategyLabView
               activeStrategy={activeStrategy}
+              savedStrategies={savedStrategies}
               importedMode={importedMode}
               config={config}
               onUpdateStrategy={(updated) => {
@@ -805,6 +1076,8 @@ export default function App() {
               onReplaceWithNewStrategy={(created) => activateSingleStrategy(created, true)}
               onImportStrategyFile={(name, code) => handleImportStrategyFile(name, code)}
               onLoadTemplate={(templateId) => handleLoadTemplateStrategy(templateId)}
+              onSelectSavedStrategy={handleSelectSavedStrategy}
+              onDeleteSavedStrategy={handleDeleteSavedStrategy}
               onImportMt5Report={handleImportMt5Report}
               onLoadAndRunInWorkspace={(updatedStrat) => {
                 const target = updatedStrat || activeStrategy;
@@ -864,6 +1137,7 @@ export default function App() {
               }}
               onSyncLiveMarket={handleSyncLiveMarket}
               onLoadCustomTicks={handleLoadCustomTicks}
+              onDeleteDatasetOverride={handleDeleteDatasetOverride}
             />
           )}
 
@@ -877,17 +1151,21 @@ export default function App() {
               autoRunTrigger={optimisationAutoRunToken}
               onOptimisationComplete={(optRes) => {
                 setOptimisationSummary(optRes);
-                fetch('/api/optimisations', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({
-                    strategyId: activeStrategy.id,
-                    summary: {
-                      ...optRes,
-                      runs: optRes.runs.slice(0, 150),
-                    },
-                  }),
-                }).catch(() => {});
+                void persistRequest(
+                  '/api/optimisations',
+                  {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      strategyId: activeStrategy.id,
+                      summary: {
+                        ...optRes,
+                        runs: optRes.runs.slice(0, 150),
+                      },
+                    }),
+                  },
+                  'Optimisation summary'
+                );
               }}
               onUpdateConfig={handleUpdateConfig}
               onApplyParamsToWorkspace={(params, periodOverride) => {
@@ -914,7 +1192,8 @@ export default function App() {
               strategy={activeStrategy}
               dataset={activeDataset}
               activeTicks={activeTicks}
-              preferBenchmarkReport={!hasUserRunBacktest}
+              preferBenchmarkReport={!hasUserRunBacktest && !hydratedUserResult}
+              onImportMt5Report={handleImportMt5Report}
               onGoToWorkspace={() => setActiveSection('workspace')}
             />
           )}
