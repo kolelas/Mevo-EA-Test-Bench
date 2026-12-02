@@ -1166,6 +1166,65 @@ export const OptimisationView: React.FC<OptimisationViewProps> = ({
               />
               <span>Profitable Only</span>
             </label>
+
+            {summary && visibleRuns.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  const escapeCsv = (val: unknown) => {
+                    const s = String(val ?? '');
+                    const safe = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+                    return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
+                  };
+                  const headers = [
+                    'rank',
+                    'pass_number',
+                    'profit_to_dd',
+                    ...sweptParamColumns.map((c) => c.key),
+                    'trades',
+                    'win_rate_pct',
+                    'profit_factor',
+                    'dsr',
+                    'max_dd_usd',
+                    'max_dd_pct',
+                    'net_profit_usd',
+                  ];
+                  const csvRows = visibleRuns.map((r, i) =>
+                    [
+                      i + 1,
+                      r.passNumber,
+                      r.profitToDrawdownRatio.toFixed(3),
+                      ...sweptParamColumns.map((c) => r.params[c.key] ?? ''),
+                      r.totalTrades,
+                      r.winRate.toFixed(2),
+                      r.profitFactor.toFixed(3),
+                      r.deflatedSharpeRatio !== undefined ? r.deflatedSharpeRatio.toFixed(3) : '',
+                      r.maxDrawdown.toFixed(2),
+                      r.maxDrawdownPct.toFixed(2),
+                      r.netProfit.toFixed(2),
+                    ]
+                      .map(escapeCsv)
+                      .join(',')
+                  );
+                  const blob = new Blob([[headers.join(','), ...csvRows].join('\n')], {
+                    type: 'text/csv;charset=utf-8',
+                  });
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement('a');
+                  a.href = url;
+                  const safeName = strategy.name.replace(/[^a-zA-Z0-9_-]+/g, '_');
+                  a.download = `${safeName}_${optSymbol}_sweep.csv`;
+                  document.body.appendChild(a);
+                  a.click();
+                  document.body.removeChild(a);
+                  URL.revokeObjectURL(url);
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-full cursor-pointer whitespace-nowrap"
+              >
+                <Download className="w-3 h-3" />
+                <span>Export Sweep CSV</span>
+              </button>
+            )}
           </div>
         </div>
 

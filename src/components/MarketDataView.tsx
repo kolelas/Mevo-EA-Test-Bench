@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, CheckCircle2, RefreshCw, Upload } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Download, RefreshCw, Upload } from 'lucide-react';
 import { DatasetInfo, TickRecord } from '../types/quant';
 import { parseCsvTicks, TickValidationSummary } from '../engine/marketData';
 import type { IntegrationSystemStatus } from '../engine/providerContracts';
@@ -78,6 +78,65 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
       });
     }
     e.target.value = '';
+  };
+
+  const escapeCsvCell = (value: string | number): string => {
+    const raw = String(value);
+    const formulaSafe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+    if (/[",\r\n]/.test(formulaSafe)) {
+      return `"${formulaSafe.replace(/"/g, '""')}"`;
+    }
+    return formulaSafe;
+  };
+
+  const handleExportNormalizedCsv = () => {
+    if (activeTicks.length === 0) return;
+    const header = 'timestamp_utc,symbol,bid,ask,last,volume,flags,source,quality_status';
+    const rows = activeTicks.map((t) =>
+      [
+        new Date(t.timestampUtc).toISOString(),
+        t.symbol,
+        t.bid.toFixed(decimals),
+        t.ask.toFixed(decimals),
+        t.last !== undefined ? t.last.toFixed(decimals) : '',
+        t.volume.toFixed(2),
+        t.flags,
+        t.source,
+        t.qualityStatus,
+      ]
+        .map(escapeCsvCell)
+        .join(',')
+    );
+    const blob = new Blob([[header, ...rows].join('\n')], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${selectedSymbol}_normalized_ticks.csv`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
+  const handleExportNormalizedJson = () => {
+    if (activeTicks.length === 0) return;
+    const payload = {
+      symbol: selectedDataset.symbol,
+      provenanceType: selectedDataset.provenanceType,
+      isSynthetic: selectedDataset.isSynthetic,
+      provider: selectedDataset.provider,
+      tickCount: activeTicks.length,
+      ticks: activeTicks,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${selectedSymbol}_normalized_ticks.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
   };
 
   return (
@@ -381,14 +440,36 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
         <section className="lg:col-span-2 card-white-bento rounded-2xl overflow-hidden">
           <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-sm font-bold text-slate-900">
-              {selectedDataset.isSynthetic
-                ? `Synthetic Sandbox Stream Preview (${selectedSymbol} · Non-Historical)`
-                : `Normalized Tick Stream Preview (${selectedSymbol})`}
-            </h3>
-            <span className="text-xs font-mono tabular-nums text-slate-500">
-              Showing 25 of {activeTicks.length.toLocaleString()} session ticks
-            </span>
+            <div>
+              <h3 className="text-sm font-bold text-slate-900">
+                {selectedDataset.isSynthetic
+                  ? `Synthetic Sandbox Stream Preview (${selectedSymbol} · Non-Historical)`
+                  : `Normalized Tick Stream Preview (${selectedSymbol})`}
+              </h3>
+              <span className="text-xs font-mono tabular-nums text-slate-500">
+                Showing 25 of {activeTicks.length.toLocaleString()} session ticks
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleExportNormalizedCsv}
+                disabled={activeTicks.length === 0}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-md cursor-pointer disabled:opacity-40"
+              >
+                <Download className="w-3 h-3" />
+                <span>Export CSV</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleExportNormalizedJson}
+                disabled={activeTicks.length === 0}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-sky-700 bg-sky-50 border border-sky-200 hover:bg-sky-100 rounded-md cursor-pointer disabled:opacity-40"
+              >
+                <Download className="w-3 h-3" />
+                <span>Export JSON</span>
+              </button>
+            </div>
           </div>
           <div className="overflow-x-auto max-h-80">
             <table className="w-full text-left text-xs">

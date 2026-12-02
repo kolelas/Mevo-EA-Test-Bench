@@ -235,16 +235,16 @@ test('Market Data integrity: presets carry honest synthetic provenance and CSV p
 
 test('Pine compatibility audit & backtest gate reject unsupported syntax without silent EMA substitution', () => {
   const unsupportedPine = `//@version=5
-strategy("Unsupported SuperTrend MTF", overlay=true)
+strategy("Unsupported Ichimoku MTF", overlay=true)
 fastLen = input.int(10, "Fast")
-[st, dir] = ta.supertrend(3.0, 10)
+tenkan = ta.ichimoku(9, 26, 52)
 htfClose = request.security(syminfo.tickerid, "240", close)
-if dir < 0 and htfClose > close
+if htfClose > close
     strategy.entry("Long", strategy.long)
 `;
   const audit = auditPineCompatibility(unsupportedPine);
   assert.equal(audit.supported, false);
-  assert.ok(audit.unsupportedConstructs.some((c) => c.feature.includes('ta.supertrend')));
+  assert.ok(audit.unsupportedConstructs.some((c) => c.feature.includes('Ichimoku')));
   assert.ok(audit.unsupportedConstructs.some((c) => c.feature.includes('request.security')));
 
   const parsed = parsePineScript(unsupportedPine);
@@ -274,7 +274,7 @@ if dir < 0 and htfClose > close
   assert.equal(res.executed, false);
   assert.equal(res.executionBackend, 'pine_unsupported');
   assert.equal(res.trades.length, 0);
-  assert.ok(res.nonExecutionReason?.includes('ta.supertrend'));
+  assert.ok(res.nonExecutionReason?.includes('Ichimoku') || res.nonExecutionReason?.includes('request.security'));
 });
 
 test('MT5 Execution Adapter reports explicit not_performed status without fake results and hashes deterministically', async () => {

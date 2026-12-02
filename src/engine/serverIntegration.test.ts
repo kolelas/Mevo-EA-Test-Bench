@@ -226,3 +226,176 @@ test('HTTP API: /api/mt5/execute enforces parity & DLL block and reports not_per
     assert.equal(execJson.verifiedParity, false);
   }
 });
+
+test('HTTP API: /api/strategies, /api/optimisations, and /api/mt5/agent/script work cleanly and clean up', async () => {
+  const stratId = `QA-STRAT-${Date.now()}`;
+  const saveStrat = await fetch(`${baseUrl}/api/strategies`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      setActive: false,
+      strategy: {
+        id: stratId,
+        name: 'QA Persisted Strategy',
+        engine: 'pine',
+        version: 'v5',
+        description: 'Integration test strategy',
+        code: '//@version=5\nstrategy("QA", overlay=true)',
+        params: [],
+        compiledValid: true,
+        diagnostics: [],
+      },
+    }),
+  });
+  assert.equal(saveStrat.status, 201);
+
+  const listStrats = await fetch(`${baseUrl}/api/strategies`);
+  assert.equal(listStrats.status, 200);
+  const stratsJson = (await listStrats.json()) as { items: { id: string }[] };
+  assert.ok(stratsJson.items.some((s) => s.id === stratId));
+
+  const delStrat = await fetch(`${baseUrl}/api/strategies/${encodeURIComponent(stratId)}`, {
+    method: 'DELETE',
+  });
+  assert.equal(delStrat.status, 200);
+
+  const scriptResp = await fetch(`${baseUrl}/api/mt5/agent/script`);
+  assert.equal(scriptResp.status, 200);
+  const scriptText = await scriptResp.text();
+  assert.match(scriptText, /MT5_AGENT_PAIRING_SECRET/);
+  assert.match(scriptText, /terminal64\.exe/);
+
+  const testMt5Probe = await fetch(`${baseUrl}/api/integrations/test`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ providerId: 'mt5_local_agent' }),
+  });
+  assert.equal(testMt5Probe.status, 200);
+  const probeJson = (await testMt5Probe.json()) as { providerId: string; state: string };
+  assert.equal(probeJson.providerId, 'mt5_local_agent');
+});
+
+test('HTTP API: authenticated outbound Windows MT5 Agent registration, job poll, and verified report dispatch work end-to-end', async () => {
+  const prevSecret = process.env.MT5_AGENT_PAIRING_SECRET;
+  const testSecret = 'qa-pairing-secret-token-2026';
+  process.env.MT5_AGENT_PAIRING_SECRET = testSecret;
+
+  try {
+    const unauthResp = await fetch(`${baseUrl}/api/mt5/agent/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agentId: 'win-qa-1', osPlatform: 'win32', terminalPath: 'C:\\MT5\\terminal64.exe' }),
+    });
+    assert.equal(unauthResp.status, 401);
+
+    const badTokenResp = await fetch(`${baseUrl}/api/mt5/agent/register`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer wrong-token',
+      },
+      body: JSON.stringify({ agentId: 'win-qa-1', osPlatform: 'win32', terminalPath: 'C:\\MT5\\terminal64.exe' }),
+    });
+    assert.equal(badTokenResp.status, 401);
+
+    const regResp = await fetch(`${baseUrl}/api/mt5/agent/register`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${testSecret}`,
+      },
+      body: JSON.stringify({
+        agentId: 'win-qa-1',
+        machineName: 'QA-WIN10-BOX',
+        osPlatform: 'win32',
+        terminalPath: 'C:\\Program Files\\MetaTrader 5\\terminal64.exe',
+      }),
+    });
+    assert.equal(regResp.status, 200);
+
+    const statusResp = await fetch(`${baseUrl}/api/integrations/status`);
+    const statusJson = (await statusResp.json()) as { mt5Pairing: { canExecuteNatively: boolean; pairedAgentId: string } };
+    assert.equal(statusJson.mt5Pairing.canExecuteNatively, true);
+    assert.equal(statusJson.mt5Pairing.pairedAgentId, 'win-qa-1');
+
+    // Launch /api/mt5/execute which will queue job for win-qa-1 and wait for report
+    const execPromise = fetch(`${baseUrl}/api/mt5/execute`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        strategyName: 'QABridgeEA',
+        code: 'void OnTick() {}',
+        setFileText: 'Lot=0.1',
+        config: { symbol: 'EURUSD', timeframe: 'H1' },
+      }),
+    });
+
+    // Poll until job appears
+    let job: { runId: string; mq5Sha256: string } | null = null;
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const pollResp = await fetch(`${baseUrl}/api/mt5/agent/poll?agentId=win-qa-1`, {
+        headers: { Authorization: `Bearer ${testSecret}` },
+      });
+      const pollJson = (await pollResp.json()) as { job: { runId: string; mq5Sha256: string } | null };
+      if (pollJson.job) {
+        job = pollJson.job;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    assert.ok(job?.runId, 'Paired Windows agent must receive queued MT5 job');
+
+    const sampleHtml = `<!DOCTYPE html><html><body><table>
+      <tr><td>Company:</td><td><b>Broker QA Agent</b></td></tr>
+      <tr><td>Total Net Profit:</td><td><b>49.00</b></td></tr>
+      <tr><th colspan="10">Deals</th></tr>
+      <tr><th>Time</th><th>Deal</th><th>Symbol</th><th>Type</th><th>Direction</th><th>Volume</th><th>Price</th><th>Order</th><th>Commission</th><th>Fee</th><th>Swap</th><th>Profit</th><th>Balance</th><th>Comment</th></tr>
+      <tr><td>2026.09.01 10:00:00</td><td>1</td><td>EURUSD</td><td>buy</td><td>in</td><td>0.10</td><td>1.10000</td><td>101</td><td>-0.50</td><td>0.00</td><td>0.00</td><td>0.00</td><td>10000.00</td><td>#101</td></tr>
+      <tr><td>2026.09.01 12:00:00</td><td>2</td><td>EURUSD</td><td>sell</td><td>out</td><td>0.10</td><td>1.10500</td><td>102</td><td>-0.50</td><td>0.00</td><td>0.00</td><td>50.00</td><td>10049.00</td><td>#101</td></tr>
+    </table></body></html>`;
+
+    const submitResp = await fetch(`${baseUrl}/api/mt5/agent/submit-result`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${testSecret}`,
+      },
+      body: JSON.stringify({
+        agentId: 'win-qa-1',
+        runId: job.runId,
+        status: 'executed',
+        compilation: {
+          status: 'compiled',
+          ex5Path: 'QABridgeEA.ex5',
+          ex5Exists: true,
+          mq5Sha256: job.mq5Sha256,
+          ex5Sha256: 'abc123ex5hash',
+          logExcerpt: '0 errors, 0 warnings',
+          errors: 0,
+          warnings: 0,
+        },
+        reportHtml: sampleHtml,
+      }),
+    });
+    assert.equal(submitResp.status, 200);
+
+    const execResp = await execPromise;
+    assert.equal(execResp.status, 200);
+    const execResult = (await execResp.json()) as {
+      status: string;
+      verifiedParity: boolean;
+      brokerServer: string | null;
+      trades: unknown[];
+    };
+    assert.equal(execResult.status, 'executed');
+    assert.equal(execResult.verifiedParity, true);
+    assert.equal(execResult.brokerServer, 'Broker QA Agent');
+    assert.equal(execResult.trades.length, 1);
+  } finally {
+    if (prevSecret === undefined) {
+      delete process.env.MT5_AGENT_PAIRING_SECRET;
+    } else {
+      process.env.MT5_AGENT_PAIRING_SECRET = prevSecret;
+    }
+  }
+});

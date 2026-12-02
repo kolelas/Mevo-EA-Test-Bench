@@ -9,10 +9,13 @@ import {
 import {
   calcATR,
   calcBollingerBands,
+  calcDMI,
   calcEMA,
   calcMACD,
   calcRSI,
   calcSMA,
+  calcStochastic,
+  calcSuperTrend,
   crossover,
   crossunder,
 } from './indicators';
@@ -23,7 +26,15 @@ export interface PineParseResult {
   params: StrategyParam[];
   diagnostics: StrategyDiagnostic[];
   valid: boolean;
-  archetype: 'ema_rsi' | 'bb_reversion' | 'macd_trend' | 'sma_cross' | 'unsupported';
+  archetype:
+    | 'ema_rsi'
+    | 'bb_reversion'
+    | 'macd_trend'
+    | 'sma_cross'
+    | 'supertrend'
+    | 'stoch_reversion'
+    | 'dmi_trend'
+    | 'unsupported';
   compatibility: PineCompatibilityReport;
 }
 
@@ -34,16 +45,6 @@ const UNSUPPORTED_PATTERNS: { regex: RegExp; feature: string; reason: string }[]
     reason: 'Multi-timeframe / cross-symbol data requests are not executed in the single-stream JS runtime.',
   },
   {
-    regex: /\bta\.supertrend\s*\(/,
-    feature: 'ta.supertrend()',
-    reason: 'SuperTrend indicator calculation is not implemented in the supported Pine subset.',
-  },
-  {
-    regex: /\bta\.stoch\s*\(/,
-    feature: 'ta.stoch()',
-    reason: 'Stochastic oscillator is not implemented in the supported Pine subset.',
-  },
-  {
     regex: /\bta\.ichimoku\b|\btenkan\b|\bkijun\b/,
     feature: 'Ichimoku Cloud',
     reason: 'Ichimoku multi-line projections are not implemented in the supported Pine subset.',
@@ -52,11 +53,6 @@ const UNSUPPORTED_PATTERNS: { regex: RegExp; feature: string; reason: string }[]
     regex: /\bta\.vwap\b/,
     feature: 'ta.vwap',
     reason: 'Session VWAP anchored resets are not implemented in the supported Pine subset.',
-  },
-  {
-    regex: /\bta\.dmi\s*\(/,
-    feature: 'ta.dmi()',
-    reason: 'Pine ta.dmi() tuple outputs are not implemented in this runtime.',
   },
   {
     regex: /\b(?:array|matrix|map)\.[a-zA-Z_]\w*\s*\(/,
@@ -107,6 +103,9 @@ export function auditPineCompatibility(code: string): PineCompatibilityReport {
     { regex: /\bta\.atr\s*\(/, label: 'ta.atr' },
     { regex: /\bta\.bb\s*\(/, label: 'ta.bb' },
     { regex: /\bta\.macd\s*\(/, label: 'ta.macd' },
+    { regex: /\bta\.supertrend\s*\(/, label: 'ta.supertrend' },
+    { regex: /\bta\.stoch\s*\(/, label: 'ta.stoch' },
+    { regex: /\bta\.dmi\s*\(/, label: 'ta.dmi' },
     { regex: /\bta\.crossover\s*\(/, label: 'ta.crossover' },
     { regex: /\bta\.crossunder\s*\(/, label: 'ta.crossunder' },
     { regex: /\bstrategy\.entry\s*\(/, label: 'strategy.entry' },
@@ -137,6 +136,9 @@ export function auditPineCompatibility(code: string): PineCompatibilityReport {
   const usesRecognizedTopology =
     /\bta\.bb\s*\(/.test(code) ||
     /\bta\.macd\s*\(/.test(code) ||
+    /\bta\.supertrend\s*\(/.test(code) ||
+    /\bta\.stoch\s*\(/.test(code) ||
+    /\bta\.dmi\s*\(/.test(code) ||
     /\bta\.ema\s*\(/.test(code) ||
     /\bta\.sma\s*\(/.test(code);
 
@@ -145,7 +147,7 @@ export function auditPineCompatibility(code: string): PineCompatibilityReport {
       line: 1,
       feature: 'Custom non-standard entry topology',
       reason:
-        'Strategy does not match the deterministic Pine subset (EMA/SMA crossover, Bollinger Reversion, or MACD Trend). Silent fallback to EMA is disabled for integrity.',
+        'Strategy does not match the deterministic Pine subset (EMA/SMA, Bollinger, MACD, SuperTrend, Stochastic, or DMI). Silent fallback to EMA is disabled for integrity.',
     });
   }
 
@@ -316,7 +318,13 @@ export function parsePineScript(code: string): PineParseResult {
 
   let archetype: PineParseResult['archetype'] = 'unsupported';
   if (compatibility.supported) {
-    if (code.includes('ta.bb(')) {
+    if (/\bta\.supertrend\s*\(/.test(code)) {
+      archetype = 'supertrend';
+    } else if (/\bta\.stoch\s*\(/.test(code)) {
+      archetype = 'stoch_reversion';
+    } else if (/\bta\.dmi\s*\(/.test(code)) {
+      archetype = 'dmi_trend';
+    } else if (code.includes('ta.bb(')) {
       archetype = 'bb_reversion';
     } else if (code.includes('ta.macd(')) {
       archetype = 'macd_trend';
@@ -500,6 +508,80 @@ export function evaluatePineStrategyBars(
         slPrices[i] = closes[i] - a * slAtrMult;
         tpPrices[i] = closes[i] + a * tpAtrMult;
       } else if (allowShort && crossunder(macd.macd, macd.signal, i) && closes[i] < tEma) {
+        signals[i] = 'short';
+        slPrices[i] = closes[i] + a * slAtrMult;
+        tpPrices[i] = closes[i] - a * tpAtrMult;
+      }
+    }
+  } else if (parsed.archetype === 'supertrend') {
+    const stPeriod = Math.max(2, Math.round(numMatch(['atrPeriod', 'stLen'], [/atr|period|len/i], 10)));
+    const stFactor = Math.max(0.5, numMatch(['factor', 'stMult'], [/mult|factor|coeff/i], 3.0));
+    const st = calcSuperTrend(highs, lows, closes, stPeriod, stFactor);
+    indicators.push({
+      id: 'supertrend',
+      label: `SuperTrend (${stPeriod}, ${stFactor})`,
+      pane: 'overlay',
+      color: '#10B981',
+      values: st.supertrend,
+    });
+    for (let i = 1; i < n; i++) {
+      const prevDir = st.direction[i - 1];
+      const curDir = st.direction[i];
+      const a = atr[i] ?? closes[i] * 0.005;
+      if (prevDir === null || curDir === null) continue;
+      if (prevDir === -1 && curDir === 1) {
+        signals[i] = 'long';
+        slPrices[i] = Math.min(closes[i] - a * slAtrMult, st.supertrend[i] ?? closes[i] - a);
+        tpPrices[i] = closes[i] + a * tpAtrMult;
+      } else if (allowShort && prevDir === 1 && curDir === -1) {
+        signals[i] = 'short';
+        slPrices[i] = Math.max(closes[i] + a * slAtrMult, st.supertrend[i] ?? closes[i] + a);
+        tpPrices[i] = closes[i] - a * tpAtrMult;
+      }
+    }
+  } else if (parsed.archetype === 'stoch_reversion') {
+    const kLen = Math.max(3, Math.round(numMatch(['kLen', 'stochLen'], [/k.*len|stoch|period|len/i], 14)));
+    const dLen = Math.max(2, Math.round(numMatch(['dLen'], [/d.*len|sig|smooth/i], 3)));
+    const oversold = numMatch(['oversold'], [/oversold|low|min/i], 20);
+    const overbought = numMatch(['overbought'], [/overbought|high|max/i], 80);
+    const stoch = calcStochastic(highs, lows, closes, kLen, dLen, 3);
+    indicators.push(
+      { id: 'stoch_k', label: `Stoch %K (${kLen})`, pane: 'oscillator', color: '#38BDF8', values: stoch.k },
+      { id: 'stoch_d', label: `Stoch %D (${dLen})`, pane: 'oscillator', color: '#F59E0B', values: stoch.d }
+    );
+    for (let i = 1; i < n; i++) {
+      const kVal = stoch.k[i];
+      const a = atr[i] ?? closes[i] * 0.005;
+      if (kVal === null) continue;
+      if (crossover(stoch.k, stoch.d, i) && kVal <= oversold) {
+        signals[i] = 'long';
+        slPrices[i] = closes[i] - a * slAtrMult;
+        tpPrices[i] = closes[i] + a * tpAtrMult;
+      } else if (allowShort && crossunder(stoch.k, stoch.d, i) && kVal >= overbought) {
+        signals[i] = 'short';
+        slPrices[i] = closes[i] + a * slAtrMult;
+        tpPrices[i] = closes[i] - a * tpAtrMult;
+      }
+    }
+  } else if (parsed.archetype === 'dmi_trend') {
+    const diLen = Math.max(2, Math.round(numMatch(['diLen', 'dmiLen'], [/di.*len|dmi|len/i], 14)));
+    const adxLen = Math.max(2, Math.round(numMatch(['adxLen', 'adxSmooth'], [/adx|smooth/i], 14)));
+    const adxMin = numMatch(['adxThreshold', 'adxMin'], [/thresh|min/i], 20);
+    const dmi = calcDMI(highs, lows, closes, diLen, adxLen);
+    indicators.push(
+      { id: 'dmi_plus', label: `+DI (${diLen})`, pane: 'oscillator', color: '#10B981', values: dmi.plusDi },
+      { id: 'dmi_minus', label: `-DI (${diLen})`, pane: 'oscillator', color: '#F43F5E', values: dmi.minusDi },
+      { id: 'dmi_adx', label: `ADX (${adxLen})`, pane: 'oscillator', color: '#F59E0B', values: dmi.adx }
+    );
+    for (let i = 1; i < n; i++) {
+      const adxVal = dmi.adx[i];
+      const a = atr[i] ?? closes[i] * 0.005;
+      if (adxVal === null) continue;
+      if (crossover(dmi.plusDi, dmi.minusDi, i) && adxVal >= adxMin) {
+        signals[i] = 'long';
+        slPrices[i] = closes[i] - a * slAtrMult;
+        tpPrices[i] = closes[i] + a * tpAtrMult;
+      } else if (allowShort && crossover(dmi.minusDi, dmi.plusDi, i) && adxVal >= adxMin) {
         signals[i] = 'short';
         slPrices[i] = closes[i] + a * slAtrMult;
         tpPrices[i] = closes[i] - a * tpAtrMult;

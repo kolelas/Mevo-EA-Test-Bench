@@ -23,6 +23,7 @@ interface StrategyLabViewProps {
   onImportStrategyFile: (fileName: string, code: string) => StrategyDefinition;
   onLoadTemplate: (templateId: string) => void;
   onLoadAndRunInWorkspace: (updatedStrategy?: StrategyDefinition) => void;
+  onImportMt5Report?: (html: string) => Promise<{ ok: boolean; message: string }>;
 }
 
 export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
@@ -33,6 +34,7 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
   onImportStrategyFile,
   onLoadTemplate,
   onLoadAndRunInWorkspace,
+  onImportMt5Report,
 }) => {
   const [codeDraft, setCodeDraft] = useState<string>(activeStrategy.code);
   const [mt5ReportMsg, setMt5ReportMsg] = useState<string | null>(null);
@@ -149,17 +151,22 @@ void OnTick() { }`;
     if (!file) return;
     const html = await file.text();
     try {
-      const resp = await fetch('/api/mt5/parse-report', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ html }),
-      });
-      const data = await resp.json();
-      setMt5ReportMsg(
-        `Parsed MT5 HTML Report (${file.name}): ${data.trades?.length || 0} deal pairs extracted, ${
-          Object.keys(data.summary || {}).length
-        } summary fields.`
-      );
+      if (onImportMt5Report) {
+        const res = await onImportMt5Report(html);
+        setMt5ReportMsg(`${file.name}: ${res.message}`);
+      } else {
+        const resp = await fetch('/api/mt5/parse-report', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ html }),
+        });
+        const data = await resp.json();
+        setMt5ReportMsg(
+          `Parsed MT5 HTML Report (${file.name}): ${data.trades?.length || 0} deal pairs extracted, ${
+            Object.keys(data.summary || {}).length
+          } summary fields.`
+        );
+      }
     } catch {
       setMt5ReportMsg('Failed to parse MT5 HTML report.');
     }

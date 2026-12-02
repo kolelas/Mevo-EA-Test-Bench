@@ -120,10 +120,35 @@ export function buildNotConnectedMt5PairingStatus(params: {
     canExecuteNatively: false,
     statusBanner: MT5_NATIVE_NOT_CONNECTED_BANNER,
     detailReason: isCloudHosted
-      ? 'Hosted application cannot access a local Windows MetaTrader 5 installation directly. Pair an outbound-connecting Windows MT5 Agent in a future phase, import an exported MT5 HTML report, or explicitly opt into TypeScript Research Approximation.'
+      ? 'Hosted application cannot access a local Windows MetaTrader 5 installation directly. Pair an outbound-connecting Windows MT5 Agent using MT5_AGENT_PAIRING_SECRET, import an exported MT5 HTML report, or explicitly opt into TypeScript Research Approximation.'
       : params.localPathConfigured
         ? 'Local Windows host configured, awaiting active MT5 terminal worker.'
         : 'Windows MT5 terminal64.exe is not installed or paired.',
+  };
+}
+
+export function buildConnectedMt5PairingStatus(params: {
+  platform: string;
+  agentId: string;
+  machineName: string;
+  lastHeartbeatUtc: string;
+  isLocalWindows?: boolean;
+}): Mt5PairingStatus {
+  const isCloudHosted = params.platform !== 'win32';
+  return {
+    protocolVersion: MT5_BRIDGE_PROTOCOL_VERSION,
+    connectionState: 'CONNECTED',
+    hostedEnvironment: isCloudHosted
+      ? `${params.platform} (cloud host + paired Windows MT5 agent)`
+      : `${params.platform} (local Windows host)`,
+    isCloudHosted,
+    pairedAgentId: params.agentId,
+    lastHeartbeatUtc: params.lastHeartbeatUtc,
+    canExecuteNatively: true,
+    statusBanner: `MT5 Native Execution: CONNECTED (${params.machineName})`,
+    detailReason: params.isLocalWindows
+      ? `Local Windows MetaTrader 5 worker (${params.machineName}) is active.`
+      : `Outbound Windows MT5 Agent "${params.machineName}" (${params.agentId}) is paired and online (last heartbeat ${params.lastHeartbeatUtc}).`,
   };
 }
 

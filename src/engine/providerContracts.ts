@@ -61,6 +61,14 @@ export interface IntegrationSystemStatus {
   providers: ExternalProviderStatus[];
 }
 
+export interface PairedMt5AgentMetadata {
+  agentId: string;
+  machineName: string;
+  lastHeartbeatUtc: string;
+  terminalBuild: string | null;
+  brokerServer: string | null;
+}
+
 export function buildServerIntegrationsStatus(params: {
   platform: string;
   openAiConfigured: boolean;
@@ -68,6 +76,8 @@ export function buildServerIntegrationsStatus(params: {
   openAiDailyCap: number;
   geminiConfigured: boolean;
   mt5AgentConnected: boolean;
+  pairingSecretConfigured?: boolean;
+  pairedAgent?: PairedMt5AgentMetadata | null;
 }): IntegrationSystemStatus {
   const environment: IntegrationSystemStatus['environment'] =
     params.platform === 'win32' ? 'local_windows' : 'cloud_hosted_linux';
@@ -78,14 +88,18 @@ export function buildServerIntegrationsStatus(params: {
       label: 'Local Windows MT5 Agent',
       category: 'execution',
       state: params.mt5AgentConnected ? 'READY' : 'NOT_CONNECTED',
-      configuredServerSecret: false,
+      configuredServerSecret: Boolean(params.pairingSecretConfigured),
       requiresLocalAgent: true,
       endpointOrProtocol: 'MT5 Bridge Contract v1.0.0 (Outbound Pairing)',
       capabilities: ['metaeditor_compile', 'terminal64_strategy_tester', 'report_reconciliation'],
-      policy: { timeoutMs: 60_000, maxRetries: 0, backoffMs: 0 },
+      policy: { timeoutMs: 90_000, maxRetries: 0, backoffMs: 0 },
       statusNote: params.mt5AgentConnected
-        ? 'Paired Windows MT5 agent online.'
-        : 'MT5 Native Execution: NOT CONNECTED — Local Agent Required. Hosted cloud app cannot launch Windows terminal64.exe directly.',
+        ? params.pairedAgent
+          ? `Paired Windows MT5 agent online (${params.pairedAgent.machineName}${params.pairedAgent.brokerServer ? ` · ${params.pairedAgent.brokerServer}` : ''}).`
+          : 'Local Windows MetaTrader 5 terminal detected.'
+        : params.pairingSecretConfigured
+          ? 'MT5_AGENT_PAIRING_SECRET is configured. Waiting for outbound Windows agent heartbeat from terminal PC.'
+          : 'MT5 Native Execution: NOT CONNECTED — Local Agent Required. Set MT5_AGENT_PAIRING_SECRET and run the Windows companion agent.',
     },
     {
       id: 'openai_supervisor',

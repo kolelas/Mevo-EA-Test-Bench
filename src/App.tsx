@@ -226,17 +226,98 @@ export default function App() {
     [config, activeStrategy, datasets, activeDataset, customTicksMap]
   );
 
-  // Bootstrap initial ledger strictly for the active EA
+  // Bootstrap active strategy, custom market datasets, optimisation summaries, and backtest ledger
   useEffect(() => {
     let cancelled = false;
     (async () => {
+      let resolvedEa = initialEa;
+      try {
+        const stratResp = await fetch('/api/strategies');
+        if (stratResp.ok) {
+          const stratData = (await stratResp.json()) as {
+            activeStrategyId?: string | null;
+            items?: StrategyDefinition[];
+          };
+          if (!cancelled && Array.isArray(stratData.items) && stratData.items.length > 0) {
+            const match =
+              (stratData.activeStrategyId &&
+                stratData.items.find((s) => s.id === stratData.activeStrategyId)) ||
+              stratData.items[0];
+            if (match && match.code) {
+              resolvedEa = match;
+              const isPreset = PRESET_STRATEGIES.some((p) => p.id === match.id);
+              setActiveStrategy(match);
+              setImportedMode(!isPreset);
+              setConfig((prev) => ({
+                ...prev,
+                strategyId: match.id,
+                strategyName: match.name,
+                engine: match.engine,
+                params: sanitizeParamsToStrategy(
+                  match,
+                  Object.fromEntries((match.params || []).map((p) => [p.key, p.value]))
+                ),
+              }));
+            }
+          }
+        }
+      } catch {
+        // Ignore non-fatal strategy hydration failure
+      }
+
+      try {
+        const dsResp = await fetch('/api/market/datasets');
+        if (dsResp.ok) {
+          const dsData = (await dsResp.json()) as {
+            items?: { dataset: DatasetInfo; ticks: TickRecord[] }[];
+          };
+          if (!cancelled && Array.isArray(dsData.items) && dsData.items.length > 0) {
+            const nextTickMap: Record<string, TickRecord[]> = {};
+            const restoredBySymbol = new Map<string, DatasetInfo>();
+            for (const entry of dsData.items) {
+              if (entry?.dataset?.symbol) {
+                restoredBySymbol.set(entry.dataset.symbol, entry.dataset);
+                if (Array.isArray(entry.ticks) && entry.ticks.length > 0) {
+                  nextTickMap[entry.dataset.symbol] = entry.ticks;
+                }
+              }
+            }
+            if (Object.keys(nextTickMap).length > 0) {
+              setCustomTicksMap((prev) => ({ ...prev, ...nextTickMap }));
+            }
+            if (restoredBySymbol.size > 0) {
+              setDatasets((prev) =>
+                prev.map((d) => restoredBySymbol.get(d.symbol) ?? d)
+              );
+            }
+          }
+        }
+      } catch {
+        // Ignore non-fatal dataset hydration failure
+      }
+
+      try {
+        const optResp = await fetch('/api/optimisations');
+        if (optResp.ok) {
+          const optData = (await optResp.json()) as {
+            byStrategy?: Record<string, OptimisationSearchSummary>;
+          };
+          const savedOpt = optData?.byStrategy?.[resolvedEa.id];
+          if (!cancelled && savedOpt) {
+            setOptimisationSummary(savedOpt);
+          }
+        }
+      } catch {
+        // Ignore non-fatal optimisation hydration failure
+      }
+
       try {
         const resp = await fetch('/api/backtests');
         if (resp.ok) {
           const data = await resp.json();
           if (!cancelled && Array.isArray(data.items)) {
             const matching = (data.items as BacktestResult[]).filter(
-              (item) => item.config?.strategyId === initialEa.id
+              (item) => item.config?.strategyId === resolvedEa.id
             );
             if (matching.length > 0) {
               setRecentResults(matching);
@@ -254,10 +335,10 @@ export default function App() {
           '2026-09-01',
           '2026-10-10'
         );
-        const initialRes = runBacktest(initialEa, defaultDataset, initialTicks, {
-          strategyId: initialEa.id,
-          strategyName: initialEa.name,
-          engine: initialEa.engine,
+        const initialRes = runBacktest(resolvedEa, defaultDataset, initialTicks, {
+          strategyId: resolvedEa.id,
+          strategyName: resolvedEa.name,
+          engine: resolvedEa.engine,
           symbol: defaultDataset.symbol,
           provider: defaultDataset.provider,
           timeframe: 'H1',
@@ -270,7 +351,7 @@ export default function App() {
           slippagePips: 0.2,
           simulationMode: 'precision_tick',
           modellingMode: 'real_ticks',
-          params: buildDefaultParamsRecord(initialEa),
+          params: buildDefaultParamsRecord(resolvedEa),
         });
         setActiveResult(initialRes);
         setRecentResults([initialRes]);
@@ -314,6 +395,14 @@ export default function App() {
     }));
   };
 
+  const persistStrategy = useCallback((strat: StrategyDefinition) => {
+    fetch('/api/strategies', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ strategy: strat, setActive: true }),
+    }).catch(() => {});
+  }, []);
+
   const activateSingleStrategy = useCallback(
     (nextStrategy: StrategyDefinition, isImported: boolean, navigateTo?: AppSection) => {
       const cleanStrat = resetStrategyParamsToDefaults(nextStrategy);
@@ -324,6 +413,7 @@ export default function App() {
       setRecentResults([]);
       setOptimisationSummary(null);
       setOptimisationAutoRunToken(0);
+      persistStrategy(cleanStrat);
       fetch('/api/backtests', {
         method: 'DELETE',
         headers: { 'X-Confirm-Destructive': 'true' },
@@ -342,7 +432,7 @@ export default function App() {
       }
       return cleanStrat;
     },
-    []
+    [persistStrategy]
   );
 
   const handleImportStrategyFile = useCallback(
@@ -373,9 +463,19 @@ export default function App() {
   const handleSyncLiveMarket = async (
     symbol: string
   ): Promise<{ ok: boolean; message: string }> => {
+    const tfToBinance: Record<string, string> = {
+      M1: '1m',
+      M5: '5m',
+      M15: '15m',
+      M30: '30m',
+      H1: '1h',
+      H4: '4h',
+      D1: '1d',
+    };
+    const interval = tfToBinance[config.timeframe] || '1h';
     try {
       const resp = await fetch(
-        `/api/market/live-klines?symbol=${encodeURIComponent(symbol)}&interval=1h&limit=300`
+        `/api/market/live-klines?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(interval)}&limit=500`
       );
       const data = await resp.json();
       if (!resp.ok || !data.live || !Array.isArray(data.ticks)) {
@@ -388,49 +488,61 @@ export default function App() {
       }
 
       setCustomTicksMap((prev) => ({ ...prev, [symbol]: data.ticks }));
+      let persistedDataset: DatasetInfo | null = null;
       setDatasets((prev) =>
-        prev.map((d) =>
-          d.symbol === symbol
-            ? {
-                ...d,
-                provider: data.provider,
-                provenanceType: data.provenanceType || 'downloaded',
-                isSynthetic: Boolean(data.isSynthetic),
-                isIncomplete: data.isIncomplete ?? true,
-                tickCount: data.tickCount,
-                qualityScore: data.validation?.qualityScore ?? 100,
-                gapsDetected: data.validation?.gapsDetected ?? 0,
-                duplicatesRemoved: data.validation?.duplicatesRemoved ?? 0,
-                missingPeriods: data.validation?.missingPeriods ?? [],
-                dataQualityReport:
-                  data.validation && typeof data.validation.recordsReceived === 'number'
-                    ? {
-                        datasetSource: data.provider,
-                        recordsReceived: data.validation.recordsReceived,
-                        recordsAccepted: data.validation.recordsAccepted,
-                        recordsRejected: data.validation.recordsRejected,
-                        recordsNormalized: data.validation.recordsNormalized,
-                        headerSkipped: false,
-                        rejectionReasons: data.validation.rejectionReasons || {
-                          malformedRow: 0,
-                          invalidTimestamp: 0,
-                          invalidQuote: 0,
-                          crossedSpread: 0,
-                          duplicate: data.validation.duplicatesRemoved ?? 0,
-                        },
-                        validationWarnings: data.validation.validationWarnings || [],
-                        fingerprint: data.validation.fingerprint || 'LIVE',
-                        validatedAtUtc: data.validation.validatedAtUtc || new Date().toISOString(),
-                      }
-                    : undefined,
-                spreadMinPips: data.validation?.spreadMinPips,
-                spreadMaxPips: data.validation?.spreadMaxPips,
-                avgSpreadPips: data.validation?.avgSpreadPips ?? d.avgSpreadPips,
-                isLiveSynced: true,
-              }
-            : d
-        )
+        prev.map((d) => {
+          if (d.symbol !== symbol) return d;
+          const updated: DatasetInfo = {
+            ...d,
+            provider: data.provider,
+            provenanceType: data.provenanceType || 'downloaded',
+            isSynthetic: Boolean(data.isSynthetic),
+            isIncomplete: data.isIncomplete ?? true,
+            tickCount: data.tickCount,
+            qualityScore: data.validation?.qualityScore ?? 100,
+            gapsDetected: data.validation?.gapsDetected ?? 0,
+            duplicatesRemoved: data.validation?.duplicatesRemoved ?? 0,
+            missingPeriods: data.validation?.missingPeriods ?? [],
+            dataQualityReport:
+              data.validation && typeof data.validation.recordsReceived === 'number'
+                ? {
+                    datasetSource: data.provider,
+                    recordsReceived: data.validation.recordsReceived,
+                    recordsAccepted: data.validation.recordsAccepted,
+                    recordsRejected: data.validation.recordsRejected,
+                    recordsNormalized: data.validation.recordsNormalized,
+                    headerSkipped: false,
+                    rejectionReasons: data.validation.rejectionReasons || {
+                      malformedRow: 0,
+                      invalidTimestamp: 0,
+                      invalidQuote: 0,
+                      crossedSpread: 0,
+                      duplicate: data.validation.duplicatesRemoved ?? 0,
+                    },
+                    validationWarnings: data.validation.validationWarnings || [],
+                    fingerprint: data.validation.fingerprint || 'LIVE',
+                    validatedAtUtc: data.validation.validatedAtUtc || new Date().toISOString(),
+                  }
+                : undefined,
+            spreadMinPips: data.validation?.spreadMinPips,
+            spreadMaxPips: data.validation?.spreadMaxPips,
+            avgSpreadPips: data.validation?.avgSpreadPips ?? d.avgSpreadPips,
+            isLiveSynced: true,
+          };
+          persistedDataset = updated;
+          return updated;
+        })
       );
+      if (persistedDataset) {
+        fetch('/api/market/datasets', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            dataset: persistedDataset,
+            ticks: (data.ticks as TickRecord[]).slice(-5000),
+          }),
+        }).catch(() => {});
+      }
       if (config.symbol === symbol) {
         setConfig((prev) => ({
           ...prev,
@@ -440,7 +552,7 @@ export default function App() {
       }
       return {
         ok: true,
-        message: `Synced ${data.barCount} public Binance Spot OHLC bars (${data.tickCount} OHLC-derived replay points — NOT authentic tick-level history) from ${data.provider}. Marked incomplete partial sample.`,
+        message: `Synced ${data.barCount} public Binance Spot ${interval} bars (${data.tickCount} OHLC-derived replay points — NOT authentic tick-level history) from ${data.provider}. Marked incomplete partial sample.`,
       };
     } catch {
       return {
@@ -535,6 +647,7 @@ export default function App() {
     provider: string
   ) => {
     setCustomTicksMap((prev) => ({ ...prev, [symbol]: summary.ticks }));
+    let persistedDataset: DatasetInfo | null = null;
     setDatasets((prev) =>
       prev.map((d) => {
         if (d.symbol !== symbol) return d;
@@ -542,7 +655,7 @@ export default function App() {
         const avgSpreadPips = Number((summary.spreadAvgPrice / pip).toFixed(2));
         const spreadMinPips = Number((summary.spreadMinPrice / pip).toFixed(2));
         const spreadMaxPips = Number((summary.spreadMaxPrice / pip).toFixed(2));
-        return {
+        const updated: DatasetInfo = {
           ...d,
           provider,
           provenanceType: 'uploaded',
@@ -564,8 +677,20 @@ export default function App() {
             ? new Date(summary.lastTimestampUtc).toISOString().slice(0, 10)
             : d.dateTo,
         };
+        persistedDataset = updated;
+        return updated;
       })
     );
+    if (persistedDataset) {
+      fetch('/api/market/datasets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          dataset: persistedDataset,
+          ticks: summary.ticks.slice(0, 5000),
+        }),
+      }).catch(() => {});
+    }
     if (config.symbol === symbol) {
       setConfig((prev) => ({ ...prev, provider }));
     }
@@ -665,6 +790,7 @@ export default function App() {
               config={config}
               onUpdateStrategy={(updated) => {
                 setActiveStrategy(updated);
+                persistStrategy(updated);
                 setConfig((prev) => ({
                   ...prev,
                   strategyId: updated.id,
@@ -679,9 +805,11 @@ export default function App() {
               onReplaceWithNewStrategy={(created) => activateSingleStrategy(created, true)}
               onImportStrategyFile={(name, code) => handleImportStrategyFile(name, code)}
               onLoadTemplate={(templateId) => handleLoadTemplateStrategy(templateId)}
+              onImportMt5Report={handleImportMt5Report}
               onLoadAndRunInWorkspace={(updatedStrat) => {
                 const target = updatedStrat || activeStrategy;
                 setActiveStrategy(target);
+                persistStrategy(target);
                 const nextCfg: BacktestConfig = {
                   ...config,
                   strategyId: target.id,
@@ -747,7 +875,20 @@ export default function App() {
               config={config}
               savedSummary={optimisationSummary}
               autoRunTrigger={optimisationAutoRunToken}
-              onOptimisationComplete={setOptimisationSummary}
+              onOptimisationComplete={(optRes) => {
+                setOptimisationSummary(optRes);
+                fetch('/api/optimisations', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    strategyId: activeStrategy.id,
+                    summary: {
+                      ...optRes,
+                      runs: optRes.runs.slice(0, 150),
+                    },
+                  }),
+                }).catch(() => {});
+              }}
               onUpdateConfig={handleUpdateConfig}
               onApplyParamsToWorkspace={(params, periodOverride) => {
                 const ds = periodOverride

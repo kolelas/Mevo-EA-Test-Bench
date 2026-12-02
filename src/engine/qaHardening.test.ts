@@ -3,9 +3,12 @@ import assert from 'node:assert/strict';
 import {
   calcATR,
   calcBollingerBands,
+  calcDMI,
   calcEMA,
   calcRSI,
   calcSMA,
+  calcStochastic,
+  calcSuperTrend,
 } from './indicators';
 import {
   buildDataQualitySummary,
@@ -20,9 +23,10 @@ import {
   runBacktest,
 } from './backtestEngine';
 import { createIndicatorCache, evaluateMql5StrategyBars } from './mt5Bridge';
+import { auditPineCompatibility, evaluatePineStrategyBars, parsePineScript } from './pineRuntime';
 import { buildFullMt5ReportFromBacktest } from './mt5ReportSummary';
 import { PRESET_DATASETS, PRESET_STRATEGIES } from './presets';
-import { buildDefaultParamsRecord } from './strategyImport';
+import { buildDefaultParamsRecord, parseImportedStrategyFile } from './strategyImport';
 import { BacktestConfig, BacktestResult, EquityPoint, TradeRecord } from '../types/quant';
 
 function makeTrade(overrides: Partial<TradeRecord> = {}): TradeRecord {
@@ -392,4 +396,78 @@ test('Export hardening: exportReportCsv neutralizes formula prefixes & exportRep
   assert.ok(!html.includes('<svg onload=alert(1)>'), 'Raw <svg> tag must be escaped');
   assert.ok(!html.includes('<img src=x onerror=alert(2)>'), 'Raw <img> tag must be escaped');
   assert.ok(html.includes('&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;'));
+});
+
+test('Pine subset supports SuperTrend, Stochastic, and DMI indicators with deterministic causal evaluation', () => {
+  const n = 80;
+  const highs: number[] = [];
+  const lows: number[] = [];
+  const closes: number[] = [];
+  for (let i = 0; i < n; i++) {
+    const wave = Math.sin(i * 0.35) * 0.015 + (i > 40 ? (i - 40) * 0.0008 : -(i * 0.0004));
+    const c = 1.1 + wave;
+    highs.push(c + 0.0025);
+    lows.push(c - 0.0025);
+    closes.push(c);
+  }
+
+  const st = calcSuperTrend(highs, lows, closes, 10, 2.5);
+  assert.equal(st.supertrend.length, n);
+  assert.ok(st.direction.slice(15).every((d) => d === 1 || d === -1));
+
+  const stoch = calcStochastic(highs, lows, closes, 14, 3, 3);
+  assert.ok(stoch.k.slice(20).every((v) => v !== null && v >= 0 && v <= 100));
+  assert.ok(stoch.d.slice(25).every((v) => v !== null && v >= 0 && v <= 100));
+
+  const dmi = calcDMI(highs, lows, closes, 14, 14);
+  assert.ok(dmi.adx.slice(35).every((v) => v !== null && v >= 0 && v <= 100));
+
+  const stCode = `//@version=5
+strategy("SuperTrend Strategy", overlay=true)
+atrPeriod = input.int(10, "ATR Period")
+factor = input.float(2.5, "Factor")
+[supertrend, direction] = ta.supertrend(factor, atrPeriod)
+if ta.crossover(close, supertrend)
+    strategy.entry("Long", strategy.long)
+`;
+  const stochCode = `//@version=5
+strategy("Stochastic Reversion", overlay=false)
+kLen = input.int(14, "K Len")
+dLen = input.int(3, "D Len")
+oversold = input.int(30, "Oversold")
+overbought = input.int(70, "Overbought")
+k = ta.stoch(close, high, low, kLen)
+if k < oversold
+    strategy.entry("Long", strategy.long)
+`;
+  const dmiCode = `//@version=5
+strategy("DMI Trend", overlay=false)
+diLen = input.int(14, "DI Length")
+adxLen = input.int(14, "ADX Smoothing")
+[plus, minus, adx] = ta.dmi(diLen, adxLen)
+if ta.crossover(plus, minus)
+    strategy.entry("Long", strategy.long)
+`;
+
+  const bars = closes.map((c, i) => ({
+    open: c,
+    high: highs[i],
+    low: lows[i],
+    close: c,
+  }));
+
+  for (const [label, code, expectedArch] of [
+    ['SuperTrend.pine', stCode, 'supertrend'],
+    ['Stochastic.pine', stochCode, 'stoch_reversion'],
+    ['DMI.pine', dmiCode, 'dmi_trend'],
+  ] as const) {
+    const audit = auditPineCompatibility(code);
+    assert.equal(audit.supported, true, `${label} should be supported`);
+    const parsed = parsePineScript(code);
+    assert.equal(parsed.archetype, expectedArch);
+    const strat = parseImportedStrategyFile(label, code);
+    const evaluated = evaluatePineStrategyBars(strat.code, bars, buildDefaultParamsRecord(strat));
+    assert.equal(evaluated.supported, true);
+    assert.ok(evaluated.indicators.length >= 1);
+  }
 });

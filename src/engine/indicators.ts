@@ -269,3 +269,218 @@ export function crossunder(
   }
   return prevA >= prevB && curA < curB;
 }
+
+export function calcStochastic(
+  highs: number[],
+  lows: number[],
+  closes: number[],
+  kPeriod = 14,
+  dPeriod = 3,
+  smoothK = 1
+): {
+  k: (number | null)[];
+  d: (number | null)[];
+} {
+  const len = Math.min(highs.length, lows.length, closes.length);
+  const kp = Math.max(1, Math.floor(kPeriod));
+  const dp = Math.max(1, Math.floor(dPeriod));
+  const sk = Math.max(1, Math.floor(smoothK));
+  const rawK: (number | null)[] = new Array(len).fill(null);
+
+  for (let i = kp - 1; i < len; i++) {
+    let hi = -Infinity;
+    let lo = Infinity;
+    let valid = Number.isFinite(closes[i]);
+    for (let j = i - kp + 1; j <= i; j++) {
+      if (!Number.isFinite(highs[j]) || !Number.isFinite(lows[j])) {
+        valid = false;
+        break;
+      }
+      if (highs[j] > hi) hi = highs[j];
+      if (lows[j] < lo) lo = lows[j];
+    }
+    if (!valid) continue;
+    const range = hi - lo;
+    rawK[i] = range > 0 ? Math.max(0, Math.min(100, ((closes[i] - lo) / range) * 100)) : 50;
+  }
+
+  const smoothSeries = (input: (number | null)[], p: number): (number | null)[] => {
+    if (p <= 1) return input.slice();
+    const res: (number | null)[] = new Array(input.length).fill(null);
+    for (let i = p - 1; i < input.length; i++) {
+      let sum = 0;
+      let ok = true;
+      for (let j = i - p + 1; j <= i; j++) {
+        const v = input[j];
+        if (v === null) {
+          ok = false;
+          break;
+        }
+        sum += v;
+      }
+      if (ok) res[i] = sum / p;
+    }
+    return res;
+  };
+
+  const k = smoothSeries(rawK, sk);
+  const d = smoothSeries(k, dp);
+  return { k, d };
+}
+
+export function calcSuperTrend(
+  highs: number[],
+  lows: number[],
+  closes: number[],
+  period = 10,
+  multiplier = 3.0
+): {
+  supertrend: (number | null)[];
+  direction: (1 | -1 | null)[];
+} {
+  const len = Math.min(highs.length, lows.length, closes.length);
+  const supertrend: (number | null)[] = new Array(len).fill(null);
+  const direction: (1 | -1 | null)[] = new Array(len).fill(null);
+  const atr = calcATR(highs, lows, closes, Math.max(2, Math.floor(period)));
+  const mult = Math.max(0.2, Number.isFinite(multiplier) ? multiplier : 3.0);
+
+  let prevUpperBand = NaN;
+  let prevLowerBand = NaN;
+  let prevDir: 1 | -1 | null = null;
+
+  for (let i = 0; i < len; i++) {
+    const a = atr[i];
+    if (
+      a === null ||
+      !Number.isFinite(highs[i]) ||
+      !Number.isFinite(lows[i]) ||
+      !Number.isFinite(closes[i])
+    ) {
+      continue;
+    }
+    const hl2 = (highs[i] + lows[i]) / 2;
+    const basicUpper = hl2 + mult * a;
+    const basicLower = hl2 - mult * a;
+    const prevClose = i > 0 && Number.isFinite(closes[i - 1]) ? closes[i - 1] : closes[i];
+
+    const upperBand =
+      Number.isFinite(prevUpperBand) && (basicUpper < prevUpperBand || prevClose > prevUpperBand)
+        ? basicUpper
+        : Number.isFinite(prevUpperBand)
+          ? prevUpperBand
+          : basicUpper;
+
+    const lowerBand =
+      Number.isFinite(prevLowerBand) && (basicLower > prevLowerBand || prevClose < prevLowerBand)
+        ? basicLower
+        : Number.isFinite(prevLowerBand)
+          ? prevLowerBand
+          : basicLower;
+
+    let dir: 1 | -1;
+    if (prevDir === null) {
+      dir = closes[i] >= upperBand ? 1 : -1;
+    } else if (prevDir === -1 && closes[i] > upperBand) {
+      dir = 1;
+    } else if (prevDir === 1 && closes[i] < lowerBand) {
+      dir = -1;
+    } else {
+      dir = prevDir;
+    }
+
+    supertrend[i] = dir === 1 ? lowerBand : upperBand;
+    direction[i] = dir;
+    prevUpperBand = upperBand;
+    prevLowerBand = lowerBand;
+    prevDir = dir;
+  }
+
+  return { supertrend, direction };
+}
+
+export function calcDMI(
+  highs: number[],
+  lows: number[],
+  closes: number[],
+  diLength = 14,
+  adxSmoothing = 14
+): {
+  plusDi: (number | null)[];
+  minusDi: (number | null)[];
+  adx: (number | null)[];
+} {
+  const len = Math.min(highs.length, lows.length, closes.length);
+  const p = Math.max(2, Math.floor(diLength));
+  const sp = Math.max(2, Math.floor(adxSmoothing));
+  const plusDi: (number | null)[] = new Array(len).fill(null);
+  const minusDi: (number | null)[] = new Array(len).fill(null);
+  const adx: (number | null)[] = new Array(len).fill(null);
+
+  if (len <= p + sp) return { plusDi, minusDi, adx };
+
+  const tr: number[] = new Array(len).fill(0);
+  const dmPlus: number[] = new Array(len).fill(0);
+  const dmMinus: number[] = new Array(len).fill(0);
+
+  for (let i = 1; i < len; i++) {
+    if (
+      !Number.isFinite(highs[i]) ||
+      !Number.isFinite(lows[i]) ||
+      !Number.isFinite(highs[i - 1]) ||
+      !Number.isFinite(lows[i - 1]) ||
+      !Number.isFinite(closes[i - 1])
+    ) {
+      continue;
+    }
+    const upMove = highs[i] - highs[i - 1];
+    const downMove = lows[i - 1] - lows[i];
+    dmPlus[i] = upMove > downMove && upMove > 0 ? upMove : 0;
+    dmMinus[i] = downMove > upMove && downMove > 0 ? downMove : 0;
+    tr[i] = Math.max(
+      highs[i] - lows[i],
+      Math.abs(highs[i] - closes[i - 1]),
+      Math.abs(lows[i] - closes[i - 1])
+    );
+  }
+
+  let smoothTr = 0;
+  let smoothPlus = 0;
+  let smoothMinus = 0;
+  const dxValues: number[] = [];
+
+  for (let i = 1; i < len; i++) {
+    if (i <= p) {
+      smoothTr += tr[i];
+      smoothPlus += dmPlus[i];
+      smoothMinus += dmMinus[i];
+      if (i === p && smoothTr > 0) {
+        const pDi = (smoothPlus / smoothTr) * 100;
+        const mDi = (smoothMinus / smoothTr) * 100;
+        plusDi[i] = pDi;
+        minusDi[i] = mDi;
+        const diSum = pDi + mDi;
+        dxValues.push(diSum > 0 ? (Math.abs(pDi - mDi) / diSum) * 100 : 0);
+      }
+    } else {
+      smoothTr = smoothTr - smoothTr / p + tr[i];
+      smoothPlus = smoothPlus - smoothPlus / p + dmPlus[i];
+      smoothMinus = smoothMinus - smoothMinus / p + dmMinus[i];
+      if (smoothTr > 0) {
+        const pDi = (smoothPlus / smoothTr) * 100;
+        const mDi = (smoothMinus / smoothTr) * 100;
+        plusDi[i] = pDi;
+        minusDi[i] = mDi;
+        const diSum = pDi + mDi;
+        const dx = diSum > 0 ? (Math.abs(pDi - mDi) / diSum) * 100 : 0;
+        dxValues.push(dx);
+        if (dxValues.length === sp) {
+          adx[i] = dxValues.reduce((s, v) => s + v, 0) / sp;
+        } else if (dxValues.length > sp && adx[i - 1] !== null) {
+          adx[i] = ((adx[i - 1] as number) * (sp - 1) + dx) / sp;
+        }
+      }
+    }
+  }
+
+  return { plusDi, minusDi, adx };
+}

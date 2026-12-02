@@ -17,16 +17,24 @@ import {
 import { parseMt5HtmlReport } from './src/engine/mt5Bridge';
 import {
   MT5_NATIVE_NOT_CONNECTED_BANNER,
+  buildConnectedMt5PairingStatus,
   buildNotConnectedMt5PairingStatus,
+  createIdempotencyKey,
+  MT5_BRIDGE_PROTOCOL_VERSION,
+  Mt5BridgeRunRequest,
 } from './src/engine/mt5BridgeContract';
 import { buildServerIntegrationsStatus } from './src/engine/providerContracts';
 import { parseSupervisorVerdictInput } from './src/engine/supervisor';
 import type {
   BacktestResult,
+  DatasetInfo,
   Mt5ExecutionResponse,
   Mt5TerminalStatus,
+  OptimisationSearchSummary,
+  StrategyDefinition,
   StrategyParam,
   SupervisorReviewPackage,
+  TickRecord,
 } from './src/types/quant';
 
 const execFileAsync = promisify(execFile);
@@ -38,8 +46,13 @@ const PORT = 3000;
 const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MB strict cap on upload/report endpoints
 const DATA_DIR = path.join(__dirname, '.data');
 const BACKTESTS_FILE = path.join(DATA_DIR, 'backtests.json');
+const STRATEGIES_FILE = path.join(DATA_DIR, 'strategies.json');
+const DATASETS_FILE = path.join(DATA_DIR, 'datasets.json');
+const OPTIMISATIONS_FILE = path.join(DATA_DIR, 'optimisations.json');
+const ROADMAP_CHECKLIST_FILE = path.join(DATA_DIR, 'roadmap_checklist.json');
 const SUPERVISOR_LOGS_FILE = path.join(DATA_DIR, 'supervisor_logs.json');
 const MT5_SANDBOX_DIR = path.join(__dirname, '.mt5_sandbox');
+const AGENT_HEARTBEAT_TTL_MS = 45_000;
 
 const ALLOWED_OPENAI_MODELS = ['gpt-4.1', 'gpt-4o', 'o4-mini', 'o3'] as const;
 type AllowedOpenAiModel = (typeof ALLOWED_OPENAI_MODELS)[number];
@@ -131,6 +144,88 @@ function writeStoredBacktests(items: BacktestResult[]) {
   }
 }
 
+interface StoredStrategiesState {
+  activeStrategyId: string | null;
+  items: StrategyDefinition[];
+}
+
+interface StoredDatasetEntry {
+  dataset: DatasetInfo;
+  ticks: TickRecord[];
+  updatedAtUtc: string;
+}
+
+interface StoredRoadmapChecklistItem {
+  id: string;
+  label: string;
+  done: boolean;
+}
+
+function readJsonFileSafe<T>(filePath: string, fallback: T): T {
+  try {
+    ensureDataDir();
+    if (!fs.existsSync(filePath)) return fallback;
+    const raw = fs.readFileSync(filePath, 'utf-8');
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeJsonFileSafe(filePath: string, payload: unknown) {
+  try {
+    ensureDataDir();
+    fs.writeFileSync(filePath, JSON.stringify(payload, null, 2), 'utf-8');
+  } catch {
+    // Non-fatal persistence error
+  }
+}
+
+function readStoredStrategies(): StoredStrategiesState {
+  const parsed = readJsonFileSafe<StoredStrategiesState>(STRATEGIES_FILE, {
+    activeStrategyId: null,
+    items: [],
+  });
+  return {
+    activeStrategyId: typeof parsed?.activeStrategyId === 'string' ? parsed.activeStrategyId : null,
+    items: Array.isArray(parsed?.items) ? parsed.items : [],
+  };
+}
+
+function writeStoredStrategies(state: StoredStrategiesState) {
+  writeJsonFileSafe(STRATEGIES_FILE, {
+    activeStrategyId: state.activeStrategyId,
+    items: state.items.slice(0, 30),
+  });
+}
+
+function readStoredDatasets(): StoredDatasetEntry[] {
+  const parsed = readJsonFileSafe<StoredDatasetEntry[]>(DATASETS_FILE, []);
+  return Array.isArray(parsed) ? parsed : [];
+}
+
+function writeStoredDatasets(entries: StoredDatasetEntry[]) {
+  writeJsonFileSafe(DATASETS_FILE, entries.slice(0, 12));
+}
+
+function readStoredOptimisations(): Record<string, OptimisationSearchSummary> {
+  const parsed = readJsonFileSafe<Record<string, OptimisationSearchSummary>>(OPTIMISATIONS_FILE, {});
+  return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+}
+
+function writeStoredOptimisations(map: Record<string, OptimisationSearchSummary>) {
+  writeJsonFileSafe(OPTIMISATIONS_FILE, map);
+}
+
+function readStoredRoadmapChecklist(): StoredRoadmapChecklistItem[] | null {
+  const parsed = readJsonFileSafe<StoredRoadmapChecklistItem[] | null>(ROADMAP_CHECKLIST_FILE, null);
+  return Array.isArray(parsed) ? parsed : null;
+}
+
+function writeStoredRoadmapChecklist(items: StoredRoadmapChecklistItem[]) {
+  writeJsonFileSafe(ROADMAP_CHECKLIST_FILE, items.slice(0, 40));
+}
+
 function readSupervisorLogs(): SupervisorLogEntry[] {
   try {
     ensureDataDir();
@@ -166,6 +261,239 @@ function getDailySpentUsd(logs: SupervisorLogEntry[]): number {
 
 function serverSha256Hex(text: string): string {
   return crypto.createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+function verifyAgentBearerAuth(req: Request): { ok: true } | { ok: false; status: number; error: string } {
+  const configured = (process.env.MT5_AGENT_PAIRING_SECRET || '').trim();
+  if (!configured) {
+    return {
+      ok: false,
+      status: 503,
+      error: 'MT5_AGENT_PAIRING_SECRET is not configured on the server.',
+    };
+  }
+  const authHeader = req.header('authorization') || '';
+  const match = authHeader.match(/^Bearer\s+(.+)$/i);
+  if (!match) {
+    return { ok: false, status: 401, error: 'Missing Bearer token in Authorization header.' };
+  }
+  const provided = match[1].trim();
+  const digestExpected = crypto.createHash('sha256').update(configured, 'utf8').digest();
+  const digestProvided = crypto.createHash('sha256').update(provided, 'utf8').digest();
+  if (!crypto.timingSafeEqual(digestExpected, digestProvided)) {
+    return { ok: false, status: 401, error: 'Invalid MT5 agent pairing token.' };
+  }
+  return { ok: true };
+}
+
+interface PairedWindowsAgentRecord {
+  agentId: string;
+  machineName: string;
+  terminalPath: string;
+  metaEditorPath: string | null;
+  terminalBuild: string | null;
+  brokerServer: string | null;
+  registeredAtUtc: string;
+  lastHeartbeatMs: number;
+  lastHeartbeatUtc: string;
+}
+
+interface QueuedMt5Job {
+  request: Mt5BridgeRunRequest;
+  assignedAgentId: string;
+  status: 'queued' | 'dispatched' | 'completed' | 'failed';
+  createdAtMs: number;
+  resolveWaiter?: (resp: Mt5ExecutionResponse) => void;
+}
+
+function buildWindowsMt5AgentScriptTemplate(): string {
+  return `#!/usr/bin/env node
+/**
+ * MEVO QUANT LAB — Outbound Local Windows MetaTrader 5 Companion Agent (v${MT5_BRIDGE_PROTOCOL_VERSION})
+ * Runs locally on Windows 10/11 where MetaTrader 5 (terminal64.exe) is installed.
+ *
+ * Usage (PowerShell):
+ *   $env:MEVO_SERVER_URL="https://YOUR-MEVO-APP-URL"
+ *   $env:MT5_AGENT_PAIRING_SECRET="YOUR-PAIRING-SECRET"
+ *   $env:MT5_TERMINAL_PATH="C:\\Program Files\\MetaTrader 5\\terminal64.exe"
+ *   node mevo-mt5-agent.mjs
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import os from 'node:os';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+const SERVER_URL = (process.env.MEVO_SERVER_URL || 'http://localhost:3000').replace(/\\/+$/, '');
+const PAIRING_SECRET = (process.env.MT5_AGENT_PAIRING_SECRET || '').trim();
+const TERMINAL_PATH = (process.env.MT5_TERMINAL_PATH || 'C:\\\\Program Files\\\\MetaTrader 5\\\\terminal64.exe').trim();
+const METAEDITOR_PATH = (process.env.MT5_METAEDITOR_PATH || path.join(path.dirname(TERMINAL_PATH), 'metaeditor64.exe')).trim();
+const AGENT_ID = (process.env.MT5_AGENT_ID || \`win-\${os.hostname().toLowerCase().replace(/[^a-z0-9-]/g, '-')}\`).slice(0, 64);
+const WORK_ROOT = path.resolve(process.cwd(), '.mevo-mt5-worker');
+
+if (!PAIRING_SECRET) {
+  console.error('ERROR: MT5_AGENT_PAIRING_SECRET env variable is required.');
+  process.exit(1);
+}
+if (!fs.existsSync(TERMINAL_PATH)) {
+  console.error(\`ERROR: terminal64.exe not found at "\${TERMINAL_PATH}". Set MT5_TERMINAL_PATH.\`);
+  process.exit(1);
+}
+
+const headers = {
+  'Content-Type': 'application/json',
+  'Authorization': \`Bearer \${PAIRING_SECRET}\`,
+};
+
+async function apiPost(route, payload) {
+  const res = await fetch(\`\${SERVER_URL}\${route}\`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(\`\${route} failed (\${res.status}): \${await res.text()}\`);
+  return res.json();
+}
+
+async function apiGet(route) {
+  const res = await fetch(\`\${SERVER_URL}\${route}\`, { headers });
+  if (!res.ok) throw new Error(\`\${route} failed (\${res.status}): \${await res.text()}\`);
+  return res.json();
+}
+
+async function runJob(job) {
+  const runDir = path.join(WORK_ROOT, job.runId.replace(/[^a-zA-Z0-9_-]/g, '_'));
+  fs.mkdirSync(runDir, { recursive: true });
+  const stem = (job.strategyName || 'MevoEA').replace(/[^a-zA-Z0-9_-]/g, '_') || 'MevoEA';
+  const mq5Path = path.join(runDir, \`\${stem}.mq5\`);
+  const ex5Path = path.join(runDir, \`\${stem}.ex5\`);
+  const logPath = path.join(runDir, \`\${stem}.log\`);
+  const setPath = path.join(runDir, \`\${stem}.set\`);
+  const reportPath = path.join(runDir, \`\${stem}_report.htm\`);
+  const iniPath = path.join(runDir, 'tester.ini');
+
+  if (/#import\\s+["'][^"']*\\.dll["']/i.test(job.mq5Source || '')) {
+    await apiPost('/api/mt5/agent/submit-result', {
+      agentId: AGENT_ID,
+      runId: job.runId,
+      status: 'failed',
+      reason: 'DLL imports are forbidden by local Windows worker sandbox policy.',
+    });
+    return;
+  }
+
+  fs.writeFileSync(mq5Path, job.mq5Source, 'utf8');
+  fs.writeFileSync(setPath, job.setFileText || '', 'utf8');
+
+  let compileStatus = 'not_run';
+  let compileLog = '';
+  let compileErrors = 0;
+  let compileWarnings = 0;
+  let ex5Sha256 = null;
+
+  if (fs.existsSync(METAEDITOR_PATH)) {
+    try {
+      await execFileAsync(METAEDITOR_PATH, [\`/compile:\${mq5Path}\`, \`/log:\${logPath}\`], { timeout: job.timeoutMs?.compile || 30000 });
+    } catch { /* check compile log below */ }
+    if (fs.existsSync(logPath)) {
+      compileLog = fs.readFileSync(logPath, 'utf8').slice(0, 1200);
+      const m = compileLog.match(/(\\d+)\\s+errors?,\\s*(\\d+)\\s+warnings?/i);
+      if (m) {
+        compileErrors = Number(m[1]) || 0;
+        compileWarnings = Number(m[2]) || 0;
+      }
+    }
+    if (fs.existsSync(ex5Path) && compileErrors === 0) {
+      compileStatus = 'compiled';
+      ex5Sha256 = crypto.createHash('sha256').update(fs.readFileSync(ex5Path)).digest('hex');
+    } else {
+      await apiPost('/api/mt5/agent/submit-result', {
+        agentId: AGENT_ID,
+        runId: job.runId,
+        status: 'failed',
+        reason: \`MetaEditor compile failed (\${compileErrors} errors) or .ex5 missing.\`,
+        compilation: { status: 'failed', ex5Path: null, ex5Exists: false, mq5Sha256: job.mq5Sha256, ex5Sha256: null, logExcerpt: compileLog, errors: compileErrors, warnings: compileWarnings },
+      });
+      return;
+    }
+  }
+
+  const cfg = job.config || {};
+  const ini = [
+    '[Tester]',
+    \`Expert=\${ex5Sha256 ? ex5Path : mq5Path}\`,
+    \`ExpertParameters=\${setPath}\`,
+    \`Symbol=\${cfg.symbol || 'EURUSD'}\`,
+    \`Period=\${cfg.timeframe || 'H1'}\`,
+    'Model=4',
+    \`FromDate=\${String(cfg.dateFrom || '2026-09-01').replace(/-/g, '.')}\`,
+    \`ToDate=\${String(cfg.dateTo || '2026-10-10').replace(/-/g, '.')}\`,
+    \`Deposit=\${Math.max(100, Number(cfg.initialCapital) || 10000)}\`,
+    'Currency=USD',
+    \`Report=\${reportPath}\`,
+    'ReplaceReport=1',
+    'ShutdownTerminal=1',
+    'Visual=0',
+  ].join('\\r\\n');
+  fs.writeFileSync(iniPath, ini, 'utf8');
+
+  await execFileAsync(TERMINAL_PATH, [\`/config:\${iniPath}\`], { timeout: job.timeoutMs?.execute || 90000 });
+  const reportHtml = fs.existsSync(reportPath) ? fs.readFileSync(reportPath, 'utf8') : '';
+  await apiPost('/api/mt5/agent/submit-result', {
+    agentId: AGENT_ID,
+    runId: job.runId,
+    status: reportHtml ? 'executed' : 'failed',
+    reason: reportHtml ? 'Executed natively on Windows terminal64.exe.' : 'Strategy Tester exited without report HTML.',
+    terminalVersion: 'Windows MetaTrader 5 Outbound Agent',
+    compilation: {
+      status: compileStatus,
+      ex5Path: ex5Sha256 ? path.basename(ex5Path) : null,
+      ex5Exists: Boolean(ex5Sha256),
+      mq5Sha256: job.mq5Sha256,
+      ex5Sha256,
+      logExcerpt: compileLog,
+      errors: compileErrors,
+      warnings: compileWarnings,
+    },
+    reportHtml,
+  });
+}
+
+async function main() {
+  fs.mkdirSync(WORK_ROOT, { recursive: true });
+  await apiPost('/api/mt5/agent/register', {
+    agentId: AGENT_ID,
+    protocolVersion: '${MT5_BRIDGE_PROTOCOL_VERSION}',
+    machineName: os.hostname(),
+    osPlatform: 'win32',
+    terminalPath: TERMINAL_PATH,
+    metaEditorPath: fs.existsSync(METAEDITOR_PATH) ? METAEDITOR_PATH : null,
+  });
+  console.log(\`[MEVO MT5 Agent] Registered \${AGENT_ID} -> \${SERVER_URL}\`);
+  setInterval(() => {
+    apiPost('/api/mt5/agent/heartbeat', { agentId: AGENT_ID }).catch((e) => console.error('Heartbeat err:', e.message));
+  }, 15000);
+  while (true) {
+    try {
+      const { job } = await apiGet(\`/api/mt5/agent/poll?agentId=\${encodeURIComponent(AGENT_ID)}\`);
+      if (job) {
+        console.log(\`[MEVO MT5 Agent] Running job \${job.runId} (\${job.strategyName})\`);
+        await runJob(job);
+      }
+    } catch (e) {
+      console.error('[MEVO MT5 Agent] Poll error:', e.message);
+    }
+    await new Promise((r) => setTimeout(r, 3000));
+  }
+}
+
+main().catch((err) => {
+  console.error('Fatal agent error:', err);
+  process.exit(1);
+});
+`;
 }
 
 function detectMt5Installation(): Mt5TerminalStatus {
@@ -252,9 +580,30 @@ export async function createApp(options?: { enableVite?: boolean; allowStatic?: 
   const app = express();
   const smallJson = express.json({ limit: '512kb' });
   const uploadJson = express.json({ limit: '5mb' });
-  const UPLOAD_ROUTES = new Set(['/api/mt5/parse-report', '/api/data/parse-csv']);
+  const UPLOAD_ROUTES = new Set([
+    '/api/mt5/parse-report',
+    '/api/data/parse-csv',
+    '/api/market/datasets',
+    '/api/mt5/agent/submit-result',
+  ]);
 
-  // Default 512KB JSON cap everywhere; 5MB parser is restricted strictly to upload endpoints
+  const registeredAgents = new Map<string, PairedWindowsAgentRecord>();
+  const agentJobs = new Map<string, QueuedMt5Job>();
+
+  function getActivePairedAgent(): PairedWindowsAgentRecord | null {
+    const now = Date.now();
+    let newest: PairedWindowsAgentRecord | null = null;
+    for (const agent of registeredAgents.values()) {
+      if (now - agent.lastHeartbeatMs <= AGENT_HEARTBEAT_TTL_MS) {
+        if (!newest || agent.lastHeartbeatMs > newest.lastHeartbeatMs) {
+          newest = agent;
+        }
+      }
+    }
+    return newest;
+  }
+
+  // Default 512KB JSON cap everywhere; 5MB parser is restricted strictly to upload routes
   app.use((req, res, next) => {
     if (UPLOAD_ROUTES.has(req.path)) return next();
     return smallJson(req, res, next);
@@ -270,23 +619,166 @@ export async function createApp(options?: { enableVite?: boolean; allowStatic?: 
     res.json({ status: 'ok', service: 'mevo-quant-lab', port: PORT, platform: process.platform });
   });
 
-  // Modular integration readiness endpoint (honest disconnected state until keys/local agent exist)
+  // Modular integration readiness endpoint (reflects server keys & paired outbound Windows agent)
   app.get('/api/integrations/status', (_req, res) => {
     const flags = getIntegrationFlags();
+    const pairedAgent = getActivePairedAgent();
+    const isConnected = flags.mt5Status.available || Boolean(pairedAgent);
+
     const integrations = buildServerIntegrationsStatus({
       platform: process.platform,
       openAiConfigured: flags.openAiConfigured,
       openAiSpentToday: flags.openAiSpentToday,
       openAiDailyCap: flags.openAiDailyCap,
       geminiConfigured: flags.geminiConfigured,
-      mt5AgentConnected: flags.mt5Status.available,
-    });
-    const mt5Pairing = buildNotConnectedMt5PairingStatus({
-      platform: process.platform,
-      localPathConfigured: flags.localPathConfigured,
+      mt5AgentConnected: isConnected,
       pairingSecretConfigured: flags.pairingSecretConfigured,
+      pairedAgent: pairedAgent
+        ? {
+            agentId: pairedAgent.agentId,
+            machineName: pairedAgent.machineName,
+            lastHeartbeatUtc: pairedAgent.lastHeartbeatUtc,
+            terminalBuild: pairedAgent.terminalBuild,
+            brokerServer: pairedAgent.brokerServer,
+          }
+        : null,
     });
+    const mt5Pairing = pairedAgent
+      ? buildConnectedMt5PairingStatus({
+          platform: process.platform,
+          agentId: pairedAgent.agentId,
+          machineName: pairedAgent.machineName,
+          lastHeartbeatUtc: pairedAgent.lastHeartbeatUtc,
+          isLocalWindows: false,
+        })
+      : flags.mt5Status.available
+        ? buildConnectedMt5PairingStatus({
+            platform: process.platform,
+            agentId: 'local-windows-host',
+            machineName: 'Local Windows Node',
+            lastHeartbeatUtc: new Date().toISOString(),
+            isLocalWindows: true,
+          })
+        : buildNotConnectedMt5PairingStatus({
+            platform: process.platform,
+            localPathConfigured: flags.localPathConfigured,
+            pairingSecretConfigured: flags.pairingSecretConfigured,
+          });
     res.json({ ...integrations, mt5Pairing });
+  });
+
+  // Live non-destructive integration readiness / reachability probe
+  app.post('/api/integrations/test', async (req, res) => {
+    const providerId = String(req.body?.providerId || 'broker_market_data');
+    const flags = getIntegrationFlags();
+    const started = Date.now();
+
+    if (providerId === 'broker_market_data') {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3500);
+      try {
+        const resp = await fetch('https://data-api.binance.vision/api/v3/ping', {
+          signal: controller.signal,
+        });
+        clearTimeout(timer);
+        const latencyMs = Date.now() - started;
+        if (!resp.ok) {
+          res.json({
+            providerId,
+            ok: false,
+            state: 'UNAVAILABLE',
+            latencyMs,
+            message: `Binance public endpoint returned HTTP ${resp.status}.`,
+          });
+          return;
+        }
+        res.json({
+          providerId,
+          ok: true,
+          state: 'READY',
+          latencyMs,
+          message: `Binance Spot public API reachable (${latencyMs}ms). Supports BTCUSDT & ETHUSDT OHLC bars.`,
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        res.json({
+          providerId,
+          ok: false,
+          state: 'UNAVAILABLE',
+          latencyMs: Date.now() - started,
+          message: sanitizeServerError(err, 'Unable to reach Binance Spot API.'),
+        });
+      }
+      return;
+    }
+
+    if (providerId === 'mt5_local_agent') {
+      const paired = getActivePairedAgent();
+      if (paired) {
+        res.json({
+          providerId,
+          ok: true,
+          state: 'READY',
+          latencyMs: Date.now() - started,
+          message: `Outbound Windows MT5 Agent "${paired.machineName}" (${paired.agentId}) is online (last heartbeat ${paired.lastHeartbeatUtc}).`,
+        });
+        return;
+      }
+      if (flags.mt5Status.available) {
+        res.json({
+          providerId,
+          ok: true,
+          state: 'READY',
+          latencyMs: Date.now() - started,
+          message: flags.mt5Status.reason,
+        });
+        return;
+      }
+      res.json({
+        providerId,
+        ok: false,
+        state: 'NOT_CONNECTED',
+        latencyMs: Date.now() - started,
+        message: flags.pairingSecretConfigured
+          ? 'MT5_AGENT_PAIRING_SECRET is set on the server, waiting for an outbound Windows 10 agent heartbeat.'
+          : 'No paired Windows MT5 agent online and MT5_AGENT_PAIRING_SECRET is not configured.',
+      });
+      return;
+    }
+
+    if (providerId === 'openai_supervisor') {
+      res.json({
+        providerId,
+        ok: flags.openAiConfigured,
+        state: flags.openAiConfigured ? 'READY' : 'NOT_CONFIGURED',
+        latencyMs: Date.now() - started,
+        message: flags.openAiConfigured
+          ? `Server OPENAI_API_KEY configured (spent $${flags.openAiSpentToday.toFixed(4)} / $${flags.openAiDailyCap.toFixed(2)} daily cap).`
+          : 'OPENAI_API_KEY is not configured in server secrets. Mode A manual ChatGPT review remains ready.',
+      });
+      return;
+    }
+
+    if (providerId === 'gemini_director') {
+      res.json({
+        providerId,
+        ok: flags.geminiConfigured,
+        state: flags.geminiConfigured ? 'READY' : 'NOT_CONFIGURED',
+        latencyMs: Date.now() - started,
+        message: flags.geminiConfigured
+          ? 'Server GEMINI_API_KEY is configured and ready for parameter plan hypotheses.'
+          : 'GEMINI_API_KEY is not configured in server secrets. Genetic, Monte Carlo & Grid sweeps run without keys.',
+      });
+      return;
+    }
+
+    res.json({
+      providerId,
+      ok: false,
+      state: 'NOT_CONNECTED',
+      latencyMs: Date.now() - started,
+      message: 'Provider adapter contract ready; external credentials or local bridge not configured.',
+    });
   });
 
   // Real git repository metadata for Supervisor Review Packages (never fabricates diffs/files)
@@ -559,15 +1051,387 @@ export async function createApp(options?: { enableVite?: boolean; allowStatic?: 
     }
   });
 
+  // Strategy Library Persistence API
+  app.get('/api/strategies', (_req, res) => {
+    res.json(readStoredStrategies());
+  });
+
+  app.post('/api/strategies', (req, res) => {
+    const body = req.body || {};
+    const strategy = body.strategy as Partial<StrategyDefinition> | undefined;
+    const setActive = body.setActive !== false;
+    const rawId = typeof strategy?.id === 'string' ? strategy.id.trim() : '';
+    if (
+      !strategy ||
+      !/^[a-zA-Z0-9._-]{1,80}$/.test(rawId) ||
+      typeof strategy.name !== 'string' ||
+      !strategy.name.trim() ||
+      (strategy.engine !== 'pine' && strategy.engine !== 'mt5') ||
+      typeof strategy.code !== 'string'
+    ) {
+      res.status(400).json({
+        error: 'Invalid strategy payload: id, name, engine ("pine"|"mt5"), and code are required.',
+      });
+      return;
+    }
+    const cleanStrat: StrategyDefinition = {
+      ...(strategy as StrategyDefinition),
+      id: rawId,
+      name: strategy.name.trim().slice(0, 120),
+      params: Array.isArray(strategy.params) ? strategy.params.slice(0, 160) : [],
+      diagnostics: Array.isArray(strategy.diagnostics) ? strategy.diagnostics.slice(0, 60) : [],
+    };
+    const state = readStoredStrategies();
+    const updatedItems = [cleanStrat, ...state.items.filter((s) => s.id !== rawId)].slice(0, 30);
+    const nextState: StoredStrategiesState = {
+      activeStrategyId: setActive ? rawId : state.activeStrategyId,
+      items: updatedItems,
+    };
+    writeStoredStrategies(nextState);
+    res.status(201).json({ saved: true, id: rawId, activeStrategyId: nextState.activeStrategyId });
+  });
+
+  app.delete('/api/strategies/:id', (req, res) => {
+    const id = String(req.params.id || '').trim();
+    if (!/^[a-zA-Z0-9._-]{1,80}$/.test(id)) {
+      res.status(400).json({ error: 'Invalid strategy id format.' });
+      return;
+    }
+    const state = readStoredStrategies();
+    const updatedItems = state.items.filter((s) => s.id !== id);
+    writeStoredStrategies({
+      activeStrategyId: state.activeStrategyId === id ? null : state.activeStrategyId,
+      items: updatedItems,
+    });
+    res.json({ deleted: true, id });
+  });
+
+  // Custom & Synced Market Dataset Archive Persistence API
+  app.get('/api/market/datasets', (_req, res) => {
+    res.json({ items: readStoredDatasets() });
+  });
+
+  app.post('/api/market/datasets', uploadJson, (req, res) => {
+    const body = req.body || {};
+    const ds = body.dataset as Partial<DatasetInfo> | undefined;
+    const rawTicks = Array.isArray(body.ticks) ? (body.ticks as TickRecord[]) : [];
+    const symbol = typeof ds?.symbol === 'string' ? ds.symbol.trim().toUpperCase() : '';
+    if (!ds || !/^[A-Z0-9._-]{1,24}$/.test(symbol) || typeof ds.provider !== 'string') {
+      res.status(400).json({ error: 'Invalid dataset payload: valid symbol and provider are required.' });
+      return;
+    }
+    const boundedTicks = rawTicks
+      .filter(
+        (t) =>
+          t &&
+          Number.isFinite(t.timestampUtc) &&
+          Number.isFinite(t.bid) &&
+          Number.isFinite(t.ask) &&
+          t.ask >= t.bid
+      )
+      .slice(0, 5000);
+    const entry: StoredDatasetEntry = {
+      dataset: { ...(ds as DatasetInfo), symbol },
+      ticks: boundedTicks,
+      updatedAtUtc: new Date().toISOString(),
+    };
+    const existing = readStoredDatasets().filter((e) => e.dataset.symbol !== symbol);
+    writeStoredDatasets([entry, ...existing]);
+    res.status(201).json({ saved: true, symbol, tickCount: boundedTicks.length });
+  });
+
+  app.delete('/api/market/datasets/:symbol', (req, res) => {
+    const symbol = String(req.params.symbol || '').trim().toUpperCase();
+    if (!/^[A-Z0-9._-]{1,24}$/.test(symbol)) {
+      res.status(400).json({ error: 'Invalid symbol format.' });
+      return;
+    }
+    const existing = readStoredDatasets().filter((e) => e.dataset.symbol !== symbol);
+    writeStoredDatasets(existing);
+    res.json({ deleted: true, symbol });
+  });
+
+  // Optimisation Search Summary Persistence API
+  app.get('/api/optimisations', (_req, res) => {
+    res.json({ byStrategy: readStoredOptimisations() });
+  });
+
+  app.post('/api/optimisations', (req, res) => {
+    const body = req.body || {};
+    const strategyId = typeof body.strategyId === 'string' ? body.strategyId.trim() : '';
+    const summary = body.summary as Partial<OptimisationSearchSummary> | undefined;
+    if (
+      !/^[a-zA-Z0-9._-]{1,80}$/.test(strategyId) ||
+      !summary ||
+      !Array.isArray(summary.top10ByProfitToDrawdown)
+    ) {
+      res.status(400).json({ error: 'Invalid optimisation summary payload.' });
+      return;
+    }
+    const boundedSummary: OptimisationSearchSummary = {
+      algorithm: summary.algorithm || 'genetic',
+      criterion: summary.criterion || 'profit_to_drawdown_max',
+      totalPlanned: Number(summary.totalPlanned) || 0,
+      totalExecuted: Number(summary.totalExecuted) || 0,
+      generationsCompleted: summary.generationsCompleted,
+      profitableCount: Number(summary.profitableCount) || 0,
+      stoppedEarly: Boolean(summary.stoppedEarly),
+      foundProfitable: Boolean(summary.foundProfitable),
+      pboEstimatePct: summary.pboEstimatePct ?? null,
+      elapsedMs: Number(summary.elapsedMs) || 0,
+      top10ByProfitToDrawdown: summary.top10ByProfitToDrawdown.slice(0, 10),
+      runs: Array.isArray(summary.runs) ? summary.runs.slice(0, 150) : [],
+    };
+    const existing = readStoredOptimisations();
+    existing[strategyId] = boundedSummary;
+    writeStoredOptimisations(existing);
+    res.status(201).json({ saved: true, strategyId });
+  });
+
+  // Persisted Roadmap MVP Checklist API
+  app.get('/api/roadmap/checklist', (_req, res) => {
+    res.json({ items: readStoredRoadmapChecklist() });
+  });
+
+  app.post('/api/roadmap/checklist', (req, res) => {
+    const rawItems = req.body?.items;
+    if (!Array.isArray(rawItems)) {
+      res.status(400).json({ error: 'Invalid checklist payload: expected items array.' });
+      return;
+    }
+    const sanitized: StoredRoadmapChecklistItem[] = rawItems
+      .filter((it) => it && typeof it.id === 'string' && typeof it.label === 'string')
+      .slice(0, 40)
+      .map((it) => ({
+        id: String(it.id).slice(0, 48),
+        label: String(it.label).slice(0, 200),
+        done: Boolean(it.done),
+      }));
+    writeStoredRoadmapChecklist(sanitized);
+    res.json({ saved: true, count: sanitized.length });
+  });
+
+  // Outbound Windows MT5 Agent Pairing & Job Dispatch Endpoints
+  app.get('/api/mt5/agent/script', (_req, res) => {
+    const script = buildWindowsMt5AgentScriptTemplate();
+    res.setHeader('Content-Type', 'text/javascript; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="mevo-mt5-agent.mjs"');
+    res.send(script);
+  });
+
+  app.post('/api/mt5/agent/register', (req, res) => {
+    const auth = verifyAgentBearerAuth(req);
+    if (!auth.ok) {
+      res.status(auth.status).json({ error: auth.error });
+      return;
+    }
+    const body = req.body || {};
+    const agentId = String(body.agentId || '').trim();
+    const machineName = String(body.machineName || 'Windows-PC').trim().slice(0, 80);
+    const terminalPath = String(body.terminalPath || '').trim().slice(0, 260);
+    if (!/^[a-zA-Z0-9._-]{1,64}$/.test(agentId) || body.osPlatform !== 'win32' || !terminalPath) {
+      res.status(400).json({
+        error: 'Valid agentId, osPlatform="win32", and terminalPath are required to register.',
+      });
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    const record: PairedWindowsAgentRecord = {
+      agentId,
+      machineName,
+      terminalPath,
+      metaEditorPath: typeof body.metaEditorPath === 'string' ? body.metaEditorPath.slice(0, 260) : null,
+      terminalBuild: typeof body.terminalBuild === 'string' ? body.terminalBuild.slice(0, 64) : null,
+      brokerServer: typeof body.brokerServer === 'string' ? body.brokerServer.slice(0, 80) : null,
+      registeredAtUtc: nowIso,
+      lastHeartbeatMs: Date.now(),
+      lastHeartbeatUtc: nowIso,
+    };
+    registeredAgents.set(agentId, record);
+    res.json({
+      registered: true,
+      protocolVersion: MT5_BRIDGE_PROTOCOL_VERSION,
+      agentId,
+      heartbeatTtlMs: AGENT_HEARTBEAT_TTL_MS,
+    });
+  });
+
+  app.post('/api/mt5/agent/heartbeat', (req, res) => {
+    const auth = verifyAgentBearerAuth(req);
+    if (!auth.ok) {
+      res.status(auth.status).json({ error: auth.error });
+      return;
+    }
+    const agentId = String(req.body?.agentId || '').trim();
+    const existing = registeredAgents.get(agentId);
+    if (!existing) {
+      res.status(404).json({ error: `Agent "${agentId}" is not registered. Call /api/mt5/agent/register first.` });
+      return;
+    }
+    existing.lastHeartbeatMs = Date.now();
+    existing.lastHeartbeatUtc = new Date().toISOString();
+    if (typeof req.body?.brokerServer === 'string') {
+      existing.brokerServer = req.body.brokerServer.slice(0, 80);
+    }
+    res.json({ ok: true, agentId, lastHeartbeatUtc: existing.lastHeartbeatUtc });
+  });
+
+  app.get('/api/mt5/agent/poll', (req, res) => {
+    const auth = verifyAgentBearerAuth(req);
+    if (!auth.ok) {
+      res.status(auth.status).json({ error: auth.error });
+      return;
+    }
+    const agentId = String(req.query.agentId || '').trim();
+    const existing = registeredAgents.get(agentId);
+    if (!existing) {
+      res.status(404).json({ error: `Agent "${agentId}" is not registered.` });
+      return;
+    }
+    existing.lastHeartbeatMs = Date.now();
+    existing.lastHeartbeatUtc = new Date().toISOString();
+
+    for (const job of agentJobs.values()) {
+      if (job.status === 'queued' && job.assignedAgentId === agentId) {
+        job.status = 'dispatched';
+        res.json({ job: job.request });
+        return;
+      }
+    }
+    res.json({ job: null });
+  });
+
+  app.post('/api/mt5/agent/submit-result', uploadJson, (req, res) => {
+    const auth = verifyAgentBearerAuth(req);
+    if (!auth.ok) {
+      res.status(auth.status).json({ error: auth.error });
+      return;
+    }
+    const body = req.body || {};
+    const runId = String(body.runId || '').trim();
+    const job = agentJobs.get(runId);
+    if (!job) {
+      res.status(404).json({ error: `MT5 bridge job "${runId}" not found.` });
+      return;
+    }
+
+    const reportHtml = typeof body.reportHtml === 'string' ? body.reportHtml : '';
+    const compilation = body.compilation;
+    if (body.status === 'failed' || !reportHtml.trim()) {
+      job.status = 'failed';
+      const failedResp: Mt5ExecutionResponse = {
+        status: 'failed',
+        reason: String(body.reason || 'Remote Windows MT5 agent reported execution failure.'),
+        terminalVersion: body.terminalVersion || 'Windows MetaTrader 5 Outbound Agent',
+        brokerServer: body.brokerServer || null,
+        eaSha256: job.request.mq5Sha256,
+        setSha256: job.request.setSha256,
+        verifiedParity: false,
+        compilation,
+        execution: { status: 'failed', exitCode: null, reportGenerated: false },
+        trades: [],
+        summary: {},
+      };
+      job.resolveWaiter?.(failedResp);
+      agentJobs.delete(runId);
+      res.json({ accepted: true, status: 'failed' });
+      return;
+    }
+
+    try {
+      const parsed = parseMt5HtmlReport(reportHtml);
+      const hasValidCompile =
+        compilation?.status === 'compiled' &&
+        Boolean(compilation?.ex5Exists) &&
+        Boolean(compilation?.ex5Sha256) &&
+        (Number(compilation?.errors) || 0) === 0;
+
+      if (!parsed.validation.valid || !hasValidCompile) {
+        job.status = 'failed';
+        const invalidResp: Mt5ExecutionResponse = {
+          status: 'failed',
+          reason: !hasValidCompile
+            ? 'Remote agent missing verified MetaEditor 0-error .ex5 compile parity.'
+            : `MT5 report validation failed: ${parsed.validation.errors.join(' ')}`,
+          terminalVersion: body.terminalVersion || 'Windows MetaTrader 5 Outbound Agent',
+          brokerServer: parsed.summary?.['Company'] || parsed.summary?.['Broker'] || null,
+          eaSha256: job.request.mq5Sha256,
+          setSha256: job.request.setSha256,
+          verifiedParity: false,
+          compilation,
+          execution: { status: 'failed', exitCode: 0, reportGenerated: true },
+          reportValidation: parsed.validation,
+          trades: [],
+          summary: parsed.summary || {},
+        };
+        job.resolveWaiter?.(invalidResp);
+        agentJobs.delete(runId);
+        res.json({ accepted: true, status: 'failed' });
+        return;
+      }
+
+      job.status = 'completed';
+      const okResp: Mt5ExecutionResponse = {
+        status: 'executed',
+        reason: 'Executed natively via paired outbound Windows MetaTrader 5 Agent with verified .ex5 & HTML report.',
+        terminalVersion: body.terminalVersion || 'Windows MetaTrader 5 Outbound Agent',
+        brokerServer: parsed.summary?.['Company'] || parsed.summary?.['Broker'] || null,
+        eaSha256: job.request.mq5Sha256,
+        setSha256: job.request.setSha256,
+        verifiedParity: true,
+        compilation,
+        execution: { status: 'executed', exitCode: 0, reportGenerated: true },
+        reportValidation: parsed.validation,
+        trades: parsed.trades || [],
+        summary: parsed.summary || {},
+      };
+      job.resolveWaiter?.(okResp);
+      agentJobs.delete(runId);
+      res.json({ accepted: true, status: 'executed', trades: parsed.trades.length });
+    } catch (err) {
+      job.status = 'failed';
+      job.resolveWaiter?.({
+        status: 'failed',
+        reason: sanitizeServerError(err, 'Failed to reconcile remote MT5 HTML report.'),
+        terminalVersion: 'Windows MetaTrader 5 Outbound Agent',
+        brokerServer: null,
+        eaSha256: job.request.mq5Sha256,
+        setSha256: job.request.setSha256,
+        verifiedParity: false,
+        trades: [],
+        summary: {},
+      });
+      agentJobs.delete(runId);
+      res.status(422).json({ error: 'Invalid MT5 report payload from remote agent.' });
+    }
+  });
+
   // MetaTrader 5 Execution Status & Bridge Contract
   app.get('/api/mt5/status', (_req, res) => {
     const flags = getIntegrationFlags();
-    const pairing = buildNotConnectedMt5PairingStatus({
-      platform: process.platform,
-      localPathConfigured: flags.localPathConfigured,
-      pairingSecretConfigured: flags.pairingSecretConfigured,
-    });
-    res.json({ ...flags.mt5Status, pairing });
+    const pairedAgent = getActivePairedAgent();
+    const pairing = pairedAgent
+      ? buildConnectedMt5PairingStatus({
+          platform: process.platform,
+          agentId: pairedAgent.agentId,
+          machineName: pairedAgent.machineName,
+          lastHeartbeatUtc: pairedAgent.lastHeartbeatUtc,
+          isLocalWindows: false,
+        })
+      : flags.mt5Status.available
+        ? buildConnectedMt5PairingStatus({
+            platform: process.platform,
+            agentId: 'local-windows-host',
+            machineName: 'Local Windows Node',
+            lastHeartbeatUtc: new Date().toISOString(),
+            isLocalWindows: true,
+          })
+        : buildNotConnectedMt5PairingStatus({
+            platform: process.platform,
+            localPathConfigured: flags.localPathConfigured,
+            pairingSecretConfigured: flags.pairingSecretConfigured,
+          });
+    res.json({ ...flags.mt5Status, available: flags.mt5Status.available || Boolean(pairedAgent), pairing });
   });
 
   app.post('/api/mt5/execute', mt5RateLimit, async (req, res) => {
@@ -641,6 +1505,81 @@ export async function createApp(options?: { enableVite?: boolean; allowStatic?: 
     }
 
     const mt5Status = detectMt5Installation();
+    const pairedAgent = getActivePairedAgent();
+
+    // If running in cloud Linux but a live outbound Windows agent is paired & online, dispatch to it!
+    if ((!mt5Status.available || !mt5Status.terminalPath) && pairedAgent) {
+      const cfg = body.config || {};
+      const symbol = String(cfg.symbol || 'EURUSD').replace(/[^A-Z0-9._-]/gi, '') || 'EURUSD';
+      const timeframe = (String(cfg.timeframe || 'H1').replace(/[^A-Z0-9]/gi, '') || 'H1') as Mt5BridgeRunRequest['config']['timeframe'];
+      const runId = `run_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+      const requestEnvelope: Mt5BridgeRunRequest = {
+        protocolVersion: MT5_BRIDGE_PROTOCOL_VERSION,
+        idempotencyKey: createIdempotencyKey(eaSha256, setSha256, symbol, timeframe),
+        runId,
+        submittedAtUtc: new Date().toISOString(),
+        strategyName,
+        mq5Source: code,
+        mq5Sha256: eaSha256,
+        setFileText,
+        setSha256,
+        config: {
+          strategyId: String(cfg.strategyId || 'active-ea'),
+          strategyName,
+          engine: 'mt5',
+          symbol,
+          provider: String(cfg.provider || pairedAgent.brokerServer || 'Paired Windows MT5 Agent'),
+          timeframe,
+          dateFrom: String(cfg.dateFrom || '2026-09-01'),
+          dateTo: String(cfg.dateTo || '2026-10-10'),
+          initialCapital: Math.max(100, Number(cfg.initialCapital) || 10_000),
+          lotSize: Math.max(0.01, Number(cfg.lotSize) || 0.1),
+          commissionPerLot: Number(cfg.commissionPerLot) || 3.5,
+          spreadPips: Number(cfg.spreadPips) || 0.4,
+          slippagePips: Number(cfg.slippagePips) || 0.2,
+          simulationMode: 'precision_tick',
+          params: cfg.params || {},
+        },
+        timeoutMs: { compile: 30_000, execute: 85_000 },
+        constraints: {
+          allowDllImports: false,
+          requireEx5HashParity: true,
+          requireReportReconciliation: true,
+        },
+      };
+
+      const agentResult = await new Promise<Mt5ExecutionResponse>((resolve) => {
+        const job: QueuedMt5Job = {
+          request: requestEnvelope,
+          assignedAgentId: pairedAgent.agentId,
+          status: 'queued',
+          createdAtMs: Date.now(),
+          resolveWaiter: (resp) => {
+            clearTimeout(timeoutHandle);
+            resolve(resp);
+          },
+        };
+        const timeoutHandle = setTimeout(() => {
+          agentJobs.delete(runId);
+          resolve({
+            status: 'failed',
+            reason: `Paired Windows MT5 agent "${pairedAgent.machineName}" did not return a Strategy Tester report within 90 seconds.`,
+            terminalVersion: pairedAgent.terminalBuild || 'Windows MetaTrader 5 Outbound Agent',
+            brokerServer: pairedAgent.brokerServer,
+            eaSha256,
+            setSha256,
+            verifiedParity: false,
+            trades: [],
+            summary: {},
+          });
+        }, 90_000);
+        agentJobs.set(runId, job);
+      });
+
+      res.json(agentResult);
+      return;
+    }
+
     if (!mt5Status.available || !mt5Status.terminalPath) {
       res.json({
         status: 'not_performed',
