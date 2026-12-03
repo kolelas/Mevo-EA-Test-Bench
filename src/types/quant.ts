@@ -477,12 +477,22 @@ export interface BacktestResult {
   logs: BacktestLogEntry[];
 }
 
+export type DatasetStorageScope =
+  | 'cloud_persisted'
+  | 'browser_cached'
+  | 'session_only'
+  | 'shared_archive'
+  | 'synthetic_preset';
+
 export interface DatasetInfo {
   symbol: string;
   name: string;
   assetClass: 'Forex' | 'Commodities' | 'Crypto' | 'Indices';
   provenanceType: DatasetProvenanceType;
   quoteProvenance?: TickQuoteProvenance;
+  storageScope?: DatasetStorageScope;
+  cloudChunkCount?: number;
+  cloudSyncedAt?: string;
   isSynthetic: boolean;
   isIncomplete: boolean;
   provider: string;
@@ -852,4 +862,36 @@ export interface ArchiveChunkValidationResult {
   valid: boolean;
   estimatedBytes: number;
   errors: string[];
+}
+
+export interface UserDatasetCloudManifest {
+  ownerId: string;
+  symbol: string;
+  dataset: DatasetInfo;
+  chunkCount: number;
+  totalTicks: number;
+  fromUtc: number;
+  toUtc: number;
+  chunkIndex: MarketArchiveChunkIndexEntry[];
+  fingerprint: string;
+  uploadComplete: boolean;
+  committedChunks: number;
+  plannedChunks: number;
+}
+
+export interface UserDatasetChunkRecord {
+  ownerId: string;
+  symbol: string;
+  chunkId: string;
+  source: string;
+  quoteProvenance?: TickQuoteProvenance;
+  flags?: string;
+  fromUtc: number;
+  toUtc: number;
+  count: number;
+  t: number[];
+  b: number[];
+  a: number[];
+  v: number[];
+  l?: number[];
 }

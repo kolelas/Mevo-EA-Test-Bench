@@ -178,6 +178,50 @@ export function filterMarketDatasets(
   });
 }
 
+export function validateDateWindow(
+  dateFrom: string,
+  dateTo: string
+): { valid: boolean; fromUtc: number; toUtc: number; error?: string } {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateFrom) || !/^\d{4}-\d{2}-\d{2}$/.test(dateTo)) {
+    return {
+      valid: false,
+      fromUtc: 0,
+      toUtc: 0,
+      error: `Invalid date format (${dateFrom || 'empty'} → ${dateTo || 'empty'}). Expected YYYY-MM-DD.`,
+    };
+  }
+  const fromUtc = Date.parse(`${dateFrom}T00:00:00.000Z`);
+  const toUtc = Date.parse(`${dateTo}T23:59:59.999Z`);
+  if (!Number.isFinite(fromUtc) || !Number.isFinite(toUtc)) {
+    return {
+      valid: false,
+      fromUtc: 0,
+      toUtc: 0,
+      error: `Unparseable date bounds (${dateFrom} → ${dateTo}).`,
+    };
+  }
+  if (fromUtc > toUtc) {
+    return {
+      valid: false,
+      fromUtc,
+      toUtc,
+      error: `Invalid date window: start date (${dateFrom}) cannot be after end date (${dateTo}).`,
+    };
+  }
+  return { valid: true, fromUtc, toUtc };
+}
+
+export function filterTicksByDateWindow(
+  ticks: TickRecord[],
+  dateFrom: string,
+  dateTo: string
+): TickRecord[] {
+  if (!Array.isArray(ticks) || ticks.length === 0) return [];
+  const check = validateDateWindow(dateFrom, dateTo);
+  if (!check.valid) return [];
+  return ticks.filter((t) => t.timestampUtc >= check.fromUtc && t.timestampUtc <= check.toUtc);
+}
+
 export function escapeCsvCell(value: string | number): string {
   const raw = String(value);
   const formulaSafe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
@@ -241,5 +285,46 @@ export function buildOhlcBarsCsv(
   return {
     csv: [header, ...rows].join('\n'),
     barCount: bars.length,
+  };
+}
+
+export function buildNormalizedTicksJsonPayload(params: {
+  dataset: DatasetInfo;
+  ticks: TickRecord[];
+  dateFrom: string;
+  dateTo: string;
+}): {
+  symbol: string;
+  dateFrom: string;
+  dateTo: string;
+  provenanceType: DatasetInfo['provenanceType'];
+  quoteProvenance: TickQuoteProvenance;
+  isEstimatedOrSynthetic: boolean;
+  storageScope: string;
+  isSynthetic: boolean;
+  provider: string;
+  tickCount: number;
+  ticks: TickRecord[];
+} {
+  const { dataset, ticks, dateFrom, dateTo } = params;
+  const datasetProvenance =
+    dataset.quoteProvenance ||
+    inferTickQuoteProvenance(ticks[0]?.flags, dataset.provider);
+  const normalizedTicks = ticks.map((t) => ({
+    ...t,
+    quoteProvenance: inferTickQuoteProvenance(t.flags, t.source, t.quoteProvenance || datasetProvenance),
+  }));
+  return {
+    symbol: dataset.symbol,
+    dateFrom,
+    dateTo,
+    provenanceType: dataset.provenanceType,
+    quoteProvenance: datasetProvenance,
+    isEstimatedOrSynthetic: datasetProvenance !== 'authentic_bid_ask',
+    storageScope: dataset.storageScope || (dataset.isSynthetic ? 'synthetic_preset' : 'session_only'),
+    isSynthetic: dataset.isSynthetic,
+    provider: dataset.provider,
+    tickCount: normalizedTicks.length,
+    ticks: normalizedTicks,
   };
 }

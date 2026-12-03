@@ -31,13 +31,17 @@ import {
 } from './accessControl';
 import {
   buildNormalizedTicksCsv,
+  buildNormalizedTicksJsonPayload,
   buildOhlcBarsCsv,
   computeChunkCoverageGaps,
   computeNextArchiveExtensionRange,
   filterAdminArchives,
   filterMarketDatasets,
+  filterTicksByDateWindow,
   removeChunkFromIndex,
+  validateDateWindow,
 } from './archiveManagement';
+import { parseCsvTicks } from './marketData';
 import {
   deleteUserDatasetEntry,
   loadUserDatasetEntries,
@@ -505,8 +509,11 @@ test('userDatasetStore: merges cloud archives with user overrides and degrades s
   assert.ok(merged.datasets.some((d) => d.symbol === 'GBPUSD_CUSTOM'));
   assert.equal(merged.ticksBySymbol['GBPUSD_CUSTOM']?.length, 1);
 
-  const entries = await loadUserDatasetEntries('user-1');
-  assert.deepEqual(entries, []);
+  const entriesRes = await loadUserDatasetEntries('user-1');
+  assert.equal(entriesRes.ok, false);
+  assert.equal(entriesRes.errorCode, 'UNAVAILABLE');
+  assert.deepEqual(entriesRes.entries, []);
+
   const saveRes = await saveUserDatasetEntry('user-1', {
     symbol: 'GBPUSD_CUSTOM',
     dataset: customDs,
@@ -514,8 +521,11 @@ test('userDatasetStore: merges cloud archives with user overrides and degrades s
     updatedAt: 1,
   });
   assert.equal(saveRes.ok, false);
+  assert.equal(saveRes.errorCode, 'UNAVAILABLE');
+
   const delRes = await deleteUserDatasetEntry('user-1', 'GBPUSD_CUSTOM');
-  assert.equal(delRes.ok, true);
+  assert.equal(delRes.ok, false);
+  assert.equal(delRes.errorCode, 'UNAVAILABLE');
 });
 
 test('tickArchive: stripUndefinedForFirestore removes nested undefined keys while preserving nulls and primitives', () => {
@@ -555,5 +565,107 @@ test('tickArchive: stripUndefinedForFirestore removes nested undefined keys whil
   assert.equal('Extra' in compacted.runs[0].params, false);
   assert.equal(compacted.pboEstimatePct, null);
 });
+
+test('archiveManagement: validateDateWindow, filterTicksByDateWindow, and buildNormalizedTicksJsonPayload preserve window & provenance', () => {
+  const invalidFormat = validateDateWindow('2025/01/01', '2025-01-10');
+  assert.equal(invalidFormat.valid, false);
+  assert.ok(invalidFormat.error?.includes('YYYY-MM-DD'));
+
+  const inverted = validateDateWindow('2025-02-10', '2025-02-01');
+  assert.equal(inverted.valid, false);
+  assert.ok(inverted.error?.includes('after end date'));
+
+  const valid = validateDateWindow('2025-01-02', '2025-01-03');
+  assert.equal(valid.valid, true);
+
+  const t1 = makeTick(Date.UTC(2025, 0, 1, 23, 59), 1.08, 1.0802);
+  const t2 = makeTick(Date.UTC(2025, 0, 2, 12, 0), 1.081, 1.0812);
+  const t3 = makeTick(Date.UTC(2025, 0, 3, 23, 59), 1.082, 1.0822);
+  const t4 = makeTick(Date.UTC(2025, 0, 4, 0, 0), 1.083, 1.0832);
+
+  const inWindow = filterTicksByDateWindow([t1, t2, t3, t4], '2025-01-02', '2025-01-03');
+  assert.equal(inWindow.length, 2);
+  assert.equal(inWindow[0].timestampUtc, t2.timestampUtc);
+  assert.equal(inWindow[1].timestampUtc, t3.timestampUtc);
+  assert.deepEqual(filterTicksByDateWindow([], '2025-01-02', '2025-01-03'), []);
+
+  const synthPayload = buildNormalizedTicksJsonPayload({
+    dataset: { ...PRESET_DATASETS[0], storageScope: 'synthetic_preset' },
+    ticks: inWindow,
+    dateFrom: '2025-01-02',
+    dateTo: '2025-01-03',
+  });
+  assert.equal(synthPayload.isEstimatedOrSynthetic, true);
+  assert.equal(synthPayload.storageScope, 'synthetic_preset');
+  assert.equal(synthPayload.quoteProvenance, 'synthetic_simulator');
+
+  const cloudPayload = buildNormalizedTicksJsonPayload({
+    dataset: {
+      ...PRESET_DATASETS[0],
+      provenanceType: 'uploaded',
+      quoteProvenance: 'authentic_bid_ask',
+      storageScope: 'cloud_persisted',
+      isSynthetic: false,
+      provider: 'Broker L1 CSV',
+    },
+    ticks: inWindow,
+    dateFrom: '2025-01-02',
+    dateTo: '2025-01-03',
+  });
+  assert.equal(cloudPayload.isEstimatedOrSynthetic, false);
+  assert.equal(cloudPayload.storageScope, 'cloud_persisted');
+  assert.equal(cloudPayload.ticks[0].quoteProvenance, 'authentic_bid_ask');
+});
+
+test('userDatasetStore & marketData: mergeDatasetsWithUserOverrides promotes cloud_persisted and chunks 11,200-row CSV with duplicates', () => {
+  const cloudDs = {
+    ...PRESET_DATASETS[0],
+    symbol: 'CLOUD_XAU',
+    name: 'CLOUD_XAU Personal Archive',
+    provenanceType: 'uploaded' as const,
+    quoteProvenance: 'authentic_bid_ask' as const,
+    storageScope: 'cloud_persisted' as const,
+    cloudChunkCount: 3,
+    isSynthetic: false,
+    tickCount: 11_200,
+  };
+  const merged = mergeDatasetsWithUserOverrides({
+    presets: PRESET_DATASETS,
+    cloudArchives: [],
+    userEntries: [],
+    cloudUserDatasets: [cloudDs],
+    archiveToDataset: () => PRESET_DATASETS[0],
+  });
+  const foundCloud = merged.datasets.find((d) => d.symbol === 'CLOUD_XAU');
+  assert.ok(foundCloud);
+  assert.equal(foundCloud?.storageScope, 'cloud_persisted');
+
+  const lines = ['timestamp,bid,ask,last,volume'];
+  const start = Date.UTC(2025, 0, 2, 0, 0, 0);
+  for (let i = 0; i < 11_200; i++) {
+    const ts = new Date(start + i * 1000).toISOString();
+    lines.push(`${ts},2650.10,2650.30,2650.20,1.5`);
+  }
+  // Add an intentional duplicate row
+  lines.push(`${new Date(start + 1000).toISOString()},2650.10,2650.30,2650.20,1.5`);
+  const parsed = parseCsvTicks(lines.join('\n'), 'CLOUD_XAU', 'CSV: big.csv');
+  assert.equal(parsed.ticks.length, 11_200);
+  assert.equal(parsed.duplicatesRemoved, 1);
+
+  const { chunks } = chunkTicksColumnar({
+    symbol: 'CLOUD_XAU',
+    source: 'CSV: big.csv',
+    ticks: parsed.ticks,
+    published: false,
+    partitionBy: 'day',
+    quoteProvenance: 'authentic_bid_ask',
+  });
+  assert.ok(chunks.length >= 3);
+  assert.equal(
+    chunks.reduce((sum, c) => sum + c.count, 0),
+    11_200
+  );
+});
+
 
 

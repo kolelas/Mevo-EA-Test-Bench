@@ -53,6 +53,12 @@
 - [x] `archiveManagement.ts` + `AdminArchiveView.tsx` + `firebase.ts`: Added archive search/asset/visibility/provenance filters, bulk CSV quote provenance selector + server validation warning/rejection surfacing, expandable Chunk & Coverage Inspector with inter-chunk gap detection, single-chunk removal (`deleteAdminArchiveChunk`), and one-click importer extension pre-fill.
 - [x] `MarketDataView.tsx`: Added dataset search/asset-class/provenance filters, explicit CSV validation warning notices, active-window Normalized Ticks CSV / OHLC Bars CSV / JSON exports, and direct **Backtest** & **Optimise** workflow launch actions.
 
+### Batch 7 — Cloud Dataset Persistence, CI Emulator Automation & Workflow Reliability
+- [x] **Authoritative Private Cloud Datasets (`firestore.rules`, `firebase-blueprint.json`, `src/firebase.ts`, `src/types/quant.ts`)**: Persisted authenticated users' uploaded CSV and live-synced datasets in `/users/{uid}/datasets/{symbol}` + `/chunks/{chunkId}` using daily columnar compression, resumable checkpointed batches (`BATCH_SIZE = 10`), quota/partial-upload handling, cross-device auto-restoration on sign-in, full chunk + manifest deletion, and **strict owner-only Firestore rules with NO admin bypass**.
+- [x] **IndexedDB Transaction & Failure Hardening (`src/utils/userDatasetStore.ts`, `src/utils/userDatasetStore.test.ts`)**: Awaited `tx.oncomplete` (never `req.onsuccess`), surfaced `tx.onabort`, `QuotaExceededError`, corrupt cached entries, and unavailable storage cleanly (`{ ok: false, errorCode }`), retaining IndexedDB strictly as a local cache alongside Cloud Firestore.
+- [x] **CI Firestore Emulator Workflow (`package.json`, `bun.lock`, `.github/workflows/ci.yml`)**: Pinned `firebase-tools@^15.38.1` in `devDependencies`/`bun.lock` and added Temurin Java `21` + `npm run test:emulator` to CI.
+- [x] **Navigation & Cross-Screen Continuity (`src/engine/navigation.ts`, `src/App.tsx`, `src/components/MarketDataView.tsx`)**: Added deterministic `pushState`/`replaceState` history sync preventing duplicate entries, enforcing admin gating on `popstate`, restoring strategy context when loading dashboard ledger results, adding date-window validation/Apply/Reset Bounds controls, displaying `cloud_persisted` / `browser_cached` / `session_only` / `shared_archive` / `synthetic_preset` badges, and ensuring explicit provenance & estimated/synthetic flags in all exports.
+
 ---
 
 ## 3. External Connections Awaiting User Configuration / Hardware Pairing

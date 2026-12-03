@@ -14,16 +14,22 @@ import {
 import {
   AppSection,
   DatasetInfo,
+  DatasetStorageScope,
   MarketArchiveSummary,
   TickQuoteProvenance,
   TickRecord,
   Timeframe,
+  UserDatasetCloudManifest,
 } from '../types/quant';
+import { sanitizeUserDatasetSymbol } from '../firebase';
 import { inferTickQuoteProvenance, parseCsvTicks, TickValidationSummary } from '../engine/marketData';
 import {
   buildNormalizedTicksCsv,
+  buildNormalizedTicksJsonPayload,
   buildOhlcBarsCsv,
   filterMarketDatasets,
+  filterTicksByDateWindow,
+  validateDateWindow,
 } from '../engine/archiveManagement';
 import type { IntegrationSystemStatus } from '../engine/providerContracts';
 
@@ -53,15 +59,60 @@ function describeQuoteProvenance(qp: TickQuoteProvenance): { label: string; styl
   }
 }
 
+function describeStorageScope(
+  scope: DatasetStorageScope | undefined,
+  manifest?: UserDatasetCloudManifest
+): { label: string; style: string } {
+  if (scope === 'cloud_persisted' || manifest) {
+    if (manifest && !manifest.uploadComplete) {
+      return {
+        label: `Cloud Partial (${manifest.committedChunks}/${manifest.plannedChunks})`,
+        style: 'bg-amber-50 text-amber-800 border-amber-300',
+      };
+    }
+    const chunkCount = manifest?.chunkCount;
+    return {
+      label: chunkCount ? `Cloud Persisted (${chunkCount} chunks)` : 'Cloud Persisted',
+      style: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+    };
+  }
+  switch (scope) {
+    case 'browser_cached':
+      return {
+        label: 'Browser Cached (Local)',
+        style: 'bg-sky-50 text-sky-800 border-sky-200',
+      };
+    case 'shared_archive':
+      return {
+        label: 'Shared Archive',
+        style: 'bg-cyan-50 text-cyan-800 border-cyan-200',
+      };
+    case 'session_only':
+      return {
+        label: 'Session Only (Unsaved)',
+        style: 'bg-amber-50 text-amber-800 border-amber-300',
+      };
+    case 'synthetic_preset':
+    default:
+      return {
+        label: 'Synthetic Preset',
+        style: 'bg-slate-100 text-slate-700 border-slate-200',
+      };
+  }
+}
+
 interface MarketDataViewProps {
   datasets: DatasetInfo[];
   selectedSymbol: string;
   activeTicks: TickRecord[];
+  totalLoadedTicks?: number;
   activeDateFrom?: string;
   activeDateTo?: string;
   activeTimeframe?: Timeframe;
   archiveSummaries?: Record<string, MarketArchiveSummary>;
+  cloudUserManifests?: Record<string, UserDatasetCloudManifest>;
   onSelectSymbol: (symbol: string) => void;
+  onUpdateDateWindow?: (dateFrom: string, dateTo: string) => void;
   onSyncLiveMarket: (symbol: string) => Promise<{ ok: boolean; message: string }>;
   onHydrateArchiveWindow?: (
     symbol: string,
@@ -69,7 +120,7 @@ interface MarketDataViewProps {
     dateTo: string
   ) => Promise<{ ok: boolean; message: string }>;
   onLoadCustomTicks: (symbol: string, summary: TickValidationSummary, provider: string) => void;
-  onDeleteDatasetOverride?: (symbol: string) => void;
+  onDeleteDatasetOverride?: (symbol: string) => Promise<{ ok: boolean; message: string }>;
   onOpenSection?: (section: AppSection) => void;
 }
 
@@ -89,11 +140,14 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
   datasets,
   selectedSymbol,
   activeTicks,
+  totalLoadedTicks,
   activeDateFrom = '2025-01-01',
   activeDateTo = '2025-01-14',
   activeTimeframe = 'H1',
   archiveSummaries = {},
+  cloudUserManifests = {},
   onSelectSymbol,
+  onUpdateDateWindow,
   onSyncLiveMarket,
   onHydrateArchiveWindow,
   onLoadCustomTicks,
@@ -102,6 +156,7 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
 }) => {
   const [syncing, setSyncing] = useState(false);
   const [hydratingArchive, setHydratingArchive] = useState(false);
+  const [deletingSymbol, setDeletingSymbol] = useState<string | null>(null);
   const [windowFrom, setWindowFrom] = useState(activeDateFrom);
   const [windowTo, setWindowTo] = useState(activeDateTo);
   const [customUploadSymbol, setCustomUploadSymbol] = useState('');
@@ -141,8 +196,23 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
   const selectedDataset =
     datasets.find((d) => d.symbol === selectedSymbol) || datasets[0];
   const selectedArchive = archiveSummaries[selectedSymbol];
+  const selectedCloudManifest = cloudUserManifests[selectedSymbol];
   const decimals = selectedDataset.pipSize < 0.001 ? 5 : 2;
   const totalArchiveTicks = datasets.reduce((sum, d) => sum + d.tickCount, 0);
+
+  const windowValidation = useMemo(
+    () => validateDateWindow(windowFrom, windowTo),
+    [windowFrom, windowTo]
+  );
+
+  const windowedTicks = useMemo(
+    () =>
+      activeTicks.length > 0 && validateDateWindow(activeDateFrom, activeDateTo).valid
+        ? filterTicksByDateWindow(activeTicks, activeDateFrom, activeDateTo)
+        : activeTicks,
+    [activeTicks, activeDateFrom, activeDateTo]
+  );
+  const displayTicks = windowedTicks.length > 0 ? windowedTicks : [];
 
   const handleLiveSync = async () => {
     setSyncing(true);
@@ -152,8 +222,42 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
     setSyncing(false);
   };
 
+  const handleApplyWindow = () => {
+    if (!windowValidation.valid) {
+      setStatusMessage({
+        ok: false,
+        text: windowValidation.error || 'Invalid date range selected.',
+      });
+      return;
+    }
+    onUpdateDateWindow?.(windowFrom, windowTo);
+    setStatusMessage({
+      ok: true,
+      text: `Updated active analysis date window for ${selectedSymbol} to ${windowFrom} → ${windowTo}.`,
+    });
+  };
+
+  const handleResetBounds = () => {
+    const boundFrom = selectedDataset.dateFrom || activeDateFrom;
+    const boundTo = selectedDataset.dateTo || activeDateTo;
+    setWindowFrom(boundFrom);
+    setWindowTo(boundTo);
+    onUpdateDateWindow?.(boundFrom, boundTo);
+    setStatusMessage({
+      ok: true,
+      text: `Reset active date window to ${selectedSymbol} bounds (${boundFrom} → ${boundTo}).`,
+    });
+  };
+
   const handleHydrateWindow = async () => {
     if (!onHydrateArchiveWindow) return;
+    if (!windowValidation.valid) {
+      setStatusMessage({
+        ok: false,
+        text: windowValidation.error || 'Invalid date range selected.',
+      });
+      return;
+    }
     setHydratingArchive(true);
     setStatusMessage(null);
     const res = await onHydrateArchiveWindow(selectedSymbol, windowFrom, windowTo);
@@ -164,9 +268,8 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
   const handleCsvUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const targetSymbol =
-      customUploadSymbol.trim().toUpperCase().replace(/[^A-Z0-9._-]/g, '').slice(0, 24) ||
-      selectedSymbol;
+    const rawTarget = customUploadSymbol.trim() || selectedSymbol;
+    const targetSymbol = sanitizeUserDatasetSymbol(rawTarget);
     const text = await file.text();
     const summary = parseCsvTicks(text, targetSymbol, `CSV: ${file.name}`);
     const warningSuffix =
@@ -184,7 +287,7 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
       setCustomUploadSymbol('');
       setStatusMessage({
         ok: true,
-        text: `Ingested ${summary.recordsAccepted}/${summary.recordsReceived} rows into ${targetSymbol} (${summary.recordsRejected} rejected, ${summary.recordsNormalized} normalized, ${summary.gapsDetected} gaps; fingerprint ${summary.fingerprint}).${warningSuffix}`,
+        text: `Ingested ${summary.recordsAccepted}/${summary.recordsReceived} rows into ${targetSymbol} (${summary.recordsRejected} rejected, ${summary.recordsNormalized} normalized, ${summary.gapsDetected} gaps; fingerprint ${summary.fingerprint}). Cloud/browser persistence runs in the background.${warningSuffix}`,
       });
     }
     e.target.value = '';
@@ -203,52 +306,87 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
   };
 
   const handleExportNormalizedCsv = () => {
-    if (activeTicks.length === 0) return;
-    const csv = buildNormalizedTicksCsv(activeTicks, decimals, selectedDataset.quoteProvenance);
-    triggerDownload(csv, 'text/csv;charset=utf-8', `${selectedSymbol}_${activeDateFrom}_to_${activeDateTo}_ticks.csv`);
+    if (displayTicks.length === 0) {
+      setStatusMessage({
+        ok: false,
+        text: `No ticks available inside ${activeDateFrom} → ${activeDateTo} for ${selectedSymbol} to export.`,
+      });
+      return;
+    }
+    const csv = buildNormalizedTicksCsv(displayTicks, decimals, selectedDataset.quoteProvenance);
+    triggerDownload(
+      csv,
+      'text/csv;charset=utf-8',
+      `${selectedSymbol}_${activeDateFrom}_to_${activeDateTo}_ticks.csv`
+    );
+    setStatusMessage({
+      ok: true,
+      text: `Exported ${displayTicks.length.toLocaleString()} normalized ticks for ${selectedSymbol} (${activeDateFrom} → ${activeDateTo}).`,
+    });
   };
 
   const handleExportOhlcBarsCsv = () => {
-    if (activeTicks.length === 0) return;
+    if (displayTicks.length === 0) {
+      setStatusMessage({
+        ok: false,
+        text: `No ticks available inside ${activeDateFrom} → ${activeDateTo} to aggregate into ${activeTimeframe} bars.`,
+      });
+      return;
+    }
     const { csv, barCount } = buildOhlcBarsCsv(
-      activeTicks,
+      displayTicks,
       selectedSymbol,
       activeTimeframe,
       decimals
     );
-    if (barCount === 0) return;
+    if (barCount === 0) {
+      setStatusMessage({
+        ok: false,
+        text: `Unable to aggregate ${activeTimeframe} OHLC bars from ${displayTicks.length} ticks.`,
+      });
+      return;
+    }
     triggerDownload(
       csv,
       'text/csv;charset=utf-8',
       `${selectedSymbol}_${activeTimeframe}_${activeDateFrom}_to_${activeDateTo}_bars.csv`
     );
+    setStatusMessage({
+      ok: true,
+      text: `Exported ${barCount.toLocaleString()} ${activeTimeframe} OHLC bars for ${selectedSymbol} (${activeDateFrom} → ${activeDateTo}).`,
+    });
   };
 
   const handleExportNormalizedJson = () => {
-    if (activeTicks.length === 0) return;
-    const datasetProvenance =
-      selectedDataset.quoteProvenance ||
-      inferTickQuoteProvenance(activeTicks[0]?.flags, selectedDataset.provider);
-    const payload = {
-      symbol: selectedDataset.symbol,
+    if (displayTicks.length === 0) {
+      setStatusMessage({
+        ok: false,
+        text: `No ticks available inside ${activeDateFrom} → ${activeDateTo} for ${selectedSymbol} JSON export.`,
+      });
+      return;
+    }
+    const payload = buildNormalizedTicksJsonPayload({
+      dataset: selectedDataset,
+      ticks: displayTicks,
       dateFrom: activeDateFrom,
       dateTo: activeDateTo,
-      provenanceType: selectedDataset.provenanceType,
-      quoteProvenance: datasetProvenance,
-      isSynthetic: selectedDataset.isSynthetic,
-      provider: selectedDataset.provider,
-      tickCount: activeTicks.length,
-      ticks: activeTicks.map((t) => ({
-        ...t,
-        quoteProvenance: inferTickQuoteProvenance(t.flags, t.source, t.quoteProvenance || datasetProvenance),
-      })),
-    };
+    });
     triggerDownload(
       JSON.stringify(payload, null, 2),
       'application/json',
       `${selectedSymbol}_${activeDateFrom}_to_${activeDateTo}_ticks.json`
     );
+    setStatusMessage({
+      ok: true,
+      text: `Exported ${payload.tickCount.toLocaleString()} JSON ticks with provenance "${payload.quoteProvenance}" (${payload.storageScope}).`,
+    });
   };
+
+  const selectedScopeBadge = describeStorageScope(
+    selectedCloudManifest ? 'cloud_persisted' : selectedDataset.storageScope,
+    selectedCloudManifest
+  );
+  const canStreamCloudWindow = Boolean((selectedArchive || selectedCloudManifest) && onHydrateArchiveWindow);
 
   return (
     <div className="p-4 sm:p-6 space-y-5 text-slate-900">
@@ -264,7 +402,7 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
             Historical Market Data &amp; Tick Provenance Centre
           </h2>
           <p className="text-xs text-slate-300 max-w-2xl">
-            Synthetic, OHLC-derived Spot bars, and uploaded CSV broker tick feeds are strictly separated. Cross-instrument proxies (such as EURUSDT or PAXGUSDT) are disabled.
+            Synthetic, OHLC-derived Spot bars, shared multi-year archives, and personal cloud/cached CSV tick feeds are strictly separated with full provenance tracking.
           </p>
           {integrations && (
             <div className="flex flex-wrap items-center gap-2 pt-1 text-[10px] font-mono">
@@ -374,7 +512,7 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
               </span>
             </div>
             <span className="text-xs text-slate-500">
-              Select an instrument to inspect tick provenance, spread bounds, and gaps
+              Select an instrument to inspect storage scope, tick provenance, spread bounds, and gaps
             </span>
           </div>
 
@@ -431,7 +569,7 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
             <thead>
               <tr className="border-b border-slate-200 text-slate-600 bg-slate-50">
                 <th className="py-2.5 px-4 font-semibold">Symbol</th>
-                <th className="py-2.5 px-3 font-semibold">Provenance</th>
+                <th className="py-2.5 px-3 font-semibold">Provenance &amp; Storage</th>
                 <th className="py-2.5 px-3 font-semibold">Data Provider &amp; Notes</th>
                 <th className="py-2.5 px-3 font-semibold">Coverage</th>
                 <th className="py-2.5 px-3 font-semibold text-right">Real Ticks</th>
@@ -451,6 +589,7 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
                 filteredDatasets.map((ds) => {
                   const isSelected = ds.symbol === selectedSymbol;
                   const sharedArchive = archiveSummaries[ds.symbol];
+                  const userCloudManifest = cloudUserManifests[ds.symbol];
                   const resolvedQuoteProv: TickQuoteProvenance =
                     sharedArchive?.quoteProvenance ||
                     ds.quoteProvenance ||
@@ -470,6 +609,22 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
                     ? `${qpInfo.label} (${sharedArchive.chunkCount} chunks)`
                     : qpInfo.label;
 
+                  const scopeBadge = describeStorageScope(
+                    userCloudManifest
+                      ? 'cloud_persisted'
+                      : ds.storageScope || (sharedArchive ? 'shared_archive' : ds.isSynthetic ? 'synthetic_preset' : 'session_only'),
+                    userCloudManifest
+                  );
+
+                  const canDeletePrivate =
+                    Boolean(onDeleteDatasetOverride) &&
+                    !ds.isSynthetic &&
+                    (Boolean(userCloudManifest) ||
+                      ds.storageScope === 'cloud_persisted' ||
+                      ds.storageScope === 'browser_cached' ||
+                      ds.storageScope === 'session_only' ||
+                      !sharedArchive);
+
                   return (
                     <tr
                       key={ds.symbol}
@@ -484,14 +639,23 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
                           {ds.assetClass}
                         </div>
                       </td>
-                      <td className="py-2.5 px-3 whitespace-nowrap">
-                        <span
-                          className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-semibold border ${provenanceBadge}`}
-                        >
-                          {provenanceText}
-                        </span>
+                      <td className="py-2.5 px-3 whitespace-nowrap space-y-1">
+                        <div>
+                          <span
+                            className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-semibold border ${provenanceBadge}`}
+                          >
+                            {provenanceText}
+                          </span>
+                        </div>
+                        <div>
+                          <span
+                            className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-medium border ${scopeBadge.style}`}
+                          >
+                            {scopeBadge.label}
+                          </span>
+                        </div>
                         {ds.isIncomplete && (
-                          <div className="text-[10px] text-amber-700 font-medium mt-0.5">
+                          <div className="text-[10px] text-amber-700 font-medium">
                             Incomplete Archive
                           </div>
                         )}
@@ -521,20 +685,27 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
                       >
                         <div className="inline-flex items-center justify-end gap-2">
                           <span>{ds.isSynthetic ? 'SYNTH' : `${ds.qualityScore.toFixed(1)}%`}</span>
-                          {!ds.isSynthetic && onDeleteDatasetOverride && (
+                          {canDeletePrivate && (
                             <button
                               type="button"
-                              title={`Clear uploaded/synced data for ${ds.symbol}`}
-                              aria-label={`Clear saved dataset ${ds.symbol}`}
-                              onClick={(ev) => {
+                              disabled={deletingSymbol === ds.symbol}
+                              title={`Delete saved private dataset & cloud chunks for ${ds.symbol}`}
+                              aria-label={`Delete saved dataset ${ds.symbol}`}
+                              onClick={async (ev) => {
                                 ev.stopPropagation();
-                                onDeleteDatasetOverride(ds.symbol);
-                                setStatusMessage({
-                                  ok: true,
-                                  text: `Cleared saved market data override for ${ds.symbol}.`,
-                                });
+                                if (!onDeleteDatasetOverride) return;
+                                setDeletingSymbol(ds.symbol);
+                                try {
+                                  const res = await onDeleteDatasetOverride(ds.symbol);
+                                  setStatusMessage({
+                                    ok: res.ok,
+                                    text: res.message,
+                                  });
+                                } finally {
+                                  setDeletingSymbol(null);
+                                }
                               }}
-                              className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer"
+                              className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer disabled:opacity-40"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
@@ -550,50 +721,75 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
         </div>
       </section>
 
-      {selectedArchive && onHydrateArchiveWindow && (
-        <section className="card-white-bento rounded-2xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-3 text-xs border border-cyan-200">
-          <div className="space-y-0.5">
-            <div className="font-bold text-slate-900 flex items-center gap-1.5">
-              <CloudDownload className="w-4 h-4 text-cyan-700" />
-              <span>
-                Shared Multi-Year Tick Archive Ready — {selectedArchive.symbol} (
-                {selectedArchive.totalTicks.toLocaleString()} ticks ·{' '}
-                {new Date(selectedArchive.fromUtc).toISOString().slice(0, 10)} →{' '}
-                {new Date(selectedArchive.toUtc).toISOString().slice(0, 10)})
-              </span>
-            </div>
-            <p className="text-slate-600">
-              Stream only the historical date range needed into your active backtest memory.
-            </p>
+      {/* Date Window Selection, Cloud Streaming & Bounds Reset Bar */}
+      <section className="card-white-bento rounded-2xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-3 text-xs border border-cyan-200">
+        <div className="space-y-0.5">
+          <div className="font-bold text-slate-900 flex items-center gap-1.5">
+            <CloudDownload className="w-4 h-4 text-cyan-700" />
+            <span>
+              {selectedArchive
+                ? `Shared Multi-Year Tick Archive — ${selectedArchive.symbol} (${selectedArchive.totalTicks.toLocaleString()} ticks · ${new Date(selectedArchive.fromUtc).toISOString().slice(0, 10)} → ${new Date(selectedArchive.toUtc).toISOString().slice(0, 10)})`
+                : selectedCloudManifest
+                  ? `Private Cloud Dataset — ${selectedCloudManifest.symbol} (${selectedCloudManifest.totalTicks.toLocaleString()} ticks · ${new Date(selectedCloudManifest.fromUtc).toISOString().slice(0, 10)} → ${new Date(selectedCloudManifest.toUtc).toISOString().slice(0, 10)})`
+                  : `Active Analysis Date Window — ${selectedDataset.symbol} (${selectedDataset.dateFrom} → ${selectedDataset.dateTo})`}
+            </span>
           </div>
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <input
-              type="date"
-              aria-label="Archive window start date"
-              value={windowFrom}
-              onChange={(e) => setWindowFrom(e.target.value)}
-              className="bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 font-mono text-slate-800"
-            />
-            <span className="text-slate-400">→</span>
-            <input
-              type="date"
-              aria-label="Archive window end date"
-              value={windowTo}
-              onChange={(e) => setWindowTo(e.target.value)}
-              className="bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 font-mono text-slate-800"
-            />
+          <p className="text-slate-600">
+            {canStreamCloudWindow
+              ? 'Select an active date window for backtests/exports, or stream specific chunks from Firestore into workspace memory.'
+              : 'Filter active preview, exports, and workspace simulation date bounds.'}
+          </p>
+          {!windowValidation.valid && (
+            <p className="text-rose-700 font-medium">{windowValidation.error}</p>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <input
+            type="date"
+            aria-label="Archive window start date"
+            value={windowFrom}
+            onChange={(e) => setWindowFrom(e.target.value)}
+            className="bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 font-mono text-slate-800"
+          />
+          <span className="text-slate-400">→</span>
+          <input
+            type="date"
+            aria-label="Archive window end date"
+            value={windowTo}
+            onChange={(e) => setWindowTo(e.target.value)}
+            className="bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 font-mono text-slate-800"
+          />
+          {onUpdateDateWindow && (
+            <button
+              type="button"
+              onClick={handleApplyWindow}
+              disabled={!windowValidation.valid}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 border border-slate-300 disabled:opacity-40 cursor-pointer"
+            >
+              <span>Apply Window</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleResetBounds}
+            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 cursor-pointer"
+          >
+            <span>Reset Bounds</span>
+          </button>
+          {canStreamCloudWindow && (
             <button
               type="button"
               onClick={() => void handleHydrateWindow()}
-              disabled={hydratingArchive}
+              disabled={hydratingArchive || !windowValidation.valid}
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full font-semibold text-white bg-[#0F233C] hover:bg-[#17365B] disabled:opacity-50 cursor-pointer"
             >
               <CloudDownload className="w-3.5 h-3.5 text-cyan-300" />
               <span>{hydratingArchive ? 'Streaming...' : 'Load Date Window'}</span>
             </button>
-          </div>
-        </section>
-      )}
+          )}
+        </div>
+      </section>
 
       {selectedDataset.missingPeriods && selectedDataset.missingPeriods.length > 0 && (
         <section className="bg-amber-50 border border-amber-200 rounded-2xl p-4 space-y-2 text-xs">
@@ -658,19 +854,24 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
                   )}
                 </p>
               </div>
-              <span
-                className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border ${
-                  rejected === 0 && !selectedDataset.isIncomplete
-                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                    : 'bg-amber-50 border-amber-200 text-amber-800'
-                }`}
-              >
-                {selectedDataset.isSynthetic
-                  ? 'SYNTHETIC SESSION AUDIT'
-                  : rejected > 0 || selectedDataset.gapsDetected > 0
-                    ? `${rejected} REJECTED · ${selectedDataset.gapsDetected} GAPS`
-                    : 'CLEAN HISTORICAL FEED'}
-              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border ${selectedScopeBadge.style}`}>
+                  {selectedScopeBadge.label}
+                </span>
+                <span
+                  className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border ${
+                    rejected === 0 && !selectedDataset.isIncomplete
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                      : 'bg-amber-50 border-amber-200 text-amber-800'
+                  }`}
+                >
+                  {selectedDataset.isSynthetic
+                    ? 'SYNTHETIC SESSION AUDIT'
+                    : rejected > 0 || selectedDataset.gapsDetected > 0 || selectedDataset.isIncomplete
+                      ? `${rejected} REJECTED · ${selectedDataset.gapsDetected} GAPS${selectedDataset.isIncomplete ? ' · PARTIAL' : ''}`
+                      : 'CLEAN HISTORICAL FEED'}
+                </span>
+              </div>
             </div>
 
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs">
@@ -726,14 +927,18 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
                   : `Normalized Tick Stream Preview (${selectedSymbol})`}
               </h3>
               <span className="text-xs font-mono tabular-nums text-slate-500">
-                Showing 25 of {activeTicks.length.toLocaleString()} ticks · Window {activeDateFrom} → {activeDateTo}
+                Showing {Math.min(25, displayTicks.length)} of {displayTicks.length.toLocaleString()} in-window ticks
+                {typeof totalLoadedTicks === 'number' && totalLoadedTicks > displayTicks.length
+                  ? ` (${totalLoadedTicks.toLocaleString()} loaded total)`
+                  : ''}{' '}
+                · Window {activeDateFrom} → {activeDateTo}
               </span>
             </div>
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               <button
                 type="button"
                 onClick={handleExportNormalizedCsv}
-                disabled={activeTicks.length === 0}
+                disabled={displayTicks.length === 0}
                 className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-md cursor-pointer disabled:opacity-40"
               >
                 <Download className="w-3 h-3" />
@@ -742,7 +947,7 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
               <button
                 type="button"
                 onClick={handleExportOhlcBarsCsv}
-                disabled={activeTicks.length === 0}
+                disabled={displayTicks.length === 0}
                 className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-indigo-700 bg-indigo-50 border border-indigo-200 hover:bg-indigo-100 rounded-md cursor-pointer disabled:opacity-40"
               >
                 <Download className="w-3 h-3" />
@@ -751,7 +956,7 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
               <button
                 type="button"
                 onClick={handleExportNormalizedJson}
-                disabled={activeTicks.length === 0}
+                disabled={displayTicks.length === 0}
                 className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-sky-700 bg-sky-50 border border-sky-200 hover:bg-sky-100 rounded-md cursor-pointer disabled:opacity-40"
               >
                 <Download className="w-3 h-3" />
@@ -760,42 +965,48 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
             </div>
           </div>
           <div className="overflow-x-auto max-h-80">
-            <table className="w-full text-left text-xs">
-              <thead className="sticky top-0 bg-slate-100 border-b border-slate-200 text-slate-600">
-                <tr>
-                  <th className="py-2 px-3 font-semibold">Timestamp UTC</th>
-                  <th className="py-2 px-3 font-semibold">Symbol</th>
-                  <th className="py-2 px-3 font-semibold text-right">Bid</th>
-                  <th className="py-2 px-3 font-semibold text-right">Ask</th>
-                  <th className="py-2 px-3 font-semibold text-right">Vol</th>
-                  <th className="py-2 px-3 font-semibold">Source</th>
-                  <th className="py-2 px-3 font-semibold">Quality</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-200 font-mono tabular-nums">
-                {activeTicks.slice(0, 25).map((t, i) => (
-                  <tr key={i} className="hover:bg-sky-50/50">
-                    <td className="py-1.5 px-3 text-slate-700">
-                      {new Date(t.timestampUtc).toISOString().replace('T', ' ').slice(0, 23)}
-                    </td>
-                    <td className="py-1.5 px-3 text-slate-900 font-medium">{t.symbol}</td>
-                    <td className="py-1.5 px-3 text-right text-slate-800">
-                      {t.bid.toFixed(decimals)}
-                    </td>
-                    <td className="py-1.5 px-3 text-right text-slate-800">
-                      {t.ask.toFixed(decimals)}
-                    </td>
-                    <td className="py-1.5 px-3 text-right text-slate-600">
-                      {t.volume.toFixed(2)}
-                    </td>
-                    <td className="py-1.5 px-3 text-slate-500 truncate max-w-[160px]" title={t.source}>
-                      {t.source}
-                    </td>
-                    <td className="py-1.5 px-3 text-emerald-700 font-medium">{t.qualityStatus}</td>
+            {displayTicks.length === 0 ? (
+              <div className="p-6 text-center text-xs text-slate-500">
+                No ticks fall inside <span className="font-mono font-semibold">{activeDateFrom} → {activeDateTo}</span>. Adjust the date window above, click Reset Bounds, or Load Date Window to stream archived chunks.
+              </div>
+            ) : (
+              <table className="w-full text-left text-xs">
+                <thead className="sticky top-0 bg-slate-100 border-b border-slate-200 text-slate-600">
+                  <tr>
+                    <th className="py-2 px-3 font-semibold">Timestamp UTC</th>
+                    <th className="py-2 px-3 font-semibold">Symbol</th>
+                    <th className="py-2 px-3 font-semibold text-right">Bid</th>
+                    <th className="py-2 px-3 font-semibold text-right">Ask</th>
+                    <th className="py-2 px-3 font-semibold text-right">Vol</th>
+                    <th className="py-2 px-3 font-semibold">Source</th>
+                    <th className="py-2 px-3 font-semibold">Quality</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody className="divide-y divide-slate-200 font-mono tabular-nums">
+                  {displayTicks.slice(0, 25).map((t, i) => (
+                    <tr key={i} className="hover:bg-sky-50/50">
+                      <td className="py-1.5 px-3 text-slate-700">
+                        {new Date(t.timestampUtc).toISOString().replace('T', ' ').slice(0, 23)}
+                      </td>
+                      <td className="py-1.5 px-3 text-slate-900 font-medium">{t.symbol}</td>
+                      <td className="py-1.5 px-3 text-right text-slate-800">
+                        {t.bid.toFixed(decimals)}
+                      </td>
+                      <td className="py-1.5 px-3 text-right text-slate-800">
+                        {t.ask.toFixed(decimals)}
+                      </td>
+                      <td className="py-1.5 px-3 text-right text-slate-600">
+                        {t.volume.toFixed(2)}
+                      </td>
+                      <td className="py-1.5 px-3 text-slate-500 truncate max-w-[160px]" title={t.source}>
+                        {t.source}
+                      </td>
+                      <td className="py-1.5 px-3 text-emerald-700 font-medium">{t.qualityStatus}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
           </div>
         </section>
 
@@ -804,7 +1015,7 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
             Canonical Internal Tick Schema
           </h3>
           <p className="text-xs text-slate-600">
-            Standardized record layout stored as Apache Parquet partitions prior to OHLC aggregation.
+            Standardized columnar tick storage layout used across private user Firestore chunks, shared archives, and OHLC aggregation.
           </p>
           <div className="divide-y divide-slate-200 text-xs">
             {TICK_SCHEMA_FIELDS.map((item) => (

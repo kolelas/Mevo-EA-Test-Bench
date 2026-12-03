@@ -329,7 +329,12 @@ export function chunkTicksColumnar(params: {
  * Unpacks a compact columnar chunk document back into standard TickRecord[],
  * preserving explicit quoteProvenance, flags, and optional last trade price.
  */
-export function unpackColumnarChunk(chunk: MarketArchiveChunkRecord): TickRecord[] {
+export function unpackColumnarChunk(
+  chunk: Pick<
+    MarketArchiveChunkRecord,
+    'symbol' | 'source' | 'quoteProvenance' | 'flags' | 't' | 'b' | 'a' | 'v' | 'l'
+  >
+): TickRecord[] {
   const len = Math.min(chunk.t.length, chunk.b.length, chunk.a.length, chunk.v.length);
   const out: TickRecord[] = new Array(len);
   const resolvedProvenance = inferTickQuoteProvenance(chunk.flags, chunk.source, chunk.quoteProvenance);

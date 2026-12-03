@@ -4,7 +4,7 @@
 **Independent Supervisor:** ChatGPT (Mode A: Manual Review Package / Mode B: OpenAI API Adapter)  
 **Quantitative Authority:** Agent 6 — Quantitative Researcher  
 **Runtime Environment:** Hosted Cloud Web Container (Linux) + Firebase Auth & Cloud Firestore (`hardy-handbook-tmn89`)  
-**Last Updated:** 2026-12-03 (Batch 6 — Auth UX, User Dataset Persistence, Archive Inspector & Market Workflows)  
+**Last Updated:** 2026-12-03 (Batch 7 — Authoritative Private Cloud Datasets, IndexedDB Hardening, CI Emulator Suite & Navigation Continuity)  
 
 ---
 
@@ -13,10 +13,11 @@
 These capabilities are verified by deterministic TypeScript unit/integration tests (`npm test`) and real Firestore Emulator rule verification (`npm run test:emulator`):
 
 1. **Firebase Auth, Workspace Isolation & Security Rules (`firestore.rules`, `src/firebase.ts`, `firestore.emulator.test.ts`)**
-   - Real `firestore.rules` deployed to database `ai-studio-mevoquantlab-df76e57b-e622-4745-8014-b40e6f078851`, linted cleanly (`npx eslint firestore.rules`), and tested against the real Firebase Firestore Emulator (`@firebase/rules-unit-testing@^6.0.0`, **6/6 integration tests passed**).
-   - Verified enforcement: unauthenticated access denied; unverified emails and spoofed admin claims (`email_verified: false`) rejected; self-assigned admin role escalation and client timestamp forgery blocked; Master-Gated private workspaces (`/users/{uid}/strategies`, `/users/{uid}/projects`, `/users/{uid}/backtests`, `/users/{uid}/optimisations`) strictly isolated per owner; ordinary traders can read only `published == true` archives and are blocked from draft archives, `admin_config`, `supervisor_logs`, and all archive mutations.
+   - Real `firestore.rules` deployed to database `ai-studio-mevoquantlab-df76e57b-e622-4745-8014-b40e6f078851`, linted cleanly (`npx eslint firestore.rules`), and tested against the real Firebase Firestore Emulator (`@firebase/rules-unit-testing@^6.0.0`, **9/9 integration tests passed**).
+   - Verified enforcement: unauthenticated access denied; unverified emails and spoofed admin claims (`email_verified: false`) rejected; self-assigned admin role escalation and client timestamp forgery blocked; Master-Gated private workspaces (`/users/{uid}/strategies`, `/users/{uid}/projects`, `/users/{uid}/backtests`, `/users/{uid}/optimisations`) strictly isolated per owner; private user datasets (`/users/{uid}/datasets/{symbol}` + `/chunks/{chunkId}`) strictly owner-isolated with **verified admin access explicitly denied**; ordinary traders can read only `published == true` archives and are blocked from draft archives, `admin_config`, `supervisor_logs`, and all archive mutations.
    - Index-free workspace queries (`where('ownerId', '==', uid)` + deterministic in-memory descending sort) prevent silent missing-composite-index failures.
-   - Workspace project configuration (`UserProjectConfigRecord` at `users/{uid}/projects/default`), backtest/strategy/optimisation histories, URL `?section=...` continuity (`popstate` + `replaceState`), post-auth `testFirestoreConnection()` health checks, and per-user IndexedDB custom/live datasets (`mevo_user_datasets_<uid>`) restore automatically on sign-in and surface non-silent `storageNotice` alerts if reads/writes fail.
+   - Authoritative personal dataset persistence in private Cloud Firestore (`/users/{uid}/datasets/{symbol}` + `/chunks/{chunkId}`) with daily columnar chunking, checkpointed resume (`uploadComplete`), cross-device auto-restoration on sign-in, safe full chunk + manifest deletion, and hardened IndexedDB local caching (`tx.oncomplete` strict resolution, `tx.onabort` / `QuotaExceededError` / corrupt record detection).
+   - Workspace project configuration (`UserProjectConfigRecord` at `users/{uid}/projects/default`), backtest/strategy/optimisation histories, duplicate-free `?section=...` browser Back/Forward continuity (`syncBrowserSectionHistory` + `popstate` + `replaceState` admin redirect gating), and post-auth `testFirestoreConnection()` health checks restore automatically on sign-in and surface non-silent `storageNotice` alerts on failure.
    - `AuthGate` surfaces exact `window.location.hostname` troubleshooting instructions for `auth/unauthorized-domain` and provides a direct sign-out/account-switch escape button when an unverified Google account is active.
 
 2. **Historical Market Data Provenance, Archive Management & Export Workflows (`src/engine/marketData.ts`, `src/engine/archiveManagement.ts`, `src/components/AdminArchiveView.tsx`, `src/components/MarketDataView.tsx`)**
@@ -60,7 +61,8 @@ These capabilities are verified by deterministic TypeScript unit/integration tes
 
 - `npm run lint` (`tsc --noEmit`) — **0 errors**
 - `npx eslint firestore.rules` — **0 warnings / 0 errors**
-- `npm test` — **75/75 unit & HTTP integration tests passed** (`engine.test.ts`, `quantFoundation.test.ts`, `qaHardening.test.ts`, `archiveAndTickEngine.test.ts`, `firestore.rules.test.ts`, `serverIntegration.test.ts`)
-- `npm run test:emulator` — **6/6 real Firebase Firestore Emulator rule tests passed** (`firestore.emulator.test.ts`)
+- `npm test` — **82/82 unit & HTTP integration tests passed** (`engine.test.ts`, `quantFoundation.test.ts`, `qaHardening.test.ts`, `archiveAndTickEngine.test.ts`, `navigation.test.ts`, `userDatasetStore.test.ts`, `firestore.rules.test.ts`, `serverIntegration.test.ts`)
+- `npm run test:emulator` — **9/9 real Firebase Firestore Emulator rule tests passed** (`firestore.emulator.test.ts`, also configured with Java 21 in `.github/workflows/ci.yml`)
 - `npm run build` (`vite build`) — **clean production bundle**
-- Headless Playwright verification (`playwright-cli`) against running `http://localhost:3000` — verified clean desktop/mobile rendering, AuthGate UI, admin route gating, and zero console/runtime errors.
+- Headless Playwright verification (`playwright-cli`) against running `http://localhost:3000` — verified clean desktop (`1440x900`) & mobile (`390x844`) rendering, AuthGate UI, admin route URL/redirect gating, and zero console/runtime errors.
+

@@ -90,6 +90,14 @@ function canUserAccess(opts: {
     return { allowed: true, reason: 'admin write' };
   }
 
+  if (collection === 'user_datasets' || collection === 'user_dataset_chunks') {
+    // Strictly owner-only: administrators have NO bypass on private user datasets
+    if (!targetUserId || auth.uid !== targetUserId) {
+      return { allowed: false, reason: 'PERMISSION_DENIED: strict owner isolation (no admin bypass)' };
+    }
+    return { allowed: true, reason: 'owner private dataset access' };
+  }
+
   if (collection === 'admin_config' || collection === 'supervisor_logs') {
     return isAdmin ? { allowed: true, reason: 'admin' } : { allowed: false, reason: 'PERMISSION_DENIED: admin-only resource' };
   }
@@ -228,6 +236,20 @@ test('Firestore Rules Structure & Dirty Dozen Security TDD', () => {
   );
   assert.equal(
     canUserAccess({ collection: 'supervisor_logs', op: 'list', auth: realAdmin }).allowed,
+    true
+  );
+
+  // Strict owner isolation on private user datasets: admin is denied, owner is allowed
+  assert.equal(
+    canUserAccess({ collection: 'user_datasets', op: 'get', auth: realAdmin, targetUserId: 'trader_1', docId: 'CUSTOM_EUR' }).allowed,
+    false
+  );
+  assert.equal(
+    canUserAccess({ collection: 'user_dataset_chunks', op: 'list', auth: realAdmin, targetUserId: 'trader_1' }).allowed,
+    false
+  );
+  assert.equal(
+    canUserAccess({ collection: 'user_datasets', op: 'get', auth: trader, targetUserId: 'trader_1', docId: 'CUSTOM_EUR' }).allowed,
     true
   );
 });

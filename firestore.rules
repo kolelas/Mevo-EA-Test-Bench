@@ -172,6 +172,79 @@ service cloud.firestore {
       ];
     }
 
+    function isValidUserDataset(data, userId, symbol) {
+      return data.keys().hasAll([
+          'ownerId', 'symbol', 'dataset', 'chunkCount', 'totalTicks',
+          'fromUtc', 'toUtc', 'chunkIndex', 'fingerprint',
+          'uploadComplete', 'committedChunks', 'plannedChunks',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'symbol', 'dataset', 'chunkCount', 'totalTicks',
+          'fromUtc', 'toUtc', 'chunkIndex', 'fingerprint',
+          'uploadComplete', 'committedChunks', 'plannedChunks',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && isValidSymbol(data.symbol)
+        && data.symbol == symbol
+        && data.dataset is map
+        && data.dataset.symbol == symbol
+        && data.dataset.provider is string && data.dataset.provider.size() >= 1 && data.dataset.provider.size() <= 160
+        && data.dataset.provenanceType in ['synthetic', 'downloaded', 'uploaded']
+        && (!('quoteProvenance' in data.dataset) || isValidQuoteProvenance(data.dataset.quoteProvenance))
+        && data.chunkCount is number && data.chunkCount >= 0 && data.chunkCount <= 5000
+        && data.totalTicks is number && data.totalTicks >= 0
+        && data.fromUtc is number && data.fromUtc >= 0
+        && data.toUtc is number && data.toUtc >= data.fromUtc
+        && data.chunkIndex is list && data.chunkIndex.size() <= 5000
+        && (data.chunkIndex.size() == 0 || data.chunkIndex[0] is map)
+        && data.fingerprint is string && data.fingerprint.size() >= 1 && data.fingerprint.size() <= 128
+        && data.uploadComplete is bool
+        && data.committedChunks is number && data.committedChunks >= 0
+        && data.plannedChunks is number && data.plannedChunks >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserDatasetChunk(data, userId, symbol, chunkId) {
+      return data.keys().hasAll([
+          'ownerId', 'symbol', 'chunkId', 'source', 'fromUtc', 'toUtc',
+          'count', 't', 'b', 'a', 'v', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'symbol', 'chunkId', 'source', 'quoteProvenance', 'flags',
+          'fromUtc', 'toUtc', 'count', 't', 'b', 'a', 'v', 'l',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && isValidSymbol(data.symbol)
+        && data.symbol == symbol
+        && isValidId(data.chunkId)
+        && data.chunkId == chunkId
+        && data.source is string && data.source.size() >= 1 && data.source.size() <= 120
+        && (!('quoteProvenance' in data) || isValidQuoteProvenance(data.quoteProvenance))
+        && (!('flags' in data) || (data.flags is string && data.flags.size() >= 1 && data.flags.size() <= 40))
+        && data.fromUtc is number && data.fromUtc > 0
+        && data.toUtc is number && data.toUtc >= data.fromUtc
+        && data.count is number && data.count >= 1 && data.count <= 6000
+        && data.t is list && data.t.size() == data.count && data.t.size() >= 1 && data.t.size() <= 6000
+        && data.b is list && data.b.size() == data.count
+        && data.a is list && data.a.size() == data.count
+        && data.v is list && data.v.size() == data.count
+        && (!('l' in data) || (data.l is list && data.l.size() == data.count && data.l[0] is number && data.l[0] > 0))
+        && data.t[0] is number && data.t[0] >= data.fromUtc
+        && data.t[data.t.size() - 1] is number && data.t[data.t.size() - 1] <= data.toUtc
+        && data.t[data.t.size() - 1] >= data.t[0]
+        && data.b[0] is number && data.b[0] > 0
+        && data.a[0] is number && data.a[0] >= data.b[0]
+        && data.v[0] is number && data.v[0] >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function isValidMarketArchive(data, symbol) {
       return data.keys().hasAll([
           'symbol', 'provider', 'archiveSource', 'provenanceType', 'assetClass',
@@ -426,6 +499,62 @@ service cloud.firestore {
             )
           );
         allow delete: if isValidId(projectId) && (isOwner(userId) || isAdmin());
+      }
+
+      // Master Gate on /users/{userId} for private owner-only datasets (NO admin bypass)
+      match /datasets/{symbol} {
+        allow get: if isValidId(userId) && isValidSymbol(symbol) && isOwner(userId);
+        allow list: if isValidId(userId) && isVerifiedUser() && request.auth.uid == userId && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidSymbol(symbol)
+          && isOwner(userId)
+          && isValidUserDataset(incoming(), userId, symbol)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isValidId(userId)
+          && isValidSymbol(symbol)
+          && isOwner(userId)
+          && isValidUserDataset(incoming(), userId, symbol)
+          && incoming().ownerId == existing().ownerId
+          && incoming().symbol == existing().symbol
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'dataset', 'chunkCount', 'totalTicks', 'fromUtc', 'toUtc',
+            'chunkIndex', 'fingerprint', 'uploadComplete',
+            'committedChunks', 'plannedChunks', 'updatedAt'
+          ]);
+        allow delete: if isValidId(userId) && isValidSymbol(symbol) && isOwner(userId);
+
+        // Master Gate on /users/{userId}/datasets/{symbol} for private columnar tick chunks (NO admin bypass)
+        match /chunks/{chunkId} {
+          allow get: if isValidId(userId) && isValidSymbol(symbol) && isValidId(chunkId) && isOwner(userId);
+          allow list: if isValidId(userId) && isValidSymbol(symbol) && isVerifiedUser() && request.auth.uid == userId && resource.data.ownerId == request.auth.uid;
+          allow create: if isValidId(userId)
+            && isValidSymbol(symbol)
+            && isValidId(chunkId)
+            && isOwner(userId)
+            && isValidUserDatasetChunk(incoming(), userId, symbol, chunkId)
+            && incoming().createdAt == request.time
+            && incoming().updatedAt == request.time
+            && exists(/databases/$(database)/documents/users/$(userId)/datasets/$(symbol));
+          allow update: if isValidId(userId)
+            && isValidSymbol(symbol)
+            && isValidId(chunkId)
+            && isOwner(userId)
+            && isValidUserDatasetChunk(incoming(), userId, symbol, chunkId)
+            && incoming().ownerId == existing().ownerId
+            && incoming().symbol == existing().symbol
+            && incoming().chunkId == existing().chunkId
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'source', 'quoteProvenance', 'flags', 'fromUtc', 'toUtc',
+              'count', 't', 'b', 'a', 'v', 'l', 'updatedAt'
+            ]);
+          allow delete: if isValidId(userId) && isValidSymbol(symbol) && isValidId(chunkId) && isOwner(userId);
+        }
       }
     }
 

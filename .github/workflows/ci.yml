@@ -34,8 +34,17 @@ jobs:
       - name: Lint Firestore Security Rules
         run: npx eslint firestore.rules
 
+      - name: Setup Java 21 for Firestore Emulator
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
       - name: Run test suite with coverage report
         run: npm run test:coverage
+
+      - name: Run Firestore Security Rules Emulator Suite
+        run: npm run test:emulator
 
       - name: Run Vite production build
         run: npm run build

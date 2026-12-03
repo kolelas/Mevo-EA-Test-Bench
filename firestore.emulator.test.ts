@@ -951,3 +951,334 @@ test('Emulator: Cloud compaction strips undefined fields so setDoc and updateDoc
   );
 });
 
+test('Emulator: Private user datasets (/users/{uid}/datasets + chunks) enforce Master Gate, strict admin exclusion, cross-user isolation, and chunk validation', async () => {
+  const adminDb = adminCtx().firestore();
+  const trader1Db = traderCtx(TRADER1_UID, 't1@example.com', true).firestore();
+  const trader2Db = traderCtx(TRADER2_UID, 't2@example.com', true).firestore();
+  const unverifiedDb = traderCtx('unverified_ds', 'u@example.com', false).firestore();
+  const unauthDb = unauthCtx().firestore();
+
+  const t0 = Date.UTC(2025, 1, 1, 10, 0, 0);
+  const t1 = t0 + 1000;
+
+  // 1. Master Gate: writing dataset manifest before /users/{uid} exists fails
+  await assertFails(
+    setDoc(doc(trader1Db, 'users', TRADER1_UID, 'datasets', 'EURUSD_PRIV'), {
+      ownerId: TRADER1_UID,
+      symbol: 'EURUSD_PRIV',
+      dataset: {
+        symbol: 'EURUSD_PRIV',
+        provider: 'Broker CSV',
+        provenanceType: 'uploaded',
+        quoteProvenance: 'authentic_bid_ask',
+      },
+      chunkCount: 1,
+      totalTicks: 2,
+      fromUtc: t0,
+      toUtc: t1,
+      chunkIndex: [{ chunkId: '2025_02_01_p000', fromUtc: t0, toUtc: t1, count: 2 }],
+      fingerprint: 'fp-1',
+      uploadComplete: false,
+      committedChunks: 0,
+      plannedChunks: 1,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // Create Trader 1 user profile
+  await assertSucceeds(
+    setDoc(doc(trader1Db, 'users', TRADER1_UID), {
+      uid: TRADER1_UID,
+      email: 't1@example.com',
+      displayName: 'Trader One',
+      role: 'user',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // 2. Writing a chunk before the parent dataset manifest exists must fail (Master Gate)
+  await assertFails(
+    setDoc(doc(trader1Db, 'users', TRADER1_UID, 'datasets', 'EURUSD_PRIV', 'chunks', '2025_02_01_p000'), {
+      ownerId: TRADER1_UID,
+      symbol: 'EURUSD_PRIV',
+      chunkId: '2025_02_01_p000',
+      source: 'Broker CSV',
+      quoteProvenance: 'authentic_bid_ask',
+      flags: 'BID_ASK',
+      fromUtc: t0,
+      toUtc: t1,
+      count: 2,
+      t: [t0, t1],
+      b: [1.085, 1.0851],
+      a: [1.0852, 1.0853],
+      v: [1, 2],
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // 3. Shadow field injection on dataset manifest fails
+  await assertFails(
+    setDoc(doc(trader1Db, 'users', TRADER1_UID, 'datasets', 'EURUSD_PRIV'), {
+      ownerId: TRADER1_UID,
+      symbol: 'EURUSD_PRIV',
+      dataset: {
+        symbol: 'EURUSD_PRIV',
+        provider: 'Broker CSV',
+        provenanceType: 'uploaded',
+        quoteProvenance: 'authentic_bid_ask',
+      },
+      chunkCount: 1,
+      totalTicks: 2,
+      fromUtc: t0,
+      toUtc: t1,
+      chunkIndex: [],
+      fingerprint: 'fp-1',
+      uploadComplete: false,
+      committedChunks: 0,
+      plannedChunks: 1,
+      adminOverride: true,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // 4. Valid private dataset manifest + checkpoint update succeeds
+  await assertSucceeds(
+    setDoc(doc(trader1Db, 'users', TRADER1_UID, 'datasets', 'EURUSD_PRIV'), {
+      ownerId: TRADER1_UID,
+      symbol: 'EURUSD_PRIV',
+      dataset: {
+        symbol: 'EURUSD_PRIV',
+        provider: 'Broker CSV',
+        provenanceType: 'uploaded',
+        quoteProvenance: 'authentic_bid_ask',
+      },
+      chunkCount: 0,
+      totalTicks: 0,
+      fromUtc: t0,
+      toUtc: t1,
+      chunkIndex: [],
+      fingerprint: 'fp-1',
+      uploadComplete: false,
+      committedChunks: 0,
+      plannedChunks: 1,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // 5. Malformed chunk (crossed spread / array length mismatch) is rejected
+  await assertFails(
+    setDoc(doc(trader1Db, 'users', TRADER1_UID, 'datasets', 'EURUSD_PRIV', 'chunks', 'bad_chunk'), {
+      ownerId: TRADER1_UID,
+      symbol: 'EURUSD_PRIV',
+      chunkId: 'bad_chunk',
+      source: 'Broker CSV',
+      quoteProvenance: 'authentic_bid_ask',
+      fromUtc: t0,
+      toUtc: t1,
+      count: 2,
+      t: [t0, t1],
+      b: [1.086, 1.0861],
+      a: [1.085, 1.0862],
+      v: [1, 2],
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // 6. Valid chunk write + manifest completion update succeed
+  await assertSucceeds(
+    setDoc(doc(trader1Db, 'users', TRADER1_UID, 'datasets', 'EURUSD_PRIV', 'chunks', '2025_02_01_p000'), {
+      ownerId: TRADER1_UID,
+      symbol: 'EURUSD_PRIV',
+      chunkId: '2025_02_01_p000',
+      source: 'Broker CSV',
+      quoteProvenance: 'authentic_bid_ask',
+      flags: 'BID_ASK',
+      fromUtc: t0,
+      toUtc: t1,
+      count: 2,
+      t: [t0, t1],
+      b: [1.085, 1.0851],
+      a: [1.0852, 1.0853],
+      v: [1, 2],
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  await assertSucceeds(
+    updateDoc(doc(trader1Db, 'users', TRADER1_UID, 'datasets', 'EURUSD_PRIV'), {
+      chunkCount: 1,
+      totalTicks: 2,
+      chunkIndex: [{ chunkId: '2025_02_01_p000', fromUtc: t0, toUtc: t1, count: 2 }],
+      uploadComplete: true,
+      committedChunks: 1,
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // Owner can list own datasets and chunks with where('ownerId', '==', uid)
+  const ownList = await assertSucceeds(
+    getDocs(query(collection(trader1Db, 'users', TRADER1_UID, 'datasets'), where('ownerId', '==', TRADER1_UID)))
+  );
+  assert.equal(ownList.size, 1);
+
+  // 7. STRICT ADMIN EXCLUSION: Admin CANNOT get, list, update, or delete Trader 1's private datasets or chunks
+  await assertFails(getDoc(doc(adminDb, 'users', TRADER1_UID, 'datasets', 'EURUSD_PRIV')));
+  await assertFails(
+    getDocs(query(collection(adminDb, 'users', TRADER1_UID, 'datasets'), where('ownerId', '==', TRADER1_UID)))
+  );
+  await assertFails(
+    getDoc(doc(adminDb, 'users', TRADER1_UID, 'datasets', 'EURUSD_PRIV', 'chunks', '2025_02_01_p000'))
+  );
+  await assertFails(
+    getDocs(
+      query(
+        collection(adminDb, 'users', TRADER1_UID, 'datasets', 'EURUSD_PRIV', 'chunks'),
+        where('ownerId', '==', TRADER1_UID)
+      )
+    )
+  );
+  await assertFails(
+    updateDoc(doc(adminDb, 'users', TRADER1_UID, 'datasets', 'EURUSD_PRIV'), {
+      uploadComplete: false,
+      updatedAt: serverTimestamp(),
+    })
+  );
+  await assertFails(deleteDoc(doc(adminDb, 'users', TRADER1_UID, 'datasets', 'EURUSD_PRIV')));
+  await assertFails(
+    deleteDoc(doc(adminDb, 'users', TRADER1_UID, 'datasets', 'EURUSD_PRIV', 'chunks', '2025_02_01_p000'))
+  );
+
+  // 8. Other traders, unverified, and unauthenticated users are all denied
+  await assertFails(getDoc(doc(trader2Db, 'users', TRADER1_UID, 'datasets', 'EURUSD_PRIV')));
+  await assertFails(getDoc(doc(unverifiedDb, 'users', TRADER1_UID, 'datasets', 'EURUSD_PRIV')));
+  await assertFails(getDoc(doc(unauthDb, 'users', TRADER1_UID, 'datasets', 'EURUSD_PRIV')));
+});
+
+test('Emulator: Private user dataset multi-chunk roundtrip (>11,000 ticks) and clean chunk + manifest deletion', async () => {
+  const trader1Db = traderCtx(TRADER1_UID, 't1@example.com', true).firestore();
+
+  await assertSucceeds(
+    setDoc(doc(trader1Db, 'users', TRADER1_UID), {
+      uid: TRADER1_UID,
+      email: 't1@example.com',
+      displayName: 'Trader One',
+      role: 'user',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  const dayStart = Date.UTC(2025, 2, 5, 0, 0, 0);
+  const ticks: TickRecord[] = [];
+  for (let i = 0; i < 11_100; i++) {
+    ticks.push({
+      timestampUtc: dayStart + i * 1000,
+      symbol: 'XAUUSD_PRIV',
+      bid: 2850.1 + (i % 15) * 0.01,
+      ask: 2850.3 + (i % 15) * 0.01,
+      volume: 1.25,
+      flags: 'BID_ASK',
+      quoteProvenance: 'authentic_bid_ask',
+      source: 'Private Broker Export',
+      qualityStatus: 'valid',
+    });
+  }
+
+  const { chunks, indexEntries } = chunkTicksColumnar({
+    symbol: 'XAUUSD_PRIV',
+    source: 'Private Broker Export',
+    ticks,
+    published: false,
+    partitionBy: 'day',
+    quoteProvenance: 'authentic_bid_ask',
+  });
+  assert.equal(chunks.length, 3);
+
+  await assertSucceeds(
+    setDoc(doc(trader1Db, 'users', TRADER1_UID, 'datasets', 'XAUUSD_PRIV'), {
+      ownerId: TRADER1_UID,
+      symbol: 'XAUUSD_PRIV',
+      dataset: {
+        symbol: 'XAUUSD_PRIV',
+        provider: 'Private Broker Export',
+        provenanceType: 'uploaded',
+        quoteProvenance: 'authentic_bid_ask',
+        storageScope: 'cloud_persisted',
+      },
+      chunkCount: chunks.length,
+      totalTicks: ticks.length,
+      fromUtc: ticks[0].timestampUtc,
+      toUtc: ticks[ticks.length - 1].timestampUtc,
+      chunkIndex: indexEntries,
+      fingerprint: 'fp-xau-11100',
+      uploadComplete: true,
+      committedChunks: chunks.length,
+      plannedChunks: chunks.length,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  const batch = writeBatch(trader1Db);
+  for (const ch of chunks) {
+    batch.set(doc(trader1Db, 'users', TRADER1_UID, 'datasets', 'XAUUSD_PRIV', 'chunks', ch.chunkId), {
+      ownerId: TRADER1_UID,
+      symbol: ch.symbol,
+      chunkId: ch.chunkId,
+      source: ch.source,
+      quoteProvenance: ch.quoteProvenance,
+      flags: ch.flags,
+      fromUtc: ch.fromUtc,
+      toUtc: ch.toUtc,
+      count: ch.count,
+      t: ch.t,
+      b: ch.b,
+      a: ch.a,
+      v: ch.v,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+  await assertSucceeds(batch.commit());
+
+  // Cross-session retrieval on the same owner account restores all 11,100 ticks losslessly
+  const chunkSnap = await assertSucceeds(
+    getDocs(
+      query(
+        collection(trader1Db, 'users', TRADER1_UID, 'datasets', 'XAUUSD_PRIV', 'chunks'),
+        where('ownerId', '==', TRADER1_UID)
+      )
+    )
+  );
+  assert.equal(chunkSnap.size, 3);
+  const unpacked: TickRecord[] = [];
+  for (const d of chunkSnap.docs) {
+    unpacked.push(...unpackColumnarChunk(d.data() as MarketArchiveChunkRecord));
+  }
+  unpacked.sort((a, b) => a.timestampUtc - b.timestampUtc);
+  assert.equal(unpacked.length, 11_100);
+  assert.equal(unpacked[0].quoteProvenance, 'authentic_bid_ask');
+  assert.equal(unpacked[11_099].timestampUtc, ticks[11_099].timestampUtc);
+
+  // Clean deletion removes all chunks and parent manifest
+  const delBatch = writeBatch(trader1Db);
+  for (const d of chunkSnap.docs) {
+    delBatch.delete(d.ref);
+  }
+  delBatch.delete(doc(trader1Db, 'users', TRADER1_UID, 'datasets', 'XAUUSD_PRIV'));
+  await assertSucceeds(delBatch.commit());
+
+  const afterDelManifest = await assertSucceeds(
+    getDoc(doc(trader1Db, 'users', TRADER1_UID, 'datasets', 'XAUUSD_PRIV'))
+  );
+  assert.equal(afterDelManifest.exists(), false);
+});
+
+

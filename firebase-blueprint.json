@@ -503,6 +503,164 @@
         }
       },
       "required": ["ownerId", "projectId", "activeStrategyId", "config", "createdAt", "updatedAt"]
+    },
+    "UserDataset": {
+      "title": "UserDataset",
+      "description": "Private owner-only imported CSV or live-synced market dataset manifest.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "symbol": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9_\\-]+$"
+        },
+        "dataset": {
+          "type": "object"
+        },
+        "chunkCount": {
+          "type": "number"
+        },
+        "totalTicks": {
+          "type": "number"
+        },
+        "fromUtc": {
+          "type": "number"
+        },
+        "toUtc": {
+          "type": "number"
+        },
+        "chunkIndex": {
+          "type": "array"
+        },
+        "fingerprint": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "uploadComplete": {
+          "type": "boolean"
+        },
+        "committedChunks": {
+          "type": "number"
+        },
+        "plannedChunks": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "symbol",
+        "dataset",
+        "chunkCount",
+        "totalTicks",
+        "fromUtc",
+        "toUtc",
+        "chunkIndex",
+        "fingerprint",
+        "uploadComplete",
+        "committedChunks",
+        "plannedChunks",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserDatasetChunk": {
+      "title": "UserDatasetChunk",
+      "description": "Private owner-only columnar tick slice (<=6000 ticks per doc) scoped strictly to owner.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "symbol": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9_\\-]+$"
+        },
+        "chunkId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "source": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "quoteProvenance": {
+          "type": "string",
+          "enum": [
+            "authentic_bid_ask",
+            "executed_trade_estimated_spread",
+            "ohlc_derived_estimated",
+            "synthetic_simulator"
+          ]
+        },
+        "flags": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "fromUtc": {
+          "type": "number"
+        },
+        "toUtc": {
+          "type": "number"
+        },
+        "count": {
+          "type": "number"
+        },
+        "t": {
+          "type": "array"
+        },
+        "b": {
+          "type": "array"
+        },
+        "a": {
+          "type": "array"
+        },
+        "v": {
+          "type": "array"
+        },
+        "l": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "symbol",
+        "chunkId",
+        "source",
+        "fromUtc",
+        "toUtc",
+        "count",
+        "t",
+        "b",
+        "a",
+        "v",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -525,6 +683,14 @@
     "/users/{userId}/optimisations/{strategyId}": {
       "schema": { "$ref": "#/entities/UserOptimisation" },
       "description": "User-scoped parameter optimisation summaries."
+    },
+    "/users/{userId}/datasets/{symbol}": {
+      "schema": { "$ref": "#/entities/UserDataset" },
+      "description": "Private owner-only uploaded/synced market dataset manifests; admins excluded."
+    },
+    "/users/{userId}/datasets/{symbol}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/UserDatasetChunk" },
+      "description": "Private owner-only columnar tick slices (<=6000 ticks/doc); admins excluded."
     },
     "/market_archives/{symbol}": {
       "schema": { "$ref": "#/entities/MarketArchive" },

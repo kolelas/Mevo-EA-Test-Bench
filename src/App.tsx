@@ -11,6 +11,7 @@ import {
   StrategyDefinition,
   StrategyParamValue,
   TickRecord,
+  UserDatasetCloudManifest,
 } from './types/quant';
 import { PRESET_DATASETS, PRESET_STRATEGIES } from './engine/presets';
 import { buildDataQualitySummary, generateHistoricalTicks, TickValidationSummary } from './engine/marketData';
@@ -33,19 +34,26 @@ import {
 import { validateMt5BridgeResponseEnvelope } from './engine/mt5BridgeContract';
 import { modellingToSimulationMode, resolveModellingMode } from './engine/mt5Bridge';
 import { resolveAuthorizedSection } from './engine/accessControl';
+import { readSectionFromSearch, syncBrowserSectionHistory } from './engine/navigation';
+import { filterTicksByDateWindow, validateDateWindow } from './engine/archiveManagement';
 import {
   auth,
   deleteUserBacktest,
+  deleteUserCloudDataset,
   deleteUserStrategy,
   ensureUserProfile,
   fetchMarketArchiveTicksWindow,
+  fetchUserCloudDatasetTicksWindow,
   isAdminUser,
   listMarketArchives,
   loadUserBacktests,
+  loadUserCloudDatasets,
   loadUserOptimisations,
   loadUserProjectConfig,
   loadUserStrategies,
+  sanitizeUserDatasetSymbol,
   saveUserBacktest,
+  saveUserCloudDataset,
   saveUserOptimisation,
   saveUserProjectConfig,
   saveUserStrategy,
@@ -85,6 +93,7 @@ function archiveSummaryToDatasetInfo(arc: MarketArchiveSummary): DatasetInfo {
     assetClass: arc.assetClass,
     provenanceType: arc.provenanceType || 'downloaded',
     quoteProvenance,
+    storageScope: 'shared_archive',
     isSynthetic: false,
     isIncomplete: false,
     provider: arc.provider,
@@ -116,18 +125,7 @@ function parseUtcRangeBounds(dateFrom: string, dateTo: string): { fromUtc: numbe
 
 function readSectionFromLocation(): AppSection {
   if (typeof window === 'undefined') return 'dashboard';
-  const params = new URLSearchParams(window.location.search);
-  if (params.get('autostart') === '1') return 'workspace';
-  const sec = params.get('section') as AppSection | null;
-  return sec || 'dashboard';
-}
-
-function syncSectionUrl(section: AppSection): void {
-  if (typeof window === 'undefined') return;
-  const url = new URL(window.location.href);
-  if (url.searchParams.get('section') === section) return;
-  url.searchParams.set('section', section);
-  window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+  return readSectionFromSearch(window.location.search);
 }
 
 export default function App() {
@@ -151,8 +149,11 @@ export default function App() {
 
   const [datasets, setDatasets] = useState<DatasetInfo[]>(PRESET_DATASETS);
   const [archiveSummaries, setArchiveSummaries] = useState<Record<string, MarketArchiveSummary>>({});
+  const [cloudUserManifests, setCloudUserManifests] = useState<Record<string, UserDatasetCloudManifest>>({});
   const [customTicksMap, setCustomTicksMap] = useState<Record<string, TickRecord[]>>({});
   const userDatasetEntriesRef = useRef<Record<string, UserDatasetEntry>>({});
+  const cloudUserDatasetsRef = useRef<DatasetInfo[]>([]);
+  const cloudUserManifestsRef = useRef<Record<string, UserDatasetCloudManifest>>({});
   const hydratedArchiveWindowsRef = useRef<Record<string, { fromUtc: number; toUtc: number }>>({});
   const didApplyInitialRouteRef = useRef(false);
   const projectHydratedRef = useRef(false);
@@ -197,8 +198,14 @@ export default function App() {
   const navigateSection = useCallback(
     (requested: AppSection) => {
       const authorized = resolveAuthorizedSection(requested, isAdmin);
-      setActiveSection(authorized);
-      syncSectionUrl(authorized);
+      setActiveSection((prev) => {
+        if (prev === authorized) {
+          syncBrowserSectionHistory(authorized, isAdmin, 'replace');
+          return prev;
+        }
+        syncBrowserSectionHistory(authorized, isAdmin, 'push');
+        return authorized;
+      });
     },
     [isAdmin]
   );
@@ -207,7 +214,7 @@ export default function App() {
     setActiveSection((prev) => {
       const resolved = resolveAuthorizedSection(prev, isAdmin);
       if (authReady && firebaseUser?.emailVerified) {
-        syncSectionUrl(resolved);
+        syncBrowserSectionHistory(resolved, isAdmin, 'replace');
       }
       return resolved;
     });
@@ -216,8 +223,12 @@ export default function App() {
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const handlePopState = () => {
-      const requested = readSectionFromLocation();
-      setActiveSection(resolveAuthorizedSection(requested, isAdmin));
+      const requested = readSectionFromSearch(window.location.search);
+      const authorized = resolveAuthorizedSection(requested, isAdmin);
+      if (requested !== authorized) {
+        syncBrowserSectionHistory(authorized, isAdmin, 'replace');
+      }
+      setActiveSection(authorized);
     };
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
@@ -226,7 +237,7 @@ export default function App() {
   const reportPersistenceFailure = useCallback((actionLabel: string, detail?: string) => {
     setStorageNotice({
       tone: 'error',
-      text: `${actionLabel} failed to save to disk (${detail || 'storage write error'}). Changes remain active only in this browser session.`,
+      text: `${actionLabel} failed to persist (${detail || 'storage write error'}). Changes remain active only in this browser session.`,
     });
   }, []);
 
@@ -263,21 +274,32 @@ export default function App() {
 
   const activeTicks = useMemo(() => {
     const custom = customTicksMap[activeDataset.symbol];
-    if (custom && custom.length > 0) return custom;
+    if (custom && custom.length > 0) {
+      return filterTicksByDateWindow(custom, config.dateFrom, config.dateTo);
+    }
+    if (!validateDateWindow(config.dateFrom, config.dateTo).valid) {
+      return [];
+    }
     return generateHistoricalTicks(activeDataset, config.dateFrom, config.dateTo);
   }, [customTicksMap, activeDataset, config.dateFrom, config.dateTo]);
 
   const ensureArchiveTicksForRange = useCallback(
     async (symbol: string, dateFrom: string, dateTo: string): Promise<TickRecord[]> => {
       const upper = symbol.trim().toUpperCase();
-      const archive = archiveSummaries[upper];
-      if (!archive) {
-        return customTicksMap[upper] || [];
+      const dateCheck = validateDateWindow(dateFrom, dateTo);
+      if (!dateCheck.valid) {
+        setStorageNotice({
+          tone: 'warn',
+          text: dateCheck.error || 'Invalid date range.',
+        });
+        return [];
       }
-
-      const { fromUtc, toUtc } = parseUtcRangeBounds(dateFrom, dateTo);
+      const { fromUtc, toUtc } = dateCheck;
+      const cloudManifest = cloudUserManifestsRef.current[upper];
+      const archive = archiveSummaries[upper];
       const cachedRange = hydratedArchiveWindowsRef.current[upper];
       const existingTicks = customTicksMap[upper];
+
       if (
         cachedRange &&
         existingTicks &&
@@ -285,10 +307,37 @@ export default function App() {
         cachedRange.fromUtc <= fromUtc &&
         cachedRange.toUtc >= toUtc
       ) {
-        const sliced = existingTicks.filter(
+        return existingTicks.filter(
           (t) => t.timestampUtc >= fromUtc && t.timestampUtc <= toUtc
         );
-        return sliced.length > 0 ? sliced : existingTicks;
+      }
+
+      if (cloudManifest && firebaseUser?.uid) {
+        const res = await fetchUserCloudDatasetTicksWindow({
+          uid: firebaseUser.uid,
+          manifest: cloudManifest,
+          dateFromUtc: fromUtc,
+          dateToUtc: toUtc,
+        });
+        if (!res.uploadComplete || res.missingChunks.length > 0) {
+          setStorageNotice({
+            tone: 'warn',
+            text: `${upper} cloud dataset ${
+              !res.uploadComplete
+                ? `had an interrupted upload (${cloudManifest.committedChunks}/${cloudManifest.plannedChunks} chunks)`
+                : `is missing ${res.missingChunks.length} of ${res.requestedChunks} requested chunk(s)`
+            }.`,
+          });
+        }
+        if (res.ticks.length > 0) {
+          hydratedArchiveWindowsRef.current[upper] = { fromUtc, toUtc };
+          setCustomTicksMap((prev) => ({ ...prev, [upper]: res.ticks }));
+        }
+        return res.ticks;
+      }
+
+      if (!archive) {
+        return existingTicks ? filterTicksByDateWindow(existingTicks, dateFrom, dateTo) : [];
       }
 
       const windowRes = await fetchMarketArchiveTicksWindow({
@@ -311,7 +360,7 @@ export default function App() {
       }
       return windowRes.ticks;
     },
-    [archiveSummaries, customTicksMap, isAdmin]
+    [archiveSummaries, customTicksMap, firebaseUser, isAdmin]
   );
 
   const handleHydrateArchiveWindow = useCallback(
@@ -320,15 +369,54 @@ export default function App() {
       dateFrom: string,
       dateTo: string
     ): Promise<{ ok: boolean; message: string }> => {
+      const dateCheck = validateDateWindow(dateFrom, dateTo);
+      if (!dateCheck.valid) {
+        return {
+          ok: false,
+          message: dateCheck.error || 'Invalid date range.',
+        };
+      }
+      const { fromUtc, toUtc } = dateCheck;
+      const upper = symbol.trim().toUpperCase();
       try {
-        const archive = archiveSummaries[symbol.trim().toUpperCase()];
+        const cloudManifest = cloudUserManifestsRef.current[upper];
+        if (cloudManifest && firebaseUser?.uid) {
+          const cloudRes = await fetchUserCloudDatasetTicksWindow({
+            uid: firebaseUser.uid,
+            manifest: cloudManifest,
+            dateFromUtc: fromUtc,
+            dateToUtc: toUtc,
+          });
+          if (cloudRes.ticks.length === 0) {
+            return {
+              ok: false,
+              message:
+                cloudRes.missingChunks.length > 0
+                  ? `Missing ${cloudRes.missingChunks.length} private cloud chunk(s) for ${upper} inside ${dateFrom} → ${dateTo}.`
+                  : `No cloud ticks found for ${upper} inside ${dateFrom} → ${dateTo}.`,
+            };
+          }
+          hydratedArchiveWindowsRef.current[upper] = { fromUtc, toUtc };
+          setCustomTicksMap((prev) => ({ ...prev, [upper]: cloudRes.ticks }));
+          setConfig((prev) =>
+            prev.symbol === upper ? { ...prev, dateFrom, dateTo } : prev
+          );
+          return {
+            ok: true,
+            message:
+              !cloudRes.uploadComplete || cloudRes.missingChunks.length > 0
+                ? `Loaded ${cloudRes.ticks.length.toLocaleString()} private cloud ticks for ${upper} (${dateFrom} → ${dateTo}) with completeness warning (${cloudRes.missingChunks.length} missing chunks).`
+                : `Loaded ${cloudRes.ticks.length.toLocaleString()} private cloud ticks for ${upper} (${dateFrom} → ${dateTo}).`,
+          };
+        }
+
+        const archive = archiveSummaries[upper];
         if (!archive) {
           return {
             ok: false,
-            message: `No shared cloud archive manifest found for ${symbol}.`,
+            message: `No cloud archive manifest found for ${upper}.`,
           };
         }
-        const { fromUtc, toUtc } = parseUtcRangeBounds(dateFrom, dateTo);
         const windowRes = await fetchMarketArchiveTicksWindow({
           archive,
           dateFromUtc: fromUtc,
@@ -340,27 +428,30 @@ export default function App() {
             ok: false,
             message:
               windowRes.missingChunks.length > 0
-                ? `Missing ${windowRes.missingChunks.length} archive chunk(s) in ${symbol} inside ${dateFrom} → ${dateTo}.`
-                : `No archived ticks found for ${symbol} inside ${dateFrom} → ${dateTo}.`,
+                ? `Missing ${windowRes.missingChunks.length} archive chunk(s) in ${upper} inside ${dateFrom} → ${dateTo}.`
+                : `No archived ticks found for ${upper} inside ${dateFrom} → ${dateTo}.`,
           };
         }
         hydratedArchiveWindowsRef.current[archive.symbol] = { fromUtc, toUtc };
         setCustomTicksMap((prev) => ({ ...prev, [archive.symbol]: windowRes.ticks }));
+        setConfig((prev) =>
+          prev.symbol === archive.symbol ? { ...prev, dateFrom, dateTo } : prev
+        );
         return {
           ok: true,
           message:
             windowRes.missingChunks.length > 0
-              ? `Streamed ${windowRes.ticks.length.toLocaleString()} ticks for ${symbol} (${dateFrom} → ${dateTo}), with ${windowRes.missingChunks.length} missing chunk warning(s).`
-              : `Streamed ${windowRes.ticks.length.toLocaleString()} archived ticks for ${symbol} (${dateFrom} → ${dateTo}).`,
+              ? `Streamed ${windowRes.ticks.length.toLocaleString()} ticks for ${upper} (${dateFrom} → ${dateTo}), with ${windowRes.missingChunks.length} missing chunk warning(s).`
+              : `Streamed ${windowRes.ticks.length.toLocaleString()} archived ticks for ${upper} (${dateFrom} → ${dateTo}).`,
         };
       } catch (err) {
         return {
           ok: false,
-          message: err instanceof Error ? err.message : `Failed to stream archive for ${symbol}.`,
+          message: err instanceof Error ? err.message : `Failed to stream archive for ${upper}.`,
         };
       }
     },
-    [archiveSummaries, isAdmin]
+    [archiveSummaries, firebaseUser, isAdmin]
   );
 
   const executeBacktest = useCallback(
@@ -371,6 +462,14 @@ export default function App() {
     ) => {
       const targetStrat = overrideStrategy || activeStrategy;
       const baseCfg = overrideConfig || config;
+      const dateCheck = validateDateWindow(baseCfg.dateFrom, baseCfg.dateTo);
+      if (!dateCheck.valid) {
+        setStorageNotice({
+          tone: 'error',
+          text: dateCheck.error || 'Invalid backtest date window.',
+        });
+        return;
+      }
       const targetConfig: BacktestConfig = {
         ...baseCfg,
         strategyId: targetStrat.id,
@@ -383,8 +482,15 @@ export default function App() {
 
       setIsRunning(true);
       try {
-        let targetTicks = customTicksMap[targetDataset.symbol];
-        if (archiveSummaries[targetDataset.symbol]) {
+        const localCustom = customTicksMap[targetDataset.symbol];
+        let targetTicks =
+          localCustom && localCustom.length > 0
+            ? filterTicksByDateWindow(localCustom, targetConfig.dateFrom, targetConfig.dateTo)
+            : [];
+        if (
+          cloudUserManifestsRef.current[targetDataset.symbol] ||
+          archiveSummaries[targetDataset.symbol]
+        ) {
           const streamed = await ensureArchiveTicksForRange(
             targetDataset.symbol,
             targetConfig.dateFrom,
@@ -392,7 +498,7 @@ export default function App() {
           ).catch((err) => {
             setStorageNotice({
               tone: 'warn',
-              text: `Could not stream cloud archive ticks for ${targetDataset.symbol} (${err instanceof Error ? err.message : 'network error'}). Using active local/session data.`,
+              text: `Could not stream cloud ticks for ${targetDataset.symbol} (${err instanceof Error ? err.message : 'network error'}). Using active local/session data.`,
             });
             return [] as TickRecord[];
           });
@@ -400,7 +506,13 @@ export default function App() {
             targetTicks = streamed;
           }
         }
-        if (!targetTicks || targetTicks.length === 0) {
+        if (targetTicks.length === 0 && targetDataset.isSynthetic) {
+          targetTicks = generateHistoricalTicks(
+            targetDataset,
+            targetConfig.dateFrom,
+            targetConfig.dateTo
+          );
+        } else if (targetTicks.length === 0 && (!localCustom || localCustom.length === 0)) {
           targetTicks = generateHistoricalTicks(
             targetDataset,
             targetConfig.dateFrom,
@@ -544,6 +656,7 @@ export default function App() {
       presets: PRESET_DATASETS,
       cloudArchives: archivesList,
       userEntries: Object.values(userDatasetEntriesRef.current),
+      cloudUserDatasets: cloudUserDatasetsRef.current,
       archiveToDataset: archiveSummaryToDatasetInfo,
     });
     setDatasets(merged.datasets);
@@ -561,6 +674,9 @@ export default function App() {
       if (!user) {
         projectHydratedRef.current = false;
         userDatasetEntriesRef.current = {};
+        cloudUserDatasetsRef.current = [];
+        cloudUserManifestsRef.current = {};
+        setCloudUserManifests({});
         setUserProfile(null);
         setAuthError(null);
         setSavedStrategies([]);
@@ -588,6 +704,8 @@ export default function App() {
 
       projectHydratedRef.current = false;
       userDatasetEntriesRef.current = {};
+      cloudUserDatasetsRef.current = [];
+      cloudUserManifestsRef.current = {};
       try {
         const profile = await ensureUserProfile(user);
         setUserProfile(profile);
@@ -597,11 +715,11 @@ export default function App() {
           didApplyInitialRouteRef.current = true;
           const resolvedInit = resolveAuthorizedSection(initialSection, adminAccess);
           setActiveSection(resolvedInit);
-          syncSectionUrl(resolvedInit);
+          syncBrowserSectionHistory(resolvedInit, adminAccess, 'replace');
         } else {
           setActiveSection((prev) => {
             const resolved = resolveAuthorizedSection(prev, adminAccess);
-            syncSectionUrl(resolved);
+            syncBrowserSectionHistory(resolved, adminAccess, 'replace');
             return resolved;
           });
         }
@@ -614,7 +732,8 @@ export default function App() {
           cloudBacktests,
           cloudOptimisations,
           savedProject,
-          userDatasetEntries,
+          cloudUserDatasets,
+          localDatasetCacheRes,
         ] = await Promise.all([
           testFirestoreConnection(),
           listMarketArchives(adminAccess).catch((err) => {
@@ -639,25 +758,114 @@ export default function App() {
             loadErrors.push(err instanceof Error ? `project: ${err.message}` : 'project');
             return null;
           }),
+          loadUserCloudDatasets(user.uid).catch((err) => {
+            loadErrors.push(err instanceof Error ? `cloud datasets: ${err.message}` : 'cloud datasets');
+            return [];
+          }),
           loadUserDatasetEntries(user.uid),
         ]);
 
         if (!connStatus.ok && connStatus.error) {
           loadErrors.push(connStatus.error);
         }
+        if (!localDatasetCacheRes.ok && localDatasetCacheRes.errorCode !== 'UNAVAILABLE' && localDatasetCacheRes.error) {
+          loadErrors.push(localDatasetCacheRes.error);
+        }
 
         const entryMap: Record<string, UserDatasetEntry> = {};
-        for (const entry of userDatasetEntries) {
+        for (const entry of localDatasetCacheRes.entries) {
           entryMap[entry.symbol.toUpperCase()] = entry;
         }
         userDatasetEntriesRef.current = entryMap;
 
-        const mergedMarket = applyCloudArchiveList(archivesList);
-        if (Object.keys(mergedMarket.ticksBySymbol).length > 0) {
-          setCustomTicksMap(mergedMarket.ticksBySymbol);
-        } else {
-          setCustomTicksMap({});
+        const manifestMap: Record<string, UserDatasetCloudManifest> = {};
+        const cloudDatasetsList: DatasetInfo[] = [];
+        for (const rec of cloudUserDatasets) {
+          const sym = rec.manifest.symbol.toUpperCase();
+          manifestMap[sym] = rec.manifest;
+          cloudDatasetsList.push(rec.dataset);
+          if (!rec.manifest.uploadComplete) {
+            loadErrors.push(
+              `Private cloud dataset ${sym} has an incomplete upload (${rec.manifest.committedChunks}/${rec.manifest.plannedChunks} chunks)`
+            );
+          }
         }
+        cloudUserManifestsRef.current = manifestMap;
+        cloudUserDatasetsRef.current = cloudDatasetsList;
+        setCloudUserManifests(manifestMap);
+
+        const mergedMarket = applyCloudArchiveList(archivesList);
+        const restoredTicksMap: Record<string, TickRecord[]> = { ...mergedMarket.ticksBySymbol };
+
+        // Cross-device hydration: restore personal cloud datasets whose ticks aren't cached in this browser's IndexedDB yet
+        for (const rec of cloudUserDatasets) {
+          const sym = rec.manifest.symbol.toUpperCase();
+          const localEntry = entryMap[sym];
+          const localMatchesCloud = Boolean(
+            localEntry &&
+              localEntry.dataset.dataQualityReport?.fingerprint === rec.manifest.fingerprint &&
+              localEntry.ticks.length === rec.manifest.totalTicks
+          );
+          if (localMatchesCloud && localEntry) {
+            restoredTicksMap[sym] = localEntry.ticks;
+            hydratedArchiveWindowsRef.current[sym] = {
+              fromUtc: rec.manifest.fromUtc,
+              toUtc: rec.manifest.toUtc,
+            };
+          } else if (
+            rec.manifest.chunkIndex.length > 0 &&
+            (rec.manifest.totalTicks <= 25_000 || savedProject?.config?.symbol === sym)
+          ) {
+            const hydrated = await fetchUserCloudDatasetTicksWindow({
+              uid: user.uid,
+              manifest: rec.manifest,
+              ...(rec.manifest.totalTicks > 25_000
+                ? {
+                    dateFromUtc: Math.max(rec.manifest.fromUtc, rec.manifest.toUtc - 30 * 86_400_000),
+                    dateToUtc: rec.manifest.toUtc,
+                  }
+                : {}),
+            }).catch((err) => {
+              loadErrors.push(
+                `cloud dataset ticks (${sym}): ${err instanceof Error ? err.message : 'fetch error'}`
+              );
+              return null;
+            });
+            if (hydrated) {
+              if (hydrated.missingChunks.length > 0) {
+                loadErrors.push(
+                  `Cloud dataset ${sym} missing ${hydrated.missingChunks.length} chunk(s)`
+                );
+              }
+              if (hydrated.ticks.length > 0) {
+                restoredTicksMap[sym] = hydrated.ticks;
+                hydratedArchiveWindowsRef.current[sym] = {
+                  fromUtc: hydrated.ticks[0].timestampUtc,
+                  toUtc: hydrated.ticks[hydrated.ticks.length - 1].timestampUtc,
+                };
+                if (rec.manifest.totalTicks <= 25_000) {
+                  const cacheEntry: UserDatasetEntry = {
+                    symbol: sym,
+                    dataset: rec.dataset,
+                    ticks: hydrated.ticks,
+                    updatedAt: Date.now(),
+                  };
+                  entryMap[sym] = cacheEntry;
+                  void saveUserDatasetEntry(user.uid, cacheEntry).then((cacheRes) => {
+                    if (!cacheRes.ok && cacheRes.errorCode !== 'UNAVAILABLE') {
+                      setStorageNotice({
+                        tone: 'warn',
+                        text: `Restored ${sym} from Cloud Firestore, but local IndexedDB cache write failed (${cacheRes.error}).`,
+                      });
+                    }
+                  });
+                }
+              }
+            }
+          }
+        }
+
+        setCustomTicksMap(restoredTicksMap);
 
         let resolvedEa = initialEa;
         if (cloudStrategies.length > 0) {
@@ -682,23 +890,30 @@ export default function App() {
 
         const archiveBySym = new Map(archivesList.map((a) => [a.symbol, a]));
         const savedSym = savedProject?.config?.symbol;
+        const savedCloudDataset = savedSym ? cloudDatasetsList.find((d) => d.symbol === savedSym) : undefined;
         const savedUserDataset = savedSym ? entryMap[savedSym.toUpperCase()] : undefined;
         const preferredArchive =
           (savedSym ? archiveBySym.get(savedSym) : undefined) ||
-          (!savedUserDataset ? archivesList.find((a) => a.published) || archivesList[0] : undefined) ||
+          (!savedUserDataset && !savedCloudDataset
+            ? archivesList.find((a) => a.published) || archivesList[0]
+            : undefined) ||
           null;
 
-        const targetDataset = savedUserDataset
-          ? savedUserDataset.dataset
-          : preferredArchive
-            ? archiveSummaryToDatasetInfo(preferredArchive)
-            : mergedMarket.datasets.find((d) => d.symbol === savedSym) || defaultDataset;
+        const targetDataset = savedCloudDataset
+          ? savedCloudDataset
+          : savedUserDataset
+            ? savedUserDataset.dataset
+            : preferredArchive
+              ? archiveSummaryToDatasetInfo(preferredArchive)
+              : mergedMarket.datasets.find((d) => d.symbol === savedSym) ||
+                cloudDatasetsList[0] ||
+                defaultDataset;
 
         let initialFrom = savedProject?.config?.dateFrom || targetDataset.dateFrom || '2026-09-01';
         let initialTo = savedProject?.config?.dateTo || targetDataset.dateTo || '2026-10-10';
-        let preloadedTicks: TickRecord[] = savedUserDataset ? savedUserDataset.ticks : [];
+        let preloadedTicks: TickRecord[] = restoredTicksMap[targetDataset.symbol] || [];
 
-        if (!savedUserDataset && preferredArchive) {
+        if (!savedUserDataset && !savedCloudDataset && preferredArchive) {
           const endMs = preferredArchive.toUtc || Date.now();
           const defaultStartMs = Math.max(
             preferredArchive.fromUtc || endMs - 14 * 86_400_000,
@@ -783,9 +998,14 @@ export default function App() {
         } else {
           const seedTicks =
             preloadedTicks.length > 0
-              ? preloadedTicks
+              ? filterTicksByDateWindow(preloadedTicks, initialFrom, initialTo)
               : generateHistoricalTicks(targetDataset, initialFrom, initialTo);
-          const seedRes = runBacktest(resolvedEa, targetDataset, seedTicks, restoredConfig);
+          const seedRes = runBacktest(
+            resolvedEa,
+            targetDataset,
+            seedTicks.length > 0 ? seedTicks : preloadedTicks,
+            restoredConfig
+          );
           setActiveResult(seedRes);
           setRecentResults([seedRes]);
           setHydratedUserResult(false);
@@ -1044,7 +1264,13 @@ export default function App() {
         };
       }
 
-      setCustomTicksMap((prev) => ({ ...prev, [symbol]: data.ticks }));
+      const ticksArr = data.ticks as TickRecord[];
+      const firstTs = ticksArr[0]?.timestampUtc;
+      const lastTs = ticksArr[ticksArr.length - 1]?.timestampUtc;
+      const syncedFrom = firstTs ? new Date(firstTs).toISOString().slice(0, 10) : config.dateFrom;
+      const syncedTo = lastTs ? new Date(lastTs).toISOString().slice(0, 10) : config.dateTo;
+
+      setCustomTicksMap((prev) => ({ ...prev, [symbol]: ticksArr }));
       const existingDs = datasets.find((d) => d.symbol === symbol);
       const updatedDataset: DatasetInfo | null = existingDs
         ? {
@@ -1052,9 +1278,12 @@ export default function App() {
             provider: data.provider,
             provenanceType: data.provenanceType || 'downloaded',
             quoteProvenance: 'ohlc_derived_estimated',
+            storageScope: firebaseUser?.uid ? 'cloud_persisted' : 'session_only',
             isSynthetic: Boolean(data.isSynthetic),
             isIncomplete: data.isIncomplete ?? true,
             tickCount: data.tickCount,
+            dateFrom: syncedFrom,
+            dateTo: syncedTo,
             qualityScore: data.validation?.qualityScore ?? 100,
             gapsDetected: data.validation?.gapsDetected ?? 0,
             duplicatesRemoved: data.validation?.duplicatesRemoved ?? 0,
@@ -1090,19 +1319,74 @@ export default function App() {
 
       if (updatedDataset) {
         setDatasets((prev) => prev.map((d) => (d.symbol === symbol ? updatedDataset : d)));
+        if (config.symbol === symbol) {
+          setConfig((prev) => ({
+            ...prev,
+            provider: data.provider,
+            spreadPips: data.validation?.avgSpreadPips ?? prev.spreadPips,
+            dateFrom: syncedFrom,
+            dateTo: syncedTo,
+          }));
+        }
+
         if (firebaseUser?.uid) {
+          const uid = firebaseUser.uid;
+          const cloudRes = await saveUserCloudDataset({
+            uid,
+            dataset: updatedDataset,
+            ticks: ticksArr,
+          });
+          let resolvedScope: DatasetInfo['storageScope'] = 'cloud_persisted';
+          let cloudErrorNote: string | null = null;
+          if (cloudRes.ok && cloudRes.manifest) {
+            cloudUserManifestsRef.current[symbol] = cloudRes.manifest;
+            cloudUserDatasetsRef.current = [
+              cloudRes.manifest.dataset,
+              ...cloudUserDatasetsRef.current.filter((d) => d.symbol !== symbol),
+            ];
+            setCloudUserManifests({ ...cloudUserManifestsRef.current });
+          } else {
+            resolvedScope = 'browser_cached';
+            cloudErrorNote = cloudRes.quotaExceeded
+              ? `Cloud Firestore quota exceeded (${cloudRes.committedChunks}/${cloudRes.plannedChunks} chunks committed)`
+              : cloudRes.error || 'Cloud write failed';
+          }
+
+          const finalDs: DatasetInfo = {
+            ...updatedDataset,
+            storageScope: resolvedScope,
+            ...(cloudRes.manifest ? { cloudChunkCount: cloudRes.manifest.chunkCount } : {}),
+          };
           const entry: UserDatasetEntry = {
             symbol,
-            dataset: updatedDataset,
-            ticks: data.ticks as TickRecord[],
+            dataset: finalDs,
+            ticks: ticksArr,
             updatedAt: Date.now(),
           };
           userDatasetEntriesRef.current[symbol] = entry;
-          void saveUserDatasetEntry(firebaseUser.uid, entry).then((saveRes) => {
-            if (!saveRes.ok) {
-              reportPersistenceFailure(`Browser storage for live feed "${symbol}"`, saveRes.error);
+          const cacheRes = await saveUserDatasetEntry(uid, entry);
+          if (!cacheRes.ok) {
+            if (!cloudRes.ok) {
+              resolvedScope = 'session_only';
+              finalDs.storageScope = 'session_only';
+              delete userDatasetEntriesRef.current[symbol];
+              reportPersistenceFailure(
+                `Cloud and local cache for "${symbol}"`,
+                `${cloudErrorNote}; local IndexedDB: ${cacheRes.error}`
+              );
+            } else {
+              setStorageNotice({
+                tone: 'warn',
+                text: `Saved ${symbol} to Cloud Firestore (${cloudRes.committedChunks} chunks), but local IndexedDB cache failed (${cacheRes.error}).`,
+              });
             }
-          });
+          } else if (!cloudRes.ok) {
+            setStorageNotice({
+              tone: 'warn',
+              text: `${symbol} saved to local browser cache only (${cloudErrorNote}). Other devices will not see this feed until cloud sync succeeds.`,
+            });
+          }
+          setDatasets((prev) => prev.map((d) => (d.symbol === symbol ? finalDs : d)));
         } else {
           void persistRequest(
             '/api/market/datasets',
@@ -1111,19 +1395,12 @@ export default function App() {
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
                 dataset: updatedDataset,
-                ticks: (data.ticks as TickRecord[]).slice(-5000),
+                ticks: ticksArr.slice(-5000),
               }),
             },
             `Market feed "${symbol}"`
           );
         }
-      }
-      if (config.symbol === symbol) {
-        setConfig((prev) => ({
-          ...prev,
-          provider: data.provider,
-          spreadPips: data.validation?.avgSpreadPips ?? prev.spreadPips,
-        }));
       }
       return {
         ok: true,
@@ -1216,7 +1493,7 @@ export default function App() {
     summary: TickValidationSummary,
     provider: string
   ) => {
-    const symbol = rawSymbol.trim().toUpperCase().replace(/[^A-Z0-9._-]/g, '').slice(0, 24);
+    const symbol = sanitizeUserDatasetSymbol(rawSymbol);
     if (!symbol) return;
 
     setCustomTicksMap((prev) => ({ ...prev, [symbol]: summary.ticks }));
@@ -1247,6 +1524,7 @@ export default function App() {
             : 'Forex',
       provenanceType: 'uploaded',
       quoteProvenance: summary.quoteProvenance || 'authentic_bid_ask',
+      storageScope: firebaseUser?.uid ? 'cloud_persisted' : 'session_only',
       isSynthetic: false,
       isIncomplete: summary.isIncomplete,
       provider,
@@ -1285,9 +1563,11 @@ export default function App() {
     };
     const updatedDataset: DatasetInfo = {
       ...baseDataset,
+      symbol,
       provider,
       provenanceType: 'uploaded',
       quoteProvenance: summary.quoteProvenance || 'authentic_bid_ask',
+      storageScope: firebaseUser?.uid ? 'cloud_persisted' : 'session_only',
       isSynthetic: false,
       isIncomplete: summary.isIncomplete,
       tickCount: summary.ticks.length,
@@ -1310,30 +1590,97 @@ export default function App() {
         : baseDataset.dateTo,
     };
 
+    hydratedArchiveWindowsRef.current[symbol] = {
+      fromUtc: summary.firstTimestampUtc || 0,
+      toUtc: summary.lastTimestampUtc || Date.now(),
+    };
+
     setDatasets((prev) =>
       prev.some((d) => d.symbol === symbol)
         ? prev.map((d) => (d.symbol === symbol ? updatedDataset : d))
         : [...prev, updatedDataset]
     );
 
+    setConfig((prev) => ({
+      ...prev,
+      symbol,
+      provider,
+      spreadPips: updatedDataset.avgSpreadPips,
+      dateFrom: updatedDataset.dateFrom,
+      dateTo: updatedDataset.dateTo,
+    }));
+
     if (firebaseUser?.uid) {
-      const entry: UserDatasetEntry = {
-        symbol,
-        dataset: updatedDataset,
-        ticks: summary.ticks,
-        updatedAt: Date.now(),
-      };
-      userDatasetEntriesRef.current[symbol] = entry;
-      void saveUserDatasetEntry(firebaseUser.uid, entry).then((saveRes) => {
-        if (!saveRes.ok) {
-          reportPersistenceFailure(`Browser storage for CSV "${symbol}"`, saveRes.error);
+      const uid = firebaseUser.uid;
+      void (async () => {
+        const cloudRes = await saveUserCloudDataset({
+          uid,
+          dataset: updatedDataset,
+          ticks: summary.ticks,
+        });
+        let resolvedScope: DatasetInfo['storageScope'] = 'cloud_persisted';
+        let cloudErrorNote: string | null = null;
+        if (cloudRes.ok && cloudRes.manifest) {
+          cloudUserManifestsRef.current[symbol] = cloudRes.manifest;
+          cloudUserDatasetsRef.current = [
+            cloudRes.manifest.dataset,
+            ...cloudUserDatasetsRef.current.filter((d) => d.symbol !== symbol),
+          ];
+          setCloudUserManifests({ ...cloudUserManifestsRef.current });
+        } else {
+          resolvedScope = 'browser_cached';
+          cloudErrorNote = cloudRes.quotaExceeded
+            ? `Cloud Firestore quota exceeded (${cloudRes.committedChunks}/${cloudRes.plannedChunks} chunks committed)`
+            : cloudRes.error || 'Cloud dataset upload failed';
         }
-      });
+
+        const finalDs: DatasetInfo = {
+          ...updatedDataset,
+          storageScope: resolvedScope,
+          isIncomplete: updatedDataset.isIncomplete || (!cloudRes.ok && cloudRes.committedChunks > 0),
+          ...(cloudRes.manifest
+            ? {
+                cloudChunkCount: cloudRes.manifest.chunkCount,
+                cloudSyncedAt: cloudRes.manifest.dataset.cloudSyncedAt,
+              }
+            : {}),
+        };
+
+        const entry: UserDatasetEntry = {
+          symbol,
+          dataset: finalDs,
+          ticks: summary.ticks,
+          updatedAt: Date.now(),
+        };
+        userDatasetEntriesRef.current[symbol] = entry;
+        const cacheRes = await saveUserDatasetEntry(uid, entry);
+        if (!cacheRes.ok) {
+          if (!cloudRes.ok) {
+            finalDs.storageScope = 'session_only';
+            delete userDatasetEntriesRef.current[symbol];
+            reportPersistenceFailure(
+              `Cloud and local storage for CSV "${symbol}"`,
+              `${cloudErrorNote}; browser IndexedDB: ${cacheRes.error}`
+            );
+          } else {
+            setStorageNotice({
+              tone: 'warn',
+              text: `Uploaded ${symbol} to Cloud Firestore (${cloudRes.committedChunks} chunks), but local IndexedDB cache failed (${cacheRes.error}).`,
+            });
+          }
+        } else if (!cloudRes.ok) {
+          setStorageNotice({
+            tone: 'warn',
+            text: `Saved ${symbol} to local browser cache only (${cloudErrorNote}). Re-upload after clearing space or reconnecting to sync across devices.`,
+          });
+        }
+        setDatasets((prev) => prev.map((d) => (d.symbol === symbol ? finalDs : d)));
+      })();
     } else {
       if (summary.ticks.length > 5000) {
         setStorageNotice({
           tone: 'warn',
-          text: `Loaded all ${summary.ticks.length.toLocaleString()} ${symbol} ticks into the active session. Disk persistence stores up to 5,000 ticks per symbol; re-upload the full CSV after a reload for complete tick depth.`,
+          text: `Loaded all ${summary.ticks.length.toLocaleString()} ${symbol} ticks into the active session. Local fallback persists up to 5,000 ticks per symbol; re-upload the full CSV after a reload for complete tick depth.`,
         });
       }
 
@@ -1350,22 +1697,62 @@ export default function App() {
         `Market dataset "${symbol}"`
       );
     }
-
-    setConfig((prev) => ({
-      ...prev,
-      symbol,
-      provider,
-      spreadPips: updatedDataset.avgSpreadPips,
-    }));
   };
 
-  const handleDeleteDatasetOverride = (symbol: string) => {
-    delete userDatasetEntriesRef.current[symbol.toUpperCase()];
+  const handleDeleteDatasetOverride = async (
+    rawSymbol: string
+  ): Promise<{ ok: boolean; message: string }> => {
+    const symbol = rawSymbol.trim().toUpperCase();
+    const prevEntry = userDatasetEntriesRef.current[symbol];
+    const prevManifest = cloudUserManifestsRef.current[symbol];
+
+    if (firebaseUser?.uid) {
+      const [cloudDelRes, localDelRes] = await Promise.all([
+        prevManifest || cloudUserManifestsRef.current[sanitizeUserDatasetSymbol(symbol)]
+          ? deleteUserCloudDataset(firebaseUser.uid, symbol)
+          : Promise.resolve<{ ok: boolean; deletedChunks: number; error?: string }>({
+              ok: true,
+              deletedChunks: 0,
+            }),
+        deleteUserDatasetEntry(firebaseUser.uid, symbol),
+      ]);
+
+      const localFailed = !localDelRes.ok && localDelRes.errorCode !== 'UNAVAILABLE';
+      if (!cloudDelRes.ok || localFailed) {
+        const reason = [
+          !cloudDelRes.ok ? `cloud: ${cloudDelRes.error}` : '',
+          localFailed ? `browser cache: ${localDelRes.error}` : '',
+        ]
+          .filter(Boolean)
+          .join('; ');
+        reportPersistenceFailure(`Delete private dataset "${symbol}"`, reason);
+        return {
+          ok: false,
+          message: `Failed to completely delete ${symbol} (${reason}).`,
+        };
+      }
+    } else {
+      await persistRequest(
+        `/api/market/datasets/${encodeURIComponent(symbol)}`,
+        { method: 'DELETE' },
+        `Reset dataset "${symbol}"`
+      );
+    }
+
+    delete userDatasetEntriesRef.current[symbol];
+    delete cloudUserManifestsRef.current[symbol];
+    delete hydratedArchiveWindowsRef.current[symbol];
+    cloudUserDatasetsRef.current = cloudUserDatasetsRef.current.filter(
+      (d) => d.symbol.toUpperCase() !== symbol
+    );
+    setCloudUserManifests({ ...cloudUserManifestsRef.current });
+
     setCustomTicksMap((prev) => {
       const next = { ...prev };
       delete next[symbol];
       return next;
     });
+
     const arc = archiveSummaries[symbol];
     const restoreTarget = arc
       ? archiveSummaryToDatasetInfo(arc)
@@ -1383,21 +1770,17 @@ export default function App() {
         symbol: fallback.symbol,
         provider: fallback.provider,
         spreadPips: fallback.avgSpreadPips,
+        dateFrom: fallback.dateFrom,
+        dateTo: fallback.dateTo,
       }));
     }
-    if (firebaseUser?.uid) {
-      void deleteUserDatasetEntry(firebaseUser.uid, symbol).then((delRes) => {
-        if (!delRes.ok) {
-          reportPersistenceFailure(`Remove local dataset "${symbol}"`, delRes.error);
-        }
-      });
-    } else {
-      void persistRequest(
-        `/api/market/datasets/${encodeURIComponent(symbol)}`,
-        { method: 'DELETE' },
-        `Reset dataset "${symbol}"`
-      );
-    }
+
+    return {
+      ok: true,
+      message: restoreTarget
+        ? `Removed private override for ${symbol} and restored baseline feed (${restoreTarget.provider}).`
+        : `Deleted private dataset ${symbol}${prevManifest ? ` and all ${prevManifest.chunkCount} cloud chunk(s)` : prevEntry ? ' from local cache' : ''}.`,
+    };
   };
 
   // Map the 3 visual panels from the reference image:
@@ -1506,10 +1889,22 @@ export default function App() {
                 navigateSection('optimisation');
               }}
               onSelectResult={(res) => {
+                let targetStrat = activeStrategy;
+                if (res.config.strategyId !== activeStrategy.id) {
+                  const matchedSaved = savedStrategies.find((s) => s.id === res.config.strategyId);
+                  const matchedPreset = PRESET_STRATEGIES.find((p) => p.id === res.config.strategyId);
+                  const found = matchedSaved || (matchedPreset ? resetStrategyParamsToDefaults(matchedPreset) : null);
+                  if (found) {
+                    targetStrat = found;
+                    setActiveStrategy(found);
+                    setImportedMode(Boolean(matchedSaved && !matchedPreset));
+                    setOptimisationSummary(userOptimisationsMap[found.id] ?? null);
+                  }
+                }
                 setActiveResult(res);
                 setConfig({
                   ...res.config,
-                  params: sanitizeParamsToStrategy(activeStrategy, res.config.params),
+                  params: sanitizeParamsToStrategy(targetStrat, res.config.params),
                 });
                 navigateSection('workspace');
               }}
@@ -1605,29 +2000,36 @@ export default function App() {
               datasets={datasets}
               selectedSymbol={config.symbol}
               activeTicks={activeTicks}
+              totalLoadedTicks={(customTicksMap[config.symbol] || activeTicks).length}
               activeDateFrom={config.dateFrom}
               activeDateTo={config.dateTo}
               activeTimeframe={config.timeframe}
               archiveSummaries={archiveSummaries}
+              cloudUserManifests={cloudUserManifests}
               onSelectSymbol={(symbol) => {
                 const ds = datasets.find((d) => d.symbol === symbol);
                 const arc = archiveSummaries[symbol];
+                const cloudMan = cloudUserManifestsRef.current[symbol];
+                const nextFrom = arc
+                  ? new Date(Math.max(arc.fromUtc, arc.toUtc - 30 * 86_400_000)).toISOString().slice(0, 10)
+                  : ds?.dateFrom || config.dateFrom;
+                const nextTo = arc ? new Date(arc.toUtc).toISOString().slice(0, 10) : ds?.dateTo || config.dateTo;
+
                 setConfig((prev) => ({
                   ...prev,
                   symbol,
                   provider: ds?.provider || prev.provider,
                   spreadPips: ds?.avgSpreadPips ?? prev.spreadPips,
-                  ...(arc
-                    ? {
-                        dateFrom: new Date(
-                          Math.max(arc.fromUtc, arc.toUtc - 30 * 86_400_000)
-                        )
-                          .toISOString()
-                          .slice(0, 10),
-                        dateTo: new Date(arc.toUtc).toISOString().slice(0, 10),
-                      }
-                    : {}),
+                  dateFrom: nextFrom,
+                  dateTo: nextTo,
                 }));
+
+                if (cloudMan && (!customTicksMap[symbol] || customTicksMap[symbol].length === 0)) {
+                  void ensureArchiveTicksForRange(symbol, nextFrom, nextTo);
+                }
+              }}
+              onUpdateDateWindow={(dateFrom, dateTo) => {
+                setConfig((prev) => ({ ...prev, dateFrom, dateTo }));
               }}
               onSyncLiveMarket={handleSyncLiveMarket}
               onHydrateArchiveWindow={handleHydrateArchiveWindow}
