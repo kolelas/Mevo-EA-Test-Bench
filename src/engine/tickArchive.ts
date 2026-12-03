@@ -1,13 +1,18 @@
 import type {
+  ArchiveChunkValidationResult,
   BacktestResult,
   EquityPoint,
   MarketArchiveChunkIndexEntry,
   MarketArchiveChunkRecord,
   OptimisationSearchSummary,
+  TickQuoteProvenance,
   TickRecord,
 } from '../types/quant';
+import { inferTickQuoteProvenance } from './marketData';
 
 export const MAX_TICKS_PER_ARCHIVE_CHUNK = 5_000;
+export const SAFE_ARCHIVE_CHUNK_BYTES = 750_000; // Safe margin inside Firestore's 1 MiB (1,048,576 B) limit
+export const MAX_ARCHIVE_CHUNK_BYTES = 950_000;
 
 function pad2(n: number): string {
   return String(n).padStart(2, '0');
@@ -22,10 +27,140 @@ export function buildMonthKeyUtc(timestampUtc: number): string {
   return `${d.getUTCFullYear()}_${pad2(d.getUTCMonth() + 1)}`;
 }
 
+export function buildDayKeyUtc(timestampUtc: number): string {
+  const d = new Date(timestampUtc);
+  return `${d.getUTCFullYear()}_${pad2(d.getUTCMonth() + 1)}_${pad2(d.getUTCDate())}`;
+}
+
+export function estimateFirestoreChunkBytes(chunk: Partial<MarketArchiveChunkRecord>): number {
+  const payload = {
+    symbol: chunk.symbol || '',
+    chunkId: chunk.chunkId || '',
+    published: Boolean(chunk.published),
+    source: chunk.source || '',
+    quoteProvenance: chunk.quoteProvenance || 'authentic_bid_ask',
+    flags: chunk.flags || 'BID_ASK',
+    fromUtc: chunk.fromUtc || 0,
+    toUtc: chunk.toUtc || 0,
+    count: chunk.count || 0,
+    t: chunk.t || [],
+    b: chunk.b || [],
+    a: chunk.a || [],
+    v: chunk.v || [],
+    ...(Array.isArray(chunk.l) ? { l: chunk.l } : {}),
+  };
+  const jsonBytes = new TextEncoder().encode(JSON.stringify(payload)).length;
+  // Account for Firestore field metadata + document name overhead (~25% headroom)
+  return Math.ceil(jsonBytes * 1.25) + 512;
+}
+
+export function validateArchiveChunkRecord(
+  chunk: Partial<MarketArchiveChunkRecord> | null | undefined
+): ArchiveChunkValidationResult {
+  const errors: string[] = [];
+  if (!chunk || typeof chunk !== 'object') {
+    return { valid: false, estimatedBytes: 0, errors: ['Chunk must be an object.'] };
+  }
+
+  const symbol = typeof chunk.symbol === 'string' ? chunk.symbol.trim() : '';
+  const chunkId = typeof chunk.chunkId === 'string' ? chunk.chunkId.trim() : '';
+  const source = typeof chunk.source === 'string' ? chunk.source.trim() : '';
+
+  if (!/^[A-Z0-9_-]{1,32}$/.test(symbol)) {
+    errors.push(`Invalid chunk symbol "${symbol}".`);
+  }
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(chunkId)) {
+    errors.push(`Invalid chunkId "${chunkId}".`);
+  }
+  if (typeof chunk.published !== 'boolean') {
+    errors.push('Chunk published flag must be boolean.');
+  }
+  if (!source || source.length > 120) {
+    errors.push('Chunk source label must be 1..120 characters.');
+  }
+
+  const count = chunk.count;
+  const fromUtc = chunk.fromUtc;
+  const toUtc = chunk.toUtc;
+  if (typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count > 6_000) {
+    errors.push(`Invalid chunk count (${String(count)}).`);
+  }
+  if (typeof fromUtc !== 'number' || !Number.isFinite(fromUtc) || fromUtc <= 0) {
+    errors.push(`Invalid fromUtc (${String(fromUtc)}).`);
+  }
+  if (typeof toUtc !== 'number' || !Number.isFinite(toUtc) || toUtc < (fromUtc || 0)) {
+    errors.push(`Invalid toUtc (${String(toUtc)} < ${String(fromUtc)}).`);
+  }
+
+  const { t, b, a, v, l } = chunk;
+  if (!Array.isArray(t) || !Array.isArray(b) || !Array.isArray(a) || !Array.isArray(v)) {
+    errors.push('Columnar arrays t, b, a, v are required.');
+  } else {
+    if (typeof count === 'number' && (t.length !== count || b.length !== count || a.length !== count || v.length !== count)) {
+      errors.push(
+        `Columnar array length mismatch: count=${count}, t=${t.length}, b=${b.length}, a=${a.length}, v=${v.length}.`
+      );
+    }
+    if (l !== undefined && (!Array.isArray(l) || l.length !== t.length)) {
+      errors.push(`Optional last price array length mismatch (l=${Array.isArray(l) ? l.length : 'invalid'}, t=${t.length}).`);
+    }
+
+    let prevT = -Infinity;
+    for (let i = 0; i < t.length; i++) {
+      const ti = t[i];
+      const bi = b[i];
+      const ai = a[i];
+      const vi = v[i];
+      if (!Number.isFinite(ti) || ti <= 0) {
+        errors.push(`Non-finite/non-positive timestamp at index ${i}.`);
+        break;
+      }
+      if (ti < prevT) {
+        errors.push(`Non-monotonic timestamp at index ${i} (${ti} < ${prevT}).`);
+        break;
+      }
+      prevT = ti;
+
+      if (!Number.isFinite(bi) || !Number.isFinite(ai) || bi <= 0 || ai <= 0 || ai < bi) {
+        errors.push(`Invalid or crossed Bid/Ask quote at index ${i} (bid=${bi}, ask=${ai}).`);
+        break;
+      }
+      if (!Number.isFinite(vi) || vi < 0) {
+        errors.push(`Invalid volume at index ${i} (${vi}).`);
+        break;
+      }
+      if (l && (!Number.isFinite(l[i]) || l[i] <= 0)) {
+        errors.push(`Invalid last trade price at index ${i} (${l[i]}).`);
+        break;
+      }
+    }
+
+    if (t.length > 0 && typeof fromUtc === 'number' && typeof toUtc === 'number') {
+      if (t[0] !== fromUtc || t[t.length - 1] !== toUtc) {
+        errors.push(`Chunk bounds [${fromUtc}, ${toUtc}] do not match t[0]=${t[0]} / t[last]=${t[t.length - 1]}.`);
+      }
+    }
+  }
+
+  const estimatedBytes = estimateFirestoreChunkBytes(chunk);
+  if (estimatedBytes > MAX_ARCHIVE_CHUNK_BYTES) {
+    errors.push(
+      `Chunk payload (${estimatedBytes.toLocaleString()} B est.) exceeds safe Firestore 1 MiB safety cap (${MAX_ARCHIVE_CHUNK_BYTES.toLocaleString()} B).`
+    );
+  }
+
+  return {
+    valid: errors.length === 0,
+    estimatedBytes,
+    errors,
+  };
+}
+
 /**
  * Partitions an arbitrarily large sorted/unsorted tick array into time-ordered
- * columnar chunks (<= MAX_TICKS_PER_ARCHIVE_CHUNK per chunk) keyed by YYYY_MM_pNNN.
- * Safe for multi-year datasets inside 1 MiB Firestore documents.
+ * columnar chunks (<= MAX_TICKS_PER_ARCHIVE_CHUNK & <= SAFE_ARCHIVE_CHUNK_BYTES per chunk)
+ * keyed by either YYYY_MM_pNNN ('month') or YYYY_MM_DD_pNNN ('day').
+ * Preserves quoteProvenance, flags, and optional last trade prices losslessly.
  */
 export function chunkTicksColumnar(params: {
   symbol: string;
@@ -33,6 +168,11 @@ export function chunkTicksColumnar(params: {
   ticks: TickRecord[];
   published: boolean;
   maxTicksPerChunk?: number;
+  maxChunkBytes?: number;
+  partitionBy?: 'month' | 'day';
+  quoteProvenance?: TickQuoteProvenance;
+  flags?: string;
+  includeLastPrices?: boolean;
 }): {
   chunks: MarketArchiveChunkRecord[];
   indexEntries: MarketArchiveChunkIndexEntry[];
@@ -43,6 +183,11 @@ export function chunkTicksColumnar(params: {
     ticks,
     published,
     maxTicksPerChunk = MAX_TICKS_PER_ARCHIVE_CHUNK,
+    maxChunkBytes = SAFE_ARCHIVE_CHUNK_BYTES,
+    partitionBy = 'month',
+    quoteProvenance,
+    flags,
+    includeLastPrices = false,
   } = params;
 
   const cleanSymbol = symbol.trim().toUpperCase();
@@ -59,7 +204,8 @@ export function chunkTicksColumnar(params: {
         Number.isFinite(tick.bid) &&
         Number.isFinite(tick.ask) &&
         tick.bid > 0 &&
-        tick.ask >= tick.bid
+        tick.ask >= tick.bid &&
+        (!Number.isFinite(tick.volume) || tick.volume >= 0)
     )
     .sort((a, b) => a.timestampUtc - b.timestampUtc);
 
@@ -67,63 +213,112 @@ export function chunkTicksColumnar(params: {
     return { chunks: [], indexEntries: [] };
   }
 
-  // Group strictly by UTC month, then split each month cleanly into <= limit slices
-  const byMonth = new Map<string, TickRecord[]>();
+  // Global exact deduplication prior to slicing across chunk boundaries
+  const deduped: TickRecord[] = [];
+  let prevT = -1;
+  let prevB = -1;
+  let prevA = -1;
   for (const tick of sorted) {
-    const key = buildMonthKeyUtc(tick.timestampUtc);
-    const bucket = byMonth.get(key);
+    if (tick.timestampUtc === prevT && tick.bid === prevB && tick.ask === prevA) {
+      continue;
+    }
+    deduped.push(tick);
+    prevT = tick.timestampUtc;
+    prevB = tick.bid;
+    prevA = tick.ask;
+  }
+
+  const resolvedFlags = flags || deduped[0]?.flags || 'BID_ASK';
+  const resolvedProvenance = inferTickQuoteProvenance(
+    resolvedFlags,
+    source,
+    quoteProvenance ?? deduped[0]?.quoteProvenance
+  );
+  const hasAnyLast =
+    includeLastPrices ||
+    resolvedProvenance === 'executed_trade_estimated_spread' ||
+    deduped.some((t) => typeof t.last === 'number' && Number.isFinite(t.last) && t.last > 0);
+
+  const byPartition = new Map<string, TickRecord[]>();
+  for (const tick of deduped) {
+    const key = partitionBy === 'day' ? buildDayKeyUtc(tick.timestampUtc) : buildMonthKeyUtc(tick.timestampUtc);
+    const bucket = byPartition.get(key);
     if (bucket) {
       bucket.push(tick);
     } else {
-      byMonth.set(key, [tick]);
+      byPartition.set(key, [tick]);
     }
   }
 
   const chunks: MarketArchiveChunkRecord[] = [];
   const indexEntries: MarketArchiveChunkIndexEntry[] = [];
 
-  for (const [monthKey, monthTicks] of byMonth.entries()) {
+  for (const [partitionKey, partTicks] of byPartition.entries()) {
     let part = 0;
-    for (let offset = 0; offset < monthTicks.length; offset += limit) {
-      const slice = monthTicks.slice(offset, offset + limit);
-      const chunkId = `${monthKey}_p${pad3(part)}`;
-      part += 1;
+    let offset = 0;
+    while (offset < partTicks.length) {
+      let take = Math.min(limit, partTicks.length - offset);
+      let candidateChunk: MarketArchiveChunkRecord | null = null;
 
-      const t: number[] = new Array(slice.length);
-      const b: number[] = new Array(slice.length);
-      const a: number[] = new Array(slice.length);
-      const v: number[] = new Array(slice.length);
+      while (take >= 1) {
+        const slice = partTicks.slice(offset, offset + take);
+        const chunkId = `${partitionKey}_p${pad3(part)}`;
+        const t: number[] = new Array(slice.length);
+        const b: number[] = new Array(slice.length);
+        const a: number[] = new Array(slice.length);
+        const v: number[] = new Array(slice.length);
+        const l: number[] | undefined = hasAnyLast ? new Array(slice.length) : undefined;
 
-      for (let i = 0; i < slice.length; i++) {
-        t[i] = slice[i].timestampUtc;
-        b[i] = slice[i].bid;
-        a[i] = slice[i].ask;
-        v[i] = Number.isFinite(slice[i].volume) ? slice[i].volume : 1;
+        for (let i = 0; i < slice.length; i++) {
+          t[i] = slice[i].timestampUtc;
+          b[i] = slice[i].bid;
+          a[i] = slice[i].ask;
+          v[i] = Number.isFinite(slice[i].volume) && slice[i].volume >= 0 ? slice[i].volume : 1;
+          if (l) {
+            const rawLast = slice[i].last;
+            l[i] = typeof rawLast === 'number' && Number.isFinite(rawLast) && rawLast > 0 ? rawLast : slice[i].bid;
+          }
+        }
+
+        const fromUtc = t[0];
+        const toUtc = t[t.length - 1];
+        const built: MarketArchiveChunkRecord = {
+          symbol: cleanSymbol,
+          chunkId,
+          published,
+          source: source.slice(0, 120),
+          quoteProvenance: resolvedProvenance,
+          flags: resolvedFlags.slice(0, 40),
+          fromUtc,
+          toUtc,
+          count: slice.length,
+          t,
+          b,
+          a,
+          v,
+          ...(l ? { l } : {}),
+        };
+
+        if (take === 1 || estimateFirestoreChunkBytes(built) <= maxChunkBytes) {
+          candidateChunk = built;
+          break;
+        }
+        take = Math.max(1, Math.floor(take / 2));
       }
 
-      const fromUtc = t[0];
-      const toUtc = t[t.length - 1];
-
-      chunks.push({
-        symbol: cleanSymbol,
-        chunkId,
-        published,
-        source,
-        fromUtc,
-        toUtc,
-        count: slice.length,
-        t,
-        b,
-        a,
-        v,
-      });
-
-      indexEntries.push({
-        chunkId,
-        fromUtc,
-        toUtc,
-        count: slice.length,
-      });
+      if (candidateChunk) {
+        chunks.push(candidateChunk);
+        indexEntries.push({
+          chunkId: candidateChunk.chunkId,
+          fromUtc: candidateChunk.fromUtc,
+          toUtc: candidateChunk.toUtc,
+          count: candidateChunk.count,
+        });
+        part += 1;
+        offset += take;
+      } else {
+        offset += 1;
+      }
     }
   }
 
@@ -131,19 +326,34 @@ export function chunkTicksColumnar(params: {
 }
 
 /**
- * Unpacks a compact columnar chunk document back into standard TickRecord[].
+ * Unpacks a compact columnar chunk document back into standard TickRecord[],
+ * preserving explicit quoteProvenance, flags, and optional last trade price.
  */
 export function unpackColumnarChunk(chunk: MarketArchiveChunkRecord): TickRecord[] {
   const len = Math.min(chunk.t.length, chunk.b.length, chunk.a.length, chunk.v.length);
   const out: TickRecord[] = new Array(len);
+  const resolvedProvenance = inferTickQuoteProvenance(chunk.flags, chunk.source, chunk.quoteProvenance);
+  const resolvedFlags =
+    chunk.flags ||
+    (resolvedProvenance === 'executed_trade_estimated_spread'
+      ? 'TRADE'
+      : resolvedProvenance === 'ohlc_derived_estimated'
+        ? 'OHLC_SYNTH_TICK'
+        : resolvedProvenance === 'synthetic_simulator'
+          ? 'SYNTHETIC_BID_ASK'
+          : 'BID_ASK');
+  const hasLast = Array.isArray(chunk.l) && chunk.l.length === len;
+
   for (let i = 0; i < len; i++) {
     out[i] = {
       timestampUtc: chunk.t[i],
       symbol: chunk.symbol,
       bid: chunk.b[i],
       ask: chunk.a[i],
+      ...(hasLast && chunk.l ? { last: chunk.l[i] } : {}),
       volume: chunk.v[i],
-      flags: 'BID_ASK',
+      flags: resolvedFlags,
+      quoteProvenance: resolvedProvenance,
       source: chunk.source,
       qualityStatus: 'valid',
     };
@@ -177,7 +387,9 @@ export function mergeArchiveChunkIndex(
     }
   }
 
-  const merged = Array.from(map.values()).sort((x, y) => x.fromUtc - y.fromUtc || x.chunkId.localeCompare(y.chunkId));
+  const merged = Array.from(map.values()).sort(
+    (x, y) => x.fromUtc - y.fromUtc || x.chunkId.localeCompare(y.chunkId)
+  );
   let fromUtc = 0;
   let toUtc = 0;
   let totalTicks = 0;

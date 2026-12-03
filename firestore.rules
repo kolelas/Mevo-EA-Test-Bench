@@ -146,6 +146,32 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidUserProject(data, userId, projectId) {
+      return data.keys().hasAll([
+          'ownerId', 'projectId', 'activeStrategyId', 'config', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'projectId', 'activeStrategyId', 'config', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && isValidId(data.projectId)
+        && data.projectId == projectId
+        && isValidId(data.activeStrategyId)
+        && data.config is map
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidQuoteProvenance(value) {
+      return value in [
+        'authentic_bid_ask',
+        'executed_trade_estimated_spread',
+        'ohlc_derived_estimated',
+        'synthetic_simulator'
+      ];
+    }
+
     function isValidMarketArchive(data, symbol) {
       return data.keys().hasAll([
           'symbol', 'provider', 'archiveSource', 'provenanceType', 'assetClass',
@@ -154,9 +180,9 @@ service cloud.firestore {
           'instrumentSpec', 'updatedBy', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'symbol', 'provider', 'archiveSource', 'provenanceType', 'assetClass',
-          'description', 'published', 'avgSpreadPips', 'pipSize', 'contractSize',
-          'fromUtc', 'toUtc', 'totalTicks', 'chunkCount', 'chunkIndex',
+          'symbol', 'provider', 'archiveSource', 'provenanceType', 'quoteProvenance',
+          'assetClass', 'description', 'published', 'avgSpreadPips', 'pipSize',
+          'contractSize', 'fromUtc', 'toUtc', 'totalTicks', 'chunkCount', 'chunkIndex',
           'instrumentSpec', 'dataQuality', 'updatedBy', 'createdAt', 'updatedAt'
         ])
         && isValidSymbol(data.symbol)
@@ -164,6 +190,7 @@ service cloud.firestore {
         && data.provider is string && data.provider.size() >= 1 && data.provider.size() <= 120
         && data.archiveSource in ['dukascopy', 'binance_vision', 'csv_bulk', 'mt5_export']
         && data.provenanceType in ['downloaded', 'uploaded']
+        && (!('quoteProvenance' in data) || isValidQuoteProvenance(data.quoteProvenance))
         && data.assetClass in ['Forex', 'Commodities', 'Crypto', 'Indices', 'Equities']
         && data.description is string && data.description.size() <= 500
         && data.published is bool
@@ -190,8 +217,9 @@ service cloud.firestore {
           'count', 't', 'b', 'a', 'v', 'updatedBy', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'symbol', 'chunkId', 'published', 'source', 'fromUtc', 'toUtc',
-          'count', 't', 'b', 'a', 'v', 'updatedBy', 'createdAt', 'updatedAt'
+          'symbol', 'chunkId', 'published', 'source', 'quoteProvenance', 'flags',
+          'fromUtc', 'toUtc', 'count', 't', 'b', 'a', 'v', 'l', 'updatedBy',
+          'createdAt', 'updatedAt'
         ])
         && isValidSymbol(data.symbol)
         && data.symbol == symbol
@@ -199,13 +227,22 @@ service cloud.firestore {
         && data.chunkId == chunkId
         && data.published is bool
         && data.source is string && data.source.size() >= 1 && data.source.size() <= 120
+        && (!('quoteProvenance' in data) || isValidQuoteProvenance(data.quoteProvenance))
+        && (!('flags' in data) || (data.flags is string && data.flags.size() >= 1 && data.flags.size() <= 40))
         && data.fromUtc is number && data.fromUtc > 0
         && data.toUtc is number && data.toUtc >= data.fromUtc
         && data.count is number && data.count >= 1 && data.count <= 6000
-        && data.t is list && data.t.size() >= 1 && data.t.size() <= 6000 && data.t[0] is number
-        && data.b is list && data.b.size() == data.t.size() && data.b[0] is number
-        && data.a is list && data.a.size() == data.t.size() && data.a[0] is number
-        && data.v is list && data.v.size() == data.t.size() && data.v[0] is number
+        && data.t is list && data.t.size() == data.count && data.t.size() >= 1 && data.t.size() <= 6000
+        && data.b is list && data.b.size() == data.count
+        && data.a is list && data.a.size() == data.count
+        && data.v is list && data.v.size() == data.count
+        && (!('l' in data) || (data.l is list && data.l.size() == data.count && data.l[0] is number && data.l[0] > 0))
+        && data.t[0] is number && data.t[0] >= data.fromUtc
+        && data.t[data.t.size() - 1] is number && data.t[data.t.size() - 1] <= data.toUtc
+        && data.t[data.t.size() - 1] >= data.t[0]
+        && data.b[0] is number && data.b[0] > 0
+        && data.a[0] is number && data.a[0] >= data.b[0]
+        && data.v[0] is number && data.v[0] >= 0
         && isValidId(data.updatedBy)
         && data.updatedBy == request.auth.uid
         && data.createdAt is timestamp
@@ -363,6 +400,33 @@ service cloud.firestore {
           );
         allow delete: if isValidId(strategyId) && (isOwner(userId) || isAdmin());
       }
+      // Master Gate on /users/{userId} for private project workspace config
+      match /projects/{projectId} {
+        allow get: if isValidId(projectId) && (isOwner(userId) || isAdmin());
+        allow list: if (isVerifiedUser() && request.auth.uid == userId && resource.data.ownerId == request.auth.uid) || isAdmin();
+        allow create: if isValidId(projectId)
+          && isValidUserProject(incoming(), userId, projectId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (isOwner(userId) || isAdmin())
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isValidId(projectId)
+          && isValidUserProject(incoming(), userId, projectId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().projectId == existing().projectId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            isAdmin()
+            || (
+              isOwner(userId)
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'activeStrategyId', 'config', 'updatedAt'
+              ])
+            )
+          );
+        allow delete: if isValidId(projectId) && (isOwner(userId) || isAdmin());
+      }
     }
 
     // Shared Market Tick Archives: Read-only published access for verified users, Admin-only mutations
@@ -381,10 +445,10 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
-          'provider', 'archiveSource', 'provenanceType', 'assetClass', 'description',
-          'published', 'avgSpreadPips', 'pipSize', 'contractSize', 'fromUtc', 'toUtc',
-          'totalTicks', 'chunkCount', 'chunkIndex', 'instrumentSpec', 'dataQuality',
-          'updatedBy', 'updatedAt'
+          'provider', 'archiveSource', 'provenanceType', 'quoteProvenance', 'assetClass',
+          'description', 'published', 'avgSpreadPips', 'pipSize', 'contractSize',
+          'fromUtc', 'toUtc', 'totalTicks', 'chunkCount', 'chunkIndex',
+          'instrumentSpec', 'dataQuality', 'updatedBy', 'updatedAt'
         ]);
       allow delete: if isValidSymbol(symbol) && isAdmin();
 
@@ -410,7 +474,8 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly([
-            'published', 'source', 'fromUtc', 'toUtc', 'count', 't', 'b', 'a', 'v', 'updatedBy', 'updatedAt'
+            'published', 'source', 'quoteProvenance', 'flags', 'fromUtc', 'toUtc',
+            'count', 't', 'b', 'a', 'v', 'l', 'updatedBy', 'updatedAt'
           ]);
         allow delete: if isValidSymbol(symbol) && isValidId(chunkId) && isAdmin();
       }

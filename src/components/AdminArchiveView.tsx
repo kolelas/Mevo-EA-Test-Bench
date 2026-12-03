@@ -14,17 +14,55 @@ import {
 } from 'lucide-react';
 import type {
   ArchiveSourceId,
+  DataQualitySummary,
   MarketArchiveChunkRecord,
   MarketArchiveSummary,
+  TickQuoteProvenance,
 } from '../types/quant';
 import { ARCHIVE_INSTRUMENT_PRESETS, resolveArchiveInstrumentPreset } from '../engine/archiveImporters';
-import { buildDataQualitySummary, parseCsvTicks } from '../engine/marketData';
-import { chunkTicksColumnar } from '../engine/tickArchive';
 import {
   deleteAdminMarketArchive,
   getFreshIdToken,
   saveAdminMarketArchiveBatch,
 } from '../firebase';
+
+function formatProvenanceBadgeLabel(provenance?: TickQuoteProvenance): string {
+  switch (provenance) {
+    case 'executed_trade_estimated_spread':
+      return 'Executed Trades (Est. Spread)';
+    case 'ohlc_derived_estimated':
+      return 'OHLC-Derived (Est. Spread)';
+    case 'synthetic_simulator':
+      return 'Synthetic Sandbox';
+    case 'authentic_bid_ask':
+    default:
+      return 'Authentic Bid/Ask';
+  }
+}
+
+function splitCsvLinesIntoBatches(csvText: string, maxBatchBytes = 3_500_000): string[] {
+  const lines = csvText.split(/\r?\n/);
+  const batches: string[] = [];
+  let current: string[] = [];
+  let currentBytes = 0;
+
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const lineBytes = new TextEncoder().encode(line).length + 1;
+    if (current.length > 0 && currentBytes + lineBytes > maxBatchBytes) {
+      batches.push(current.join('\n'));
+      current = [line];
+      currentBytes = lineBytes;
+    } else {
+      current.push(line);
+      currentBytes += lineBytes;
+    }
+  }
+  if (current.length > 0) {
+    batches.push(current.join('\n'));
+  }
+  return batches;
+}
 
 interface AdminArchiveViewProps {
   adminUid: string;
@@ -169,7 +207,9 @@ export const AdminArchiveView: React.FC<AdminArchiveViewProps> = ({
         const payload = (await resp.json().catch(() => ({}))) as {
           error?: string;
           ticksImported?: number;
+          quoteProvenance?: TickQuoteProvenance;
           chunks?: MarketArchiveChunkRecord[];
+          qualitySummary?: DataQualitySummary;
           warnings?: string[];
         };
 
@@ -190,15 +230,20 @@ export const AdminArchiveView: React.FC<AdminArchiveViewProps> = ({
             ).toLocaleString()} ticks) for ${cleanSym} (${targetDate})...`
           );
 
+          const resolvedProvenance: TickQuoteProvenance =
+            payload.quoteProvenance ||
+            (source === 'dukascopy' ? 'authentic_bid_ask' : 'executed_trade_estimated_spread');
+
           await saveAdminMarketArchiveBatch({
             baseManifest: {
               symbol: cleanSym,
               provider:
                 source === 'dukascopy'
                   ? `Dukascopy Historical Feed (${preset.dukascopySymbol || cleanSym}, UTC)`
-                  : `Binance Vision aggTrades (${preset.binanceSymbol || cleanSym})`,
+                  : `Binance Vision aggTrades (${preset.binanceSymbol || cleanSym}, Est. Spread)`,
               archiveSource: source as ArchiveSourceId,
               provenanceType: 'downloaded',
+              quoteProvenance: resolvedProvenance,
               assetClass: preset.assetClass,
               description: preset.description,
               published: publishOnImport,
@@ -206,8 +251,13 @@ export const AdminArchiveView: React.FC<AdminArchiveViewProps> = ({
               pipSize: preset.pipSize,
               contractSize: preset.contractSize,
               instrumentSpec: preset.instrumentSpec,
+              ...(payload.qualitySummary ? { dataQuality: payload.qualitySummary } : {}),
             },
-            chunks: chunks.map((c) => ({ ...c, published: publishOnImport })),
+            chunks: chunks.map((c) => ({
+              ...c,
+              quoteProvenance: c.quoteProvenance || resolvedProvenance,
+              published: publishOnImport,
+            })),
             uid: adminUid,
           });
 
@@ -247,57 +297,98 @@ export const AdminArchiveView: React.FC<AdminArchiveViewProps> = ({
   const handleBulkCsvArchiveUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const cleanSym = effectiveSymbol.replace(/[^A-Z0-9]/g, '');
+    const cleanSym = effectiveSymbol.replace(/[^A-Z0-9_-]/g, '');
     const preset = resolveArchiveInstrumentPreset(cleanSym);
 
     setImporting(true);
-    setProgressPct(15);
-    setProgressText(`Reading & validating ${file.name} (${(file.size / (1024 * 1024)).toFixed(1)} MB)...`);
+    setProgressPct(5);
+    setProgressText(`Reading & splitting ${file.name} (${(file.size / (1024 * 1024)).toFixed(1)} MB) for server-side validation...`);
     setStatusBanner(null);
 
     try {
       const text = await file.text();
-      const parsed = parseCsvTicks(text, cleanSym, `Admin Bulk Archive CSV (${file.name})`);
-      if (parsed.ticks.length === 0) {
-        throw new Error(`No valid Bid/Ask ticks found in ${file.name}.`);
+      const csvBatches = splitCsvLinesIntoBatches(text, 3_500_000);
+      if (csvBatches.length === 0) {
+        throw new Error(`No tick rows found in ${file.name}.`);
       }
 
-      setProgressPct(55);
-      setProgressText(
-        `Partitioning ${parsed.ticks.length.toLocaleString()} ticks into monthly columnar Firestore chunks...`
-      );
+      let importedTicks = 0;
+      let importedChunks = 0;
 
-      const { chunks } = chunkTicksColumnar({
-        symbol: cleanSym,
-        source: `Admin Bulk Archive (${file.name})`,
-        ticks: parsed.ticks,
-        published: publishOnImport,
-      });
+      for (let i = 0; i < csvBatches.length; i++) {
+        const idToken = await getFreshIdToken();
+        if (!idToken) {
+          throw new Error('Missing Firebase authentication session.');
+        }
 
-      await saveAdminMarketArchiveBatch({
-        baseManifest: {
-          symbol: cleanSym,
-          provider: `Admin Curated Archive (${file.name})`,
-          archiveSource: 'csv_bulk',
-          provenanceType: 'uploaded',
-          assetClass: preset.assetClass,
-          description: `${preset.description} · Multi-year admin CSV archive`,
-          published: publishOnImport,
-          avgSpreadPips: preset.nominalSpreadPips,
-          pipSize: preset.pipSize,
-          contractSize: preset.contractSize,
-          instrumentSpec: preset.instrumentSpec,
-          dataQuality: buildDataQualitySummary(parsed),
-        },
-        chunks,
-        uid: adminUid,
-      });
+        setProgressText(
+          `[Batch ${i + 1}/${csvBatches.length}] Validating ${file.name} on server & building columnar chunks...`
+        );
+        setProgressPct(Math.round(((i + 0.35) / csvBatches.length) * 100));
 
-      setProgressPct(100);
+        const resp = await fetch('/api/admin/archive/validate-csv', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            symbol: cleanSym,
+            csv: csvBatches[i],
+            source: `Admin Bulk Archive (${file.name})`,
+            published: publishOnImport,
+            partitionBy: 'day',
+            quoteProvenance: 'authentic_bid_ask',
+          }),
+        });
+
+        const payload = (await resp.json().catch(() => ({}))) as {
+          error?: string;
+          ticksImported?: number;
+          quoteProvenance?: TickQuoteProvenance;
+          chunks?: MarketArchiveChunkRecord[];
+          qualitySummary?: DataQualitySummary;
+        };
+
+        if (!resp.ok) {
+          throw new Error(payload.error || `Server validation failed on batch ${i + 1} (HTTP ${resp.status}).`);
+        }
+
+        const chunks = Array.isArray(payload.chunks) ? payload.chunks : [];
+        if (chunks.length > 0) {
+          await saveAdminMarketArchiveBatch({
+            baseManifest: {
+              symbol: cleanSym,
+              provider: `Admin Curated Archive (${file.name})`,
+              archiveSource: 'csv_bulk',
+              provenanceType: 'uploaded',
+              quoteProvenance: payload.quoteProvenance || 'authentic_bid_ask',
+              assetClass: preset.assetClass,
+              description: `${preset.description} · Multi-year admin CSV archive`,
+              published: publishOnImport,
+              avgSpreadPips: preset.nominalSpreadPips,
+              pipSize: preset.pipSize,
+              contractSize: preset.contractSize,
+              instrumentSpec: preset.instrumentSpec,
+              ...(payload.qualitySummary ? { dataQuality: payload.qualitySummary } : {}),
+            },
+            chunks,
+            uid: adminUid,
+          });
+          importedTicks += payload.ticksImported || 0;
+          importedChunks += chunks.length;
+        }
+        setProgressPct(Math.round(((i + 1) / csvBatches.length) * 100));
+      }
+
+      if (importedTicks === 0) {
+        throw new Error(`No valid Bid/Ask ticks accepted from ${file.name}.`);
+      }
+
       await onRefreshArchives();
       setStatusBanner({
         ok: true,
-        text: `Imported ${parsed.ticks.length.toLocaleString()} ticks from ${file.name} into ${chunks.length} Firestore chunks for ${cleanSym}.`,
+        text: `Server-validated & imported ${importedTicks.toLocaleString()} ticks from ${file.name} into ${importedChunks} Firestore chunks for ${cleanSym}.`,
       });
     } catch (err) {
       setStatusBanner({
@@ -319,6 +410,7 @@ export const AdminArchiveView: React.FC<AdminArchiveViewProps> = ({
           provider: archive.provider,
           archiveSource: archive.archiveSource,
           provenanceType: archive.provenanceType,
+          ...(archive.quoteProvenance ? { quoteProvenance: archive.quoteProvenance } : {}),
           assetClass: archive.assetClass,
           description: archive.description,
           published: !archive.published,
@@ -326,6 +418,7 @@ export const AdminArchiveView: React.FC<AdminArchiveViewProps> = ({
           pipSize: archive.pipSize,
           contractSize: archive.contractSize,
           instrumentSpec: archive.instrumentSpec,
+          ...(archive.dataQuality ? { dataQuality: archive.dataQuality } : {}),
         },
         chunks: [],
         uid: adminUid,
@@ -626,7 +719,12 @@ export const AdminArchiveView: React.FC<AdminArchiveViewProps> = ({
                           {arc.assetClass}
                         </div>
                       </td>
-                      <td className="py-3 px-3 text-slate-700">{arc.provider}</td>
+                      <td className="py-3 px-3 text-slate-700">
+                        <div>{arc.provider}</div>
+                        <div className="text-[10px] font-mono text-slate-500 mt-0.5">
+                          {formatProvenanceBadgeLabel(arc.quoteProvenance)}
+                        </div>
+                      </td>
                       <td className="py-3 px-3 font-mono text-slate-700">
                         {fromStr} → {toStr}
                       </td>

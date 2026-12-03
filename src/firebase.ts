@@ -14,23 +14,25 @@ import {
   getDocFromServer,
   getDocs,
   getFirestore,
-  orderBy,
   query,
   serverTimestamp,
   setDoc,
   updateDoc,
   where,
   writeBatch,
+  type Timestamp,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 import type {
   AuthUserProfile,
+  BacktestConfig,
   BacktestResult,
   MarketArchiveChunkRecord,
   MarketArchiveSummary,
   OptimisationSearchSummary,
   StrategyDefinition,
   TickRecord,
+  UserProjectConfigRecord,
 } from './types/quant';
 import {
   compactBacktestForCloud,
@@ -38,6 +40,7 @@ import {
   mergeArchiveChunkIndex,
   selectChunksForRange,
   unpackColumnarChunk,
+  validateArchiveChunkRecord,
 } from './engine/tickArchive';
 import type { MvpRequirement } from './engine/presets';
 
@@ -111,6 +114,43 @@ async function testConnection() {
   }
 }
 void testConnection();
+
+function toTimestampMs(val: unknown): number {
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  if (typeof val === 'string') {
+    const parsed = Date.parse(val);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  if (val && typeof val === 'object' && 'toMillis' in val && typeof (val as Timestamp).toMillis === 'function') {
+    return (val as Timestamp).toMillis();
+  }
+  return 0;
+}
+
+function isRetryableFirestoreError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+  return (
+    msg.includes('unavailable') ||
+    msg.includes('aborted') ||
+    msg.includes('deadline-exceeded') ||
+    msg.includes('resource-exhausted')
+  );
+}
+
+async function runWithRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
+  let attempt = 0;
+  for (;;) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (attempt >= maxRetries || !isRetryableFirestoreError(err)) {
+        throw err;
+      }
+      attempt += 1;
+      await new Promise((r) => setTimeout(r, 350 * attempt));
+    }
+  }
+}
 
 export function isAdminUser(user: User | null | undefined): boolean {
   return Boolean(
@@ -188,19 +228,22 @@ export async function listMarketArchives(adminAccess: boolean): Promise<MarketAr
   }
 }
 
-export async function fetchMarketArchiveTicksForRange(params: {
+export async function fetchMarketArchiveTicksWindow(params: {
   archive: MarketArchiveSummary;
   dateFromUtc: number;
   dateToUtc: number;
   adminAccess?: boolean;
   onProgress?: (loadedChunks: number, totalChunks: number) => void;
-}): Promise<TickRecord[]> {
+}): Promise<{ ticks: TickRecord[]; missingChunks: string[]; requestedChunks: number }> {
   const { archive, dateFromUtc, dateToUtc, adminAccess = false, onProgress } = params;
   const targets = selectChunksForRange(archive.chunkIndex || [], dateFromUtc, dateToUtc);
-  if (targets.length === 0) return [];
+  if (targets.length === 0) {
+    return { ticks: [], missingChunks: [], requestedChunks: 0 };
+  }
 
   const path = `market_archives/${archive.symbol}/chunks`;
   const allTicks: TickRecord[] = [];
+  const missingChunks: string[] = [];
   const CONCURRENCY = 6;
 
   for (let i = 0; i < targets.length; i += CONCURRENCY) {
@@ -210,7 +253,10 @@ export async function fetchMarketArchiveTicksForRange(params: {
         const chunkPath = `${path}/${entry.chunkId}`;
         try {
           const snap = await getDoc(doc(db, path, entry.chunkId));
-          if (!snap.exists()) return [] as TickRecord[];
+          if (!snap.exists()) {
+            missingChunks.push(entry.chunkId);
+            return [] as TickRecord[];
+          }
           const data = snap.data() as MarketArchiveChunkRecord;
           if (!adminAccess && !data.published) return [] as TickRecord[];
           return unpackColumnarChunk(data);
@@ -230,7 +276,37 @@ export async function fetchMarketArchiveTicksForRange(params: {
   }
 
   allTicks.sort((a, b) => a.timestampUtc - b.timestampUtc);
-  return allTicks;
+  // Deduplicate identical boundary ticks cleanly across sequential chunks
+  const deduped: TickRecord[] = [];
+  let prevTs = -1;
+  let prevBid = -1;
+  let prevAsk = -1;
+  for (const t of allTicks) {
+    if (t.timestampUtc === prevTs && t.bid === prevBid && t.ask === prevAsk) {
+      continue;
+    }
+    deduped.push(t);
+    prevTs = t.timestampUtc;
+    prevBid = t.bid;
+    prevAsk = t.ask;
+  }
+
+  return {
+    ticks: deduped,
+    missingChunks,
+    requestedChunks: targets.length,
+  };
+}
+
+export async function fetchMarketArchiveTicksForRange(params: {
+  archive: MarketArchiveSummary;
+  dateFromUtc: number;
+  dateToUtc: number;
+  adminAccess?: boolean;
+  onProgress?: (loadedChunks: number, totalChunks: number) => void;
+}): Promise<TickRecord[]> {
+  const res = await fetchMarketArchiveTicksWindow(params);
+  return res.ticks;
 }
 
 export async function saveAdminMarketArchiveBatch(params: {
@@ -246,6 +322,14 @@ export async function saveAdminMarketArchiveBatch(params: {
   const manifestPath = `market_archives/${symbol}`;
   const manifestRef = doc(db, 'market_archives', symbol);
 
+  // Preflight client/domain integrity verification before touching Firestore
+  for (const chunk of chunks) {
+    const check = validateArchiveChunkRecord(chunk);
+    if (!check.valid) {
+      throw new Error(`Archive chunk "${chunk.chunkId}" failed validation: ${check.errors.join(' ')}`);
+    }
+  }
+
   let existingSnap;
   try {
     existingSnap = await getDoc(manifestRef);
@@ -256,105 +340,162 @@ export async function saveAdminMarketArchiveBatch(params: {
   const existingData = existingSnap.exists()
     ? (existingSnap.data() as MarketArchiveSummary)
     : null;
-  const existingIndex = existingData?.chunkIndex || [];
-  const existingChunkIds = new Set(existingIndex.map((c) => c.chunkId));
+  let committedIndex = existingData?.chunkIndex ? [...existingData.chunkIndex] : [];
+  const existingChunkIds = new Set(committedIndex.map((c) => c.chunkId));
+  let manifestExists = existingSnap.exists();
 
-  const incomingIndex = chunks.map((c) => ({
-    chunkId: c.chunkId,
-    fromUtc: c.fromUtc,
-    toUtc: c.toUtc,
-    count: c.count,
-  }));
+  const resolvedQuoteProvenance =
+    baseManifest.quoteProvenance ||
+    chunks[0]?.quoteProvenance ||
+    existingData?.quoteProvenance ||
+    'authentic_bid_ask';
 
-  const merged = mergeArchiveChunkIndex(existingIndex, incomingIndex);
-  const fullSummary: MarketArchiveSummary = {
-    ...baseManifest,
-    symbol,
-    provider: baseManifest.provider.slice(0, 120),
-    description: (baseManifest.description || '').slice(0, 500),
-    fromUtc: merged.fromUtc || Date.now(),
-    toUtc: merged.toUtc || Date.now(),
-    totalTicks: merged.totalTicks,
-    chunkCount: merged.chunkCount,
-    chunkIndex: merged.chunkIndex,
+  const commitManifestSnapshot = async (
+    targetIndex: typeof committedIndex,
+    publishedFlag: boolean
+  ): Promise<MarketArchiveSummary> => {
+    const merged = mergeArchiveChunkIndex(targetIndex, []);
+    const summary: MarketArchiveSummary = {
+      ...baseManifest,
+      symbol,
+      provider: baseManifest.provider.slice(0, 120),
+      description: (baseManifest.description || '').slice(0, 500),
+      quoteProvenance: resolvedQuoteProvenance,
+      published: publishedFlag,
+      fromUtc: merged.fromUtc || existingData?.fromUtc || chunks[0]?.fromUtc || Date.now(),
+      toUtc: merged.toUtc || existingData?.toUtc || chunks[chunks.length - 1]?.toUtc || Date.now(),
+      totalTicks: merged.totalTicks,
+      chunkCount: merged.chunkCount,
+      chunkIndex: merged.chunkIndex,
+    };
+
+    try {
+      if (!manifestExists) {
+        await runWithRetry(() =>
+          setDoc(manifestRef, {
+            ...summary,
+            updatedBy: uid,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          })
+        );
+        manifestExists = true;
+      } else {
+        await runWithRetry(() =>
+          updateDoc(manifestRef, {
+            provider: summary.provider,
+            archiveSource: summary.archiveSource,
+            provenanceType: summary.provenanceType,
+            quoteProvenance: summary.quoteProvenance,
+            assetClass: summary.assetClass,
+            description: summary.description,
+            published: summary.published,
+            avgSpreadPips: summary.avgSpreadPips,
+            pipSize: summary.pipSize,
+            contractSize: summary.contractSize,
+            fromUtc: summary.fromUtc,
+            toUtc: summary.toUtc,
+            totalTicks: summary.totalTicks,
+            chunkCount: summary.chunkCount,
+            chunkIndex: summary.chunkIndex,
+            instrumentSpec: summary.instrumentSpec,
+            ...(summary.dataQuality ? { dataQuality: summary.dataQuality } : {}),
+            updatedBy: uid,
+            updatedAt: serverTimestamp(),
+          })
+        );
+      }
+      return summary;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, manifestPath);
+    }
   };
 
-  // Master Gate: Ensure parent /market_archives/{symbol} exists before chunk writes
-  try {
-    if (!existingSnap.exists()) {
-      await setDoc(manifestRef, {
-        ...fullSummary,
-        updatedBy: uid,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await updateDoc(manifestRef, {
-        provider: fullSummary.provider,
-        archiveSource: fullSummary.archiveSource,
-        provenanceType: fullSummary.provenanceType,
-        assetClass: fullSummary.assetClass,
-        description: fullSummary.description,
-        published: fullSummary.published,
-        avgSpreadPips: fullSummary.avgSpreadPips,
-        pipSize: fullSummary.pipSize,
-        contractSize: fullSummary.contractSize,
-        fromUtc: fullSummary.fromUtc,
-        toUtc: fullSummary.toUtc,
-        totalTicks: fullSummary.totalTicks,
-        chunkCount: fullSummary.chunkCount,
-        chunkIndex: fullSummary.chunkIndex,
-        instrumentSpec: fullSummary.instrumentSpec,
-        ...(fullSummary.dataQuality ? { dataQuality: fullSummary.dataQuality } : {}),
-        updatedBy: uid,
-        updatedAt: serverTimestamp(),
-      });
-    }
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, manifestPath);
+  // Master Gate: ensure parent manifest exists BEFORE chunk writes without claiming un-uploaded chunks yet
+  if (!manifestExists) {
+    await commitManifestSnapshot([], false);
   }
 
-  // Write chunks in batches of 40 so requests remain fast and well below payload limits
-  const BATCH_SIZE = 40;
+  // Write chunks in conservative batches of 10 (safely below Firestore's 500-op and 10 MiB batch caps)
+  // and checkpoint the manifest after every batch so partial failures stay consistent & resumable.
+  const BATCH_SIZE = 10;
+  let latestSummary = await commitManifestSnapshot(
+    committedIndex,
+    chunks.length === 0 ? baseManifest.published : existingData?.published ?? false
+  );
+
   for (let i = 0; i < chunks.length; i += BATCH_SIZE) {
     const slice = chunks.slice(i, i + BATCH_SIZE);
-    const batch = writeBatch(db);
-    for (const chunk of slice) {
-      const chunkRef = doc(db, 'market_archives', symbol, 'chunks', chunk.chunkId);
-      const boundedSource = chunk.source.slice(0, 120);
-      if (existingChunkIds.has(chunk.chunkId)) {
-        batch.update(chunkRef, {
-          published: chunk.published,
-          source: boundedSource,
-          fromUtc: chunk.fromUtc,
-          toUtc: chunk.toUtc,
-          count: chunk.count,
-          t: chunk.t,
-          b: chunk.b,
-          a: chunk.a,
-          v: chunk.v,
-          updatedBy: uid,
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        batch.set(chunkRef, {
-          ...chunk,
-          source: boundedSource,
-          updatedBy: uid,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-        existingChunkIds.add(chunk.chunkId);
-      }
-    }
+    const isFinalBatch = i + BATCH_SIZE >= chunks.length;
+
     try {
-      await batch.commit();
+      await runWithRetry(async () => {
+        const batch = writeBatch(db);
+        for (const chunk of slice) {
+          const chunkRef = doc(db, 'market_archives', symbol, 'chunks', chunk.chunkId);
+          const boundedSource = chunk.source.slice(0, 120);
+          const cleanProvenance = chunk.quoteProvenance || resolvedQuoteProvenance;
+          const cleanFlags = (chunk.flags || 'BID_ASK').slice(0, 40);
+          const optionalLast = Array.isArray(chunk.l) ? { l: chunk.l } : {};
+
+          if (existingChunkIds.has(chunk.chunkId)) {
+            batch.update(chunkRef, {
+              published: chunk.published,
+              source: boundedSource,
+              quoteProvenance: cleanProvenance,
+              flags: cleanFlags,
+              fromUtc: chunk.fromUtc,
+              toUtc: chunk.toUtc,
+              count: chunk.count,
+              t: chunk.t,
+              b: chunk.b,
+              a: chunk.a,
+              v: chunk.v,
+              ...optionalLast,
+              updatedBy: uid,
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            batch.set(chunkRef, {
+              ...chunk,
+              source: boundedSource,
+              quoteProvenance: cleanProvenance,
+              flags: cleanFlags,
+              ...optionalLast,
+              updatedBy: uid,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+        }
+        await batch.commit();
+      });
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `${manifestPath}/chunks`);
     }
+
+    for (const chunk of slice) {
+      existingChunkIds.add(chunk.chunkId);
+    }
+
+    committedIndex = mergeArchiveChunkIndex(
+      committedIndex,
+      slice.map((c) => ({
+        chunkId: c.chunkId,
+        fromUtc: c.fromUtc,
+        toUtc: c.toUtc,
+        count: c.count,
+      }))
+    ).chunkIndex;
+
+    // Checkpoint manifest after each committed batch; publish flag flips once all batches succeed
+    latestSummary = await commitManifestSnapshot(
+      committedIndex,
+      isFinalBatch ? baseManifest.published : existingData?.published ?? false
+    );
   }
 
-  return fullSummary;
+  return latestSummary;
 }
 
 export async function deleteAdminMarketArchive(symbol: string): Promise<void> {
@@ -379,29 +520,87 @@ export async function deleteAdminMarketArchive(symbol: string): Promise<void> {
 }
 
 // -----------------------------------------------------------------------------
-// User-Scoped Workspaces (Strategies, Backtests, Optimisations)
+// User-Scoped Workspaces (Projects, Strategies, Backtests, Optimisations)
 // -----------------------------------------------------------------------------
+
+export async function loadUserProjectConfig(uid: string): Promise<UserProjectConfigRecord | null> {
+  const path = `users/${uid}/projects/default`;
+  try {
+    const snap = await getDoc(doc(db, 'users', uid, 'projects', 'default'));
+    if (!snap.exists()) return null;
+    const data = snap.data() as Partial<UserProjectConfigRecord>;
+    if (!data.activeStrategyId || !data.config) return null;
+    return {
+      ownerId: uid,
+      projectId: 'default',
+      activeStrategyId: data.activeStrategyId,
+      config: data.config,
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, path);
+  }
+}
+
+export async function saveUserProjectConfig(
+  uid: string,
+  activeStrategyId: string,
+  config: BacktestConfig
+): Promise<void> {
+  const path = `users/${uid}/projects/default`;
+  const ref = doc(db, 'users', uid, 'projects', 'default');
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await setDoc(ref, {
+        ownerId: uid,
+        projectId: 'default',
+        activeStrategyId: activeStrategyId.slice(0, 128),
+        config,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(ref, {
+        activeStrategyId: activeStrategyId.slice(0, 128),
+        config,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
 
 export async function loadUserStrategies(uid: string): Promise<StrategyDefinition[]> {
   const path = `users/${uid}/strategies`;
   try {
     const q = query(collection(db, path), where('ownerId', '==', uid));
     const snap = await getDocs(q);
-    return snap.docs.map((d) => {
-      const data = d.data() as StrategyDefinition & { ownerId?: string };
-      return {
-        id: data.id,
-        name: data.name,
-        engine: data.engine,
-        version: data.version,
-        description: data.description,
-        code: data.code,
-        params: data.params,
-        compiledValid: data.compiledValid,
-        diagnostics: data.diagnostics,
-        ...(typeof data.usesDll === 'boolean' ? { usesDll: data.usesDll } : {}),
-      };
-    });
+    return snap.docs
+      .map((d) => {
+        const data = d.data() as StrategyDefinition & {
+          ownerId?: string;
+          updatedAt?: unknown;
+          createdAt?: unknown;
+        };
+        return {
+          sortMs: Math.max(toTimestampMs(data.updatedAt), toTimestampMs(data.createdAt)),
+          strategy: {
+            id: data.id,
+            name: data.name,
+            engine: data.engine,
+            version: data.version,
+            description: data.description,
+            code: data.code,
+            params: data.params,
+            compiledValid: data.compiledValid,
+            diagnostics: data.diagnostics,
+            ...(typeof data.usesDll === 'boolean' ? { usesDll: data.usesDll } : {}),
+          } as StrategyDefinition,
+        };
+      })
+      .sort((a, b) => b.sortMs - a.sortMs)
+      .map((item) => item.strategy);
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, path);
   }
@@ -459,9 +658,27 @@ export async function deleteUserStrategy(uid: string, strategyId: string): Promi
 export async function loadUserBacktests(uid: string): Promise<BacktestResult[]> {
   const path = `users/${uid}/backtests`;
   try {
-    const q = query(collection(db, path), where('ownerId', '==', uid), orderBy('updatedAt', 'desc'));
+    // Query only by ownerId (avoids composite index dependency across environments) and sort in memory.
+    const q = query(collection(db, path), where('ownerId', '==', uid));
     const snap = await getDocs(q);
-    return snap.docs.map((d) => (d.data() as { resultPayload: BacktestResult }).resultPayload);
+    return snap.docs
+      .map((d) => {
+        const data = d.data() as {
+          resultPayload?: BacktestResult;
+          updatedAt?: unknown;
+          createdAt?: unknown;
+        };
+        const payload = data.resultPayload;
+        const sortMs = Math.max(
+          toTimestampMs(data.updatedAt),
+          toTimestampMs(data.createdAt),
+          toTimestampMs(payload?.createdAt)
+        );
+        return { payload, sortMs };
+      })
+      .filter((item): item is { payload: BacktestResult; sortMs: number } => Boolean(item.payload))
+      .sort((a, b) => b.sortMs - a.sortMs)
+      .map((item) => item.payload);
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, path);
   }

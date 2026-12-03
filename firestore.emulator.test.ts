@@ -1,0 +1,768 @@
+import test, { after, before, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  assertFails,
+  assertSucceeds,
+  initializeTestEnvironment,
+  type RulesTestEnvironment,
+} from '@firebase/rules-unit-testing';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+  setLogLevel,
+} from 'firebase/firestore';
+import {
+  chunkTicksColumnar,
+  unpackColumnarChunk,
+  validateArchiveChunkRecord,
+} from './src/engine/tickArchive';
+import type { MarketArchiveChunkRecord, TickRecord } from './src/types/quant';
+
+const PROJECT_ID = 'demo-mevo-quant-lab';
+const ADMIN_UID = 'admin_uid_1';
+const ADMIN_EMAIL = 'blacquebeat@gmail.com';
+const TRADER1_UID = 'trader_uid_1';
+const TRADER2_UID = 'trader_uid_2';
+
+let testEnv: RulesTestEnvironment;
+
+function parseEmulatorHostPort(): { host: string; port: number } {
+  const raw = process.env.FIRESTORE_EMULATOR_HOST || '127.0.0.1:8088';
+  const [host, portStr] = raw.split(':');
+  return { host: host || '127.0.0.1', port: Number(portStr) || 8088 };
+}
+
+before(async () => {
+  setLogLevel('error');
+  const rules = fs.readFileSync(path.resolve('firestore.rules'), 'utf-8');
+  const { host, port } = parseEmulatorHostPort();
+  testEnv = await initializeTestEnvironment({
+    projectId: PROJECT_ID,
+    firestore: {
+      host,
+      port,
+      rules,
+    },
+  });
+});
+
+beforeEach(async () => {
+  await testEnv.clearFirestore();
+});
+
+after(async () => {
+  if (testEnv) {
+    await testEnv.cleanup();
+  }
+});
+
+function adminCtx() {
+  return testEnv.authenticatedContext(ADMIN_UID, {
+    email: ADMIN_EMAIL,
+    email_verified: true,
+  });
+}
+
+function unverifiedAdminCtx() {
+  return testEnv.authenticatedContext('spoof_admin_uid', {
+    email: ADMIN_EMAIL,
+    email_verified: false,
+  });
+}
+
+function traderCtx(uid: string, email = `${uid}@example.com`, emailVerified = true) {
+  return testEnv.authenticatedContext(uid, {
+    email,
+    email_verified: emailVerified,
+  });
+}
+
+function unauthCtx() {
+  return testEnv.unauthenticatedContext();
+}
+
+function baseInstrumentSpec() {
+  return {
+    contractSize: 100_000,
+    tickSize: 0.00001,
+    tickValue: 1,
+    pipSize: 0.0001,
+    marginLeverage: 100,
+    stopOutLevelPct: 50,
+    swapLongPerLot: -6.5,
+    swapShortPerLot: 1.8,
+    accountCurrency: 'USD',
+  };
+}
+
+test('Emulator: Unauthenticated & unverified users are denied across private workspaces and admin archives', async () => {
+  const unauthDb = unauthCtx().firestore();
+  const unverifiedTraderDb = traderCtx('unverified_1', 'u1@example.com', false).firestore();
+  const spoofAdminDb = unverifiedAdminCtx().firestore();
+
+  // Unauthenticated access denied
+  await assertFails(getDoc(doc(unauthDb, 'users', TRADER1_UID)));
+  await assertFails(getDocs(collection(unauthDb, 'market_archives')));
+  await assertFails(getDoc(doc(unauthDb, 'admin_config', 'roadmap_checklist')));
+  await assertFails(getDocs(collection(unauthDb, 'supervisor_logs')));
+
+  // Unverified email user cannot create own profile or touch workspace
+  await assertFails(
+    setDoc(doc(unverifiedTraderDb, 'users', 'unverified_1'), {
+      uid: 'unverified_1',
+      email: 'u1@example.com',
+      displayName: 'Unverified',
+      role: 'user',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // Unverified admin email spoof cannot impersonate admin or write archives/admin_config
+  await assertFails(
+    setDoc(doc(spoofAdminDb, 'market_archives', 'EURUSD'), {
+      symbol: 'EURUSD',
+      provider: 'Spoof',
+      archiveSource: 'dukascopy',
+      provenanceType: 'downloaded',
+      assetClass: 'Forex',
+      description: 'Spoof',
+      published: true,
+      avgSpreadPips: 0.4,
+      pipSize: 0.0001,
+      contractSize: 100_000,
+      fromUtc: 1735689600000,
+      toUtc: 1735689605000,
+      totalTicks: 1,
+      chunkCount: 1,
+      chunkIndex: [],
+      instrumentSpec: baseInstrumentSpec(),
+      updatedBy: 'spoof_admin_uid',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+  await assertFails(getDoc(doc(spoofAdminDb, 'admin_config', 'roadmap_checklist')));
+});
+
+test('Emulator: User profile creation, restoration, role escalation protection, and cross-user isolation', async () => {
+  const trader1Db = traderCtx(TRADER1_UID, 't1@example.com', true).firestore();
+  const trader2Db = traderCtx(TRADER2_UID, 't2@example.com', true).firestore();
+  const adminDb = adminCtx().firestore();
+
+  // Trader 1 cannot self-assign role='admin'
+  await assertFails(
+    setDoc(doc(trader1Db, 'users', TRADER1_UID), {
+      uid: TRADER1_UID,
+      email: 't1@example.com',
+      displayName: 'Trader One',
+      role: 'admin',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // Trader 1 cannot forge timestamps
+  await assertFails(
+    setDoc(doc(trader1Db, 'users', TRADER1_UID), {
+      uid: TRADER1_UID,
+      email: 't1@example.com',
+      displayName: 'Trader One',
+      role: 'user',
+      createdAt: new Date(1_600_000_000_000),
+      updatedAt: new Date(1_600_000_000_000),
+    })
+  );
+
+  // Valid Trader 1 profile create + subsequent update succeeds
+  await assertSucceeds(
+    setDoc(doc(trader1Db, 'users', TRADER1_UID), {
+      uid: TRADER1_UID,
+      email: 't1@example.com',
+      displayName: 'Trader One',
+      role: 'user',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  await assertSucceeds(
+    updateDoc(doc(trader1Db, 'users', TRADER1_UID), {
+      displayName: 'Trader One Pro',
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // Role escalation via update fails
+  await assertFails(
+    updateDoc(doc(trader1Db, 'users', TRADER1_UID), {
+      role: 'admin',
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // Trader 2 cannot read Trader 1 PII or list /users
+  await assertFails(getDoc(doc(trader2Db, 'users', TRADER1_UID)));
+  await assertFails(getDocs(collection(trader2Db, 'users')));
+
+  // Admin can read Trader 1 profile & list /users
+  await assertSucceeds(getDoc(doc(adminDb, 'users', TRADER1_UID)));
+  await assertSucceeds(getDocs(collection(adminDb, 'users')));
+});
+
+test('Emulator: Private workspace collections (strategies, projects, backtests, optimisations) enforce Master Gate & strict owner isolation', async () => {
+  const trader1Db = traderCtx(TRADER1_UID, 't1@example.com', true).firestore();
+  const trader2Db = traderCtx(TRADER2_UID, 't2@example.com', true).firestore();
+
+  // Master Gate: writing subcollection strategy before /users/trader_uid_1 exists must fail
+  await assertFails(
+    setDoc(doc(trader1Db, 'users', TRADER1_UID, 'strategies', 'strat_1'), {
+      ownerId: TRADER1_UID,
+      id: 'strat_1',
+      name: 'Pre-profile EA',
+      engine: 'pine',
+      version: 'v5',
+      description: 'Should be blocked until user profile exists',
+      code: '//@version=5\nstrategy("S")',
+      params: [],
+      compiledValid: true,
+      diagnostics: [],
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // Create Trader 1 and Trader 2 profile docs
+  await assertSucceeds(
+    setDoc(doc(trader1Db, 'users', TRADER1_UID), {
+      uid: TRADER1_UID,
+      email: 't1@example.com',
+      displayName: 'Trader One',
+      role: 'user',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+  await assertSucceeds(
+    setDoc(doc(trader2Db, 'users', TRADER2_UID), {
+      uid: TRADER2_UID,
+      email: 't2@example.com',
+      displayName: 'Trader Two',
+      role: 'user',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // Trader 1 creates strategy, project, backtest, optimisation
+  await assertSucceeds(
+    setDoc(doc(trader1Db, 'users', TRADER1_UID, 'strategies', 'strat_1'), {
+      ownerId: TRADER1_UID,
+      id: 'strat_1',
+      name: 'EMA Alpha',
+      engine: 'pine',
+      version: 'v5',
+      description: 'Test strategy',
+      code: '//@version=5\nstrategy("EMA Alpha")',
+      params: [],
+      compiledValid: true,
+      diagnostics: [],
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  await assertSucceeds(
+    setDoc(doc(trader1Db, 'users', TRADER1_UID, 'projects', 'default'), {
+      ownerId: TRADER1_UID,
+      projectId: 'default',
+      activeStrategyId: 'strat_1',
+      config: { symbol: 'EURUSD', timeframe: 'H1', lotSize: 0.2 },
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  await assertSucceeds(
+    setDoc(doc(trader1Db, 'users', TRADER1_UID, 'backtests', 'bt_1'), {
+      ownerId: TRADER1_UID,
+      id: 'bt_1',
+      strategyId: 'strat_1',
+      strategyName: 'EMA Alpha',
+      symbol: 'EURUSD',
+      timeframe: 'H1',
+      executionStatus: 'executed',
+      resultPayload: { id: 'bt_1', netProfit: 120.5 },
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  await assertSucceeds(
+    setDoc(doc(trader1Db, 'users', TRADER1_UID, 'optimisations', 'strat_1'), {
+      ownerId: TRADER1_UID,
+      strategyId: 'strat_1',
+      evaluatedCount: 40,
+      summaryPayload: { totalExecuted: 40, top10ByProfitToDrawdown: [] },
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // Shadow field injection rejected on strategy create
+  await assertFails(
+    setDoc(doc(trader1Db, 'users', TRADER1_UID, 'strategies', 'strat_shadow'), {
+      ownerId: TRADER1_UID,
+      id: 'strat_shadow',
+      name: 'Shadow EA',
+      engine: 'pine',
+      version: 'v5',
+      description: 'Injected field',
+      code: '//@version=5\nstrategy("Shadow")',
+      params: [],
+      compiledValid: true,
+      diagnostics: [],
+      isApproved: true,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // Trader 1 queries own workspace cleanly without composite index
+  const ownBacktests = await assertSucceeds(
+    getDocs(
+      query(
+        collection(trader1Db, 'users', TRADER1_UID, 'backtests'),
+        where('ownerId', '==', TRADER1_UID)
+      )
+    )
+  );
+  assert.equal(ownBacktests.size, 1);
+
+  // Trader 2 CANNOT read, list, update, or delete ANY of Trader 1's workspace docs
+  await assertFails(getDoc(doc(trader2Db, 'users', TRADER1_UID, 'strategies', 'strat_1')));
+  await assertFails(
+    getDocs(
+      query(
+        collection(trader2Db, 'users', TRADER1_UID, 'strategies'),
+        where('ownerId', '==', TRADER1_UID)
+      )
+    )
+  );
+  await assertFails(getDoc(doc(trader2Db, 'users', TRADER1_UID, 'projects', 'default')));
+  await assertFails(getDoc(doc(trader2Db, 'users', TRADER1_UID, 'backtests', 'bt_1')));
+  await assertFails(getDoc(doc(trader2Db, 'users', TRADER1_UID, 'optimisations', 'strat_1')));
+  await assertFails(
+    updateDoc(doc(trader2Db, 'users', TRADER1_UID, 'projects', 'default'), {
+      activeStrategyId: 'hijacked',
+      updatedAt: serverTimestamp(),
+    })
+  );
+  await assertFails(deleteDoc(doc(trader2Db, 'users', TRADER1_UID, 'backtests', 'bt_1')));
+});
+
+test('Emulator: Admin vs ordinary user permissions on shared archives, draft archives, admin_config, and supervisor_logs', async () => {
+  const adminDb = adminCtx().firestore();
+  const trader1Db = traderCtx(TRADER1_UID, 't1@example.com', true).firestore();
+
+  const t0 = Date.UTC(2025, 0, 2, 10, 0, 0);
+  const t1 = t0 + 1000;
+
+  // Admin creates published EURUSD archive & chunk
+  await assertSucceeds(
+    setDoc(doc(adminDb, 'market_archives', 'EURUSD'), {
+      symbol: 'EURUSD',
+      provider: 'Dukascopy Historical Feed (EURUSD, UTC)',
+      archiveSource: 'dukascopy',
+      provenanceType: 'downloaded',
+      quoteProvenance: 'authentic_bid_ask',
+      assetClass: 'Forex',
+      description: 'Authentic L1 Bid/Ask archive',
+      published: true,
+      avgSpreadPips: 0.4,
+      pipSize: 0.0001,
+      contractSize: 100_000,
+      fromUtc: t0,
+      toUtc: t1,
+      totalTicks: 2,
+      chunkCount: 1,
+      chunkIndex: [{ chunkId: '2025_01_02_p000', fromUtc: t0, toUtc: t1, count: 2 }],
+      instrumentSpec: baseInstrumentSpec(),
+      updatedBy: ADMIN_UID,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  await assertSucceeds(
+    setDoc(doc(adminDb, 'market_archives', 'EURUSD', 'chunks', '2025_01_02_p000'), {
+      symbol: 'EURUSD',
+      chunkId: '2025_01_02_p000',
+      published: true,
+      source: 'Dukascopy Historical Feed (EURUSD, UTC)',
+      quoteProvenance: 'authentic_bid_ask',
+      flags: 'BID_ASK',
+      fromUtc: t0,
+      toUtc: t1,
+      count: 2,
+      t: [t0, t1],
+      b: [1.085, 1.0851],
+      a: [1.0852, 1.0853],
+      v: [1.5, 2.0],
+      updatedBy: ADMIN_UID,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // Admin creates unpublished draft USDJPY archive & chunk
+  await assertSucceeds(
+    setDoc(doc(adminDb, 'market_archives', 'USDJPY'), {
+      symbol: 'USDJPY',
+      provider: 'Dukascopy Historical Feed (USDJPY, UTC)',
+      archiveSource: 'dukascopy',
+      provenanceType: 'downloaded',
+      quoteProvenance: 'authentic_bid_ask',
+      assetClass: 'Forex',
+      description: 'Draft archive hidden from traders',
+      published: false,
+      avgSpreadPips: 0.5,
+      pipSize: 0.01,
+      contractSize: 100_000,
+      fromUtc: t0,
+      toUtc: t1,
+      totalTicks: 2,
+      chunkCount: 1,
+      chunkIndex: [{ chunkId: '2025_01_02_p000', fromUtc: t0, toUtc: t1, count: 2 }],
+      instrumentSpec: baseInstrumentSpec(),
+      updatedBy: ADMIN_UID,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  await assertSucceeds(
+    setDoc(doc(adminDb, 'market_archives', 'USDJPY', 'chunks', '2025_01_02_p000'), {
+      symbol: 'USDJPY',
+      chunkId: '2025_01_02_p000',
+      published: false,
+      source: 'Dukascopy Historical Feed (USDJPY, UTC)',
+      quoteProvenance: 'authentic_bid_ask',
+      flags: 'BID_ASK',
+      fromUtc: t0,
+      toUtc: t1,
+      count: 2,
+      t: [t0, t1],
+      b: [150.1, 150.12],
+      a: [150.15, 150.17],
+      v: [1, 1],
+      updatedBy: ADMIN_UID,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // Admin can write & read admin_config and supervisor_logs
+  await assertSucceeds(
+    setDoc(doc(adminDb, 'admin_config', 'roadmap_checklist'), {
+      items: [{ id: 'mvp-1', label: 'Emulator Tests', done: true }],
+      updatedBy: ADMIN_UID,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+  await assertSucceeds(
+    setDoc(doc(adminDb, 'supervisor_logs', 'log_1'), {
+      id: 'log_1',
+      packageId: 'pkg_1',
+      model: 'gpt-4.1',
+      status: 'ok',
+      createdBy: ADMIN_UID,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // Ordinary trader CAN list published archives (with where('published', '==', true)) and read published chunk
+  const pubList = await assertSucceeds(
+    getDocs(query(collection(trader1Db, 'market_archives'), where('published', '==', true)))
+  );
+  assert.equal(pubList.size, 1);
+  assert.equal(pubList.docs[0].id, 'EURUSD');
+
+  await assertSucceeds(
+    getDoc(doc(trader1Db, 'market_archives', 'EURUSD', 'chunks', '2025_01_02_p000'))
+  );
+
+  // Ordinary trader CANNOT read unpublished archive, cannot list all archives unfiltered, cannot mutate archives, cannot read admin_config/supervisor_logs
+  await assertFails(getDocs(collection(trader1Db, 'market_archives')));
+  await assertFails(getDoc(doc(trader1Db, 'market_archives', 'USDJPY')));
+  await assertFails(
+    getDoc(doc(trader1Db, 'market_archives', 'USDJPY', 'chunks', '2025_01_02_p000'))
+  );
+  await assertFails(deleteDoc(doc(trader1Db, 'market_archives', 'EURUSD')));
+  await assertFails(
+    updateDoc(doc(trader1Db, 'market_archives', 'EURUSD'), {
+      published: false,
+      updatedAt: serverTimestamp(),
+    })
+  );
+  await assertFails(getDoc(doc(trader1Db, 'admin_config', 'roadmap_checklist')));
+  await assertFails(getDocs(collection(trader1Db, 'supervisor_logs')));
+});
+
+test('Emulator: Real firestore.rules enforce server-side archive chunk invariants & reject malformed payloads', async () => {
+  const adminDb = adminCtx().firestore();
+  const t0 = Date.UTC(2025, 0, 2, 10, 0, 0);
+  const t1 = t0 + 1000;
+
+  await assertSucceeds(
+    setDoc(doc(adminDb, 'market_archives', 'GBPUSD'), {
+      symbol: 'GBPUSD',
+      provider: 'Dukascopy Historical Feed (GBPUSD, UTC)',
+      archiveSource: 'dukascopy',
+      provenanceType: 'downloaded',
+      quoteProvenance: 'authentic_bid_ask',
+      assetClass: 'Forex',
+      description: 'Test archive',
+      published: true,
+      avgSpreadPips: 0.6,
+      pipSize: 0.0001,
+      contractSize: 100_000,
+      fromUtc: t0,
+      toUtc: t1,
+      totalTicks: 2,
+      chunkCount: 1,
+      chunkIndex: [],
+      instrumentSpec: baseInstrumentSpec(),
+      updatedBy: ADMIN_UID,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // 1. Array length mismatch (count = 3 but arrays have 2)
+  await assertFails(
+    setDoc(doc(adminDb, 'market_archives', 'GBPUSD', 'chunks', 'bad_len'), {
+      symbol: 'GBPUSD',
+      chunkId: 'bad_len',
+      published: true,
+      source: 'Dukascopy',
+      quoteProvenance: 'authentic_bid_ask',
+      fromUtc: t0,
+      toUtc: t1,
+      count: 3,
+      t: [t0, t1],
+      b: [1.25, 1.251],
+      a: [1.2502, 1.2512],
+      v: [1, 1],
+      updatedBy: ADMIN_UID,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // 2. Crossed quote (ask < bid)
+  await assertFails(
+    setDoc(doc(adminDb, 'market_archives', 'GBPUSD', 'chunks', 'bad_spread'), {
+      symbol: 'GBPUSD',
+      chunkId: 'bad_spread',
+      published: true,
+      source: 'Dukascopy',
+      quoteProvenance: 'authentic_bid_ask',
+      fromUtc: t0,
+      toUtc: t1,
+      count: 2,
+      t: [t0, t1],
+      b: [1.251, 1.252],
+      a: [1.25, 1.2522],
+      v: [1, 1],
+      updatedBy: ADMIN_UID,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // 3. Non-positive bid price
+  await assertFails(
+    setDoc(doc(adminDb, 'market_archives', 'GBPUSD', 'chunks', 'bad_bid'), {
+      symbol: 'GBPUSD',
+      chunkId: 'bad_bid',
+      published: true,
+      source: 'Dukascopy',
+      quoteProvenance: 'authentic_bid_ask',
+      fromUtc: t0,
+      toUtc: t1,
+      count: 1,
+      t: [t0],
+      b: [0],
+      a: [1.25],
+      v: [1],
+      updatedBy: ADMIN_UID,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // 4. Timestamp out of chunk [fromUtc, toUtc] bounds
+  await assertFails(
+    setDoc(doc(adminDb, 'market_archives', 'GBPUSD', 'chunks', 'bad_bounds'), {
+      symbol: 'GBPUSD',
+      chunkId: 'bad_bounds',
+      published: true,
+      source: 'Dukascopy',
+      quoteProvenance: 'authentic_bid_ask',
+      fromUtc: t0 + 500,
+      toUtc: t1,
+      count: 2,
+      t: [t0, t1],
+      b: [1.25, 1.251],
+      a: [1.2502, 1.2512],
+      v: [1, 1],
+      updatedBy: ADMIN_UID,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // 5. Invalid quoteProvenance enum rejected
+  await assertFails(
+    setDoc(doc(adminDb, 'market_archives', 'GBPUSD', 'chunks', 'bad_prov'), {
+      symbol: 'GBPUSD',
+      chunkId: 'bad_prov',
+      published: true,
+      source: 'Dukascopy',
+      quoteProvenance: 'fabricated_l1',
+      fromUtc: t0,
+      toUtc: t1,
+      count: 2,
+      t: [t0, t1],
+      b: [1.25, 1.251],
+      a: [1.2502, 1.2512],
+      v: [1, 1],
+      updatedBy: ADMIN_UID,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+});
+
+test('Emulator: Large multi-chunk columnar write & retrieval preserves 11,500+ ticks and provenance across chunk boundaries', async () => {
+  const adminDb = adminCtx().firestore();
+  const trader1Db = traderCtx(TRADER1_UID, 't1@example.com', true).firestore();
+
+  const day1Start = Date.UTC(2025, 0, 2, 0, 0, 0);
+  const day2Start = Date.UTC(2025, 0, 3, 0, 0, 0);
+  const ticks: TickRecord[] = [];
+  for (let i = 0; i < 6_500; i++) {
+    ticks.push({
+      timestampUtc: day1Start + i * 1000,
+      symbol: 'BTCUSDT',
+      bid: 95000 + (i % 20),
+      ask: 95002 + (i % 20),
+      last: 95001 + (i % 20),
+      volume: 0.5,
+      flags: 'TRADE',
+      quoteProvenance: 'executed_trade_estimated_spread',
+      source: 'Binance Vision aggTrades (BTCUSDT, Trade-Derived L1 Spread)',
+      qualityStatus: 'valid',
+    });
+  }
+  for (let i = 0; i < 5_000; i++) {
+    ticks.push({
+      timestampUtc: day2Start + i * 1000,
+      symbol: 'BTCUSDT',
+      bid: 95100 + (i % 20),
+      ask: 95102 + (i % 20),
+      last: 95101 + (i % 20),
+      volume: 0.75,
+      flags: 'TRADE',
+      quoteProvenance: 'executed_trade_estimated_spread',
+      source: 'Binance Vision aggTrades (BTCUSDT, Trade-Derived L1 Spread)',
+      qualityStatus: 'valid',
+    });
+  }
+
+  const { chunks, indexEntries } = chunkTicksColumnar({
+    symbol: 'BTCUSDT',
+    source: 'Binance Vision aggTrades (BTCUSDT, Trade-Derived L1 Spread)',
+    ticks,
+    published: true,
+    partitionBy: 'day',
+    quoteProvenance: 'executed_trade_estimated_spread',
+    flags: 'TRADE',
+    includeLastPrices: true,
+  });
+
+  assert.equal(chunks.length, 3); // day1: 5000 + 1500, day2: 5000
+  for (const ch of chunks) {
+    const check = validateArchiveChunkRecord(ch);
+    assert.equal(check.valid, true, check.errors.join(' '));
+  }
+
+  // Write parent manifest first (Master Gate)
+  await assertSucceeds(
+    setDoc(doc(adminDb, 'market_archives', 'BTCUSDT'), {
+      symbol: 'BTCUSDT',
+      provider: 'Binance Vision aggTrades (BTCUSDT, Est. Spread)',
+      archiveSource: 'binance_vision',
+      provenanceType: 'downloaded',
+      quoteProvenance: 'executed_trade_estimated_spread',
+      assetClass: 'Crypto',
+      description: 'Trade-derived L1 archive',
+      published: true,
+      avgSpreadPips: 2,
+      pipSize: 1,
+      contractSize: 1,
+      fromUtc: ticks[0].timestampUtc,
+      toUtc: ticks[ticks.length - 1].timestampUtc,
+      totalTicks: 11_500,
+      chunkCount: chunks.length,
+      chunkIndex: indexEntries,
+      instrumentSpec: baseInstrumentSpec(),
+      updatedBy: ADMIN_UID,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // Batch write all 3 columnar chunks to emulator
+  const batch = writeBatch(adminDb);
+  for (const chunk of chunks) {
+    batch.set(doc(adminDb, 'market_archives', 'BTCUSDT', 'chunks', chunk.chunkId), {
+      ...chunk,
+      updatedBy: ADMIN_UID,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+  await assertSucceeds(batch.commit());
+
+  // Verified trader reads chunks back and verifies lossless reconstruction + provenance preservation
+  const restored: TickRecord[] = [];
+  for (const entry of indexEntries) {
+    const snap = await assertSucceeds(
+      getDoc(doc(trader1Db, 'market_archives', 'BTCUSDT', 'chunks', entry.chunkId))
+    );
+    const data = snap.data() as MarketArchiveChunkRecord;
+    restored.push(...unpackColumnarChunk(data));
+  }
+
+  assert.equal(restored.length, 11_500);
+  assert.equal(restored[0].quoteProvenance, 'executed_trade_estimated_spread');
+  assert.equal(restored[0].flags, 'TRADE');
+  assert.equal(restored[0].last, 95001);
+  assert.equal(restored[11_499].timestampUtc, ticks[11_499].timestampUtc);
+  assert.equal(restored[11_499].quoteProvenance, 'executed_trade_estimated_spread');
+});

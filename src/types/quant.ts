@@ -40,6 +40,12 @@ export type TickQualityStatus = 'valid' | 'duplicate_skipped' | 'bad_quote' | 'g
 
 export type DatasetProvenanceType = 'synthetic' | 'downloaded' | 'uploaded';
 
+export type TickQuoteProvenance =
+  | 'authentic_bid_ask'
+  | 'executed_trade_estimated_spread'
+  | 'ohlc_derived_estimated'
+  | 'synthetic_simulator';
+
 export interface MissingPeriodGap {
   fromUtc: number;
   toUtc: number;
@@ -56,6 +62,7 @@ export interface DataRejectionReasons {
 
 export interface DataQualitySummary {
   datasetSource: string;
+  quoteProvenance?: TickQuoteProvenance;
   recordsReceived: number;
   recordsAccepted: number;
   recordsRejected: number;
@@ -102,6 +109,7 @@ export interface TickRecord {
   last?: number;
   volume: number;
   flags: string; // e.g. 'BID_ASK', 'TRADE', 'SYNC'
+  quoteProvenance?: TickQuoteProvenance;
   source: string; // Single provenance label
   qualityStatus: TickQualityStatus;
 }
@@ -474,6 +482,7 @@ export interface DatasetInfo {
   name: string;
   assetClass: 'Forex' | 'Commodities' | 'Crypto' | 'Indices';
   provenanceType: DatasetProvenanceType;
+  quoteProvenance?: TickQuoteProvenance;
   isSynthetic: boolean;
   isIncomplete: boolean;
   provider: string;
@@ -799,6 +808,7 @@ export interface MarketArchiveSummary {
   provider: string;
   archiveSource: ArchiveSourceId;
   provenanceType: DatasetProvenanceType;
+  quoteProvenance?: TickQuoteProvenance;
   assetClass: 'Forex' | 'Commodities' | 'Crypto' | 'Indices';
   description: string;
   published: boolean;
@@ -819,6 +829,8 @@ export interface MarketArchiveChunkRecord {
   chunkId: string;
   published: boolean;
   source: string;
+  quoteProvenance?: TickQuoteProvenance;
+  flags?: string;
   fromUtc: number;
   toUtc: number;
   count: number;
@@ -826,4 +838,18 @@ export interface MarketArchiveChunkRecord {
   b: number[];
   a: number[];
   v: number[];
+  l?: number[];
+}
+
+export interface UserProjectConfigRecord {
+  ownerId: string;
+  projectId: string;
+  activeStrategyId: string;
+  config: BacktestConfig;
+}
+
+export interface ArchiveChunkValidationResult {
+  valid: boolean;
+  estimatedBytes: number;
+  errors: string[];
 }

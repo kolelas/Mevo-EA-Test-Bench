@@ -14,13 +14,24 @@ export const AuthGate: React.FC<AuthGateProps> = ({ authError: externalError }) 
     setSigningIn(true);
     setLocalError(null);
     try {
-      await signInWithGoogle();
+      const signedIn = await signInWithGoogle();
+      if (!signedIn.emailVerified) {
+        setLocalError(
+          'Your Google account email is not verified. Verify your email in Google settings before accessing private workspaces.'
+        );
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Sign-in could not be completed.';
       if (msg.includes('popup-closed-by-user')) {
         setLocalError('Sign-in popup was closed before completing authentication.');
       } else if (msg.includes('popup-blocked')) {
         setLocalError('Browser blocked the sign-in popup. Allow popups for this site and try again.');
+      } else if (msg.includes('unauthorized-domain')) {
+        setLocalError(
+          'This domain is not yet added to Firebase Authentication Authorized Domains. Add it in Firebase Console -> Authentication -> Settings -> Authorized domains.'
+        );
+      } else if (msg.includes('network-request-failed')) {
+        setLocalError('Network error reaching Firebase Auth. Check connectivity and try again.');
       } else {
         setLocalError(msg);
       }

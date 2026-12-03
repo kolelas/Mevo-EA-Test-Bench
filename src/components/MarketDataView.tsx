@@ -1,8 +1,34 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, CloudDownload, Download, RefreshCw, Trash2, Upload } from 'lucide-react';
-import { DatasetInfo, MarketArchiveSummary, TickRecord } from '../types/quant';
-import { parseCsvTicks, TickValidationSummary } from '../engine/marketData';
+import { DatasetInfo, MarketArchiveSummary, TickQuoteProvenance, TickRecord } from '../types/quant';
+import { inferTickQuoteProvenance, parseCsvTicks, TickValidationSummary } from '../engine/marketData';
 import type { IntegrationSystemStatus } from '../engine/providerContracts';
+
+function describeQuoteProvenance(qp: TickQuoteProvenance): { label: string; style: string } {
+  switch (qp) {
+    case 'authentic_bid_ask':
+      return {
+        label: 'Authentic Bid/Ask Quotes',
+        style: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+      };
+    case 'executed_trade_estimated_spread':
+      return {
+        label: 'Executed Trades (Est. Spread)',
+        style: 'bg-sky-50 text-sky-800 border-sky-200',
+      };
+    case 'ohlc_derived_estimated':
+      return {
+        label: 'OHLC-Derived (Est. Spread)',
+        style: 'bg-indigo-50 text-indigo-800 border-indigo-200',
+      };
+    case 'synthetic_simulator':
+    default:
+      return {
+        label: 'Synthetic Sandbox',
+        style: 'bg-amber-50 text-amber-800 border-amber-200',
+      };
+  }
+}
 
 interface MarketDataViewProps {
   datasets: DatasetInfo[];
@@ -128,9 +154,10 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
 
   const handleExportNormalizedCsv = () => {
     if (activeTicks.length === 0) return;
-    const header = 'timestamp_utc,symbol,bid,ask,last,volume,flags,source,quality_status';
-    const rows = activeTicks.map((t) =>
-      [
+    const header = 'timestamp_utc,symbol,bid,ask,last,volume,flags,quote_provenance,source,quality_status';
+    const rows = activeTicks.map((t) => {
+      const qp = inferTickQuoteProvenance(t.flags, t.source, t.quoteProvenance || selectedDataset.quoteProvenance);
+      return [
         new Date(t.timestampUtc).toISOString(),
         t.symbol,
         t.bid.toFixed(decimals),
@@ -138,12 +165,13 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
         t.last !== undefined ? t.last.toFixed(decimals) : '',
         t.volume.toFixed(2),
         t.flags,
+        qp,
         t.source,
         t.qualityStatus,
       ]
         .map(escapeCsvCell)
-        .join(',')
-    );
+        .join(',');
+    });
     const blob = new Blob([[header, ...rows].join('\n')], { type: 'text/csv;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -157,13 +185,20 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
 
   const handleExportNormalizedJson = () => {
     if (activeTicks.length === 0) return;
+    const datasetProvenance =
+      selectedDataset.quoteProvenance ||
+      inferTickQuoteProvenance(activeTicks[0]?.flags, selectedDataset.provider);
     const payload = {
       symbol: selectedDataset.symbol,
       provenanceType: selectedDataset.provenanceType,
+      quoteProvenance: datasetProvenance,
       isSynthetic: selectedDataset.isSynthetic,
       provider: selectedDataset.provider,
       tickCount: activeTicks.length,
-      ticks: activeTicks,
+      ticks: activeTicks.map((t) => ({
+        ...t,
+        quoteProvenance: inferTickQuoteProvenance(t.flags, t.source, t.quoteProvenance || datasetProvenance),
+      })),
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -293,20 +328,23 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
               {datasets.map((ds) => {
                 const isSelected = ds.symbol === selectedSymbol;
                 const sharedArchive = archiveSummaries[ds.symbol];
-                const provenanceBadge = sharedArchive
+                const resolvedQuoteProv: TickQuoteProvenance =
+                  sharedArchive?.quoteProvenance ||
+                  ds.quoteProvenance ||
+                  (ds.isSynthetic
+                    ? 'synthetic_simulator'
+                    : ds.provenanceType === 'uploaded'
+                      ? 'authentic_bid_ask'
+                      : ds.provenanceType === 'downloaded'
+                        ? inferTickQuoteProvenance(undefined, ds.provider)
+                        : 'synthetic_simulator');
+                const qpInfo = describeQuoteProvenance(resolvedQuoteProv);
+                const provenanceBadge = sharedArchive && resolvedQuoteProv === 'authentic_bid_ask'
                   ? 'bg-cyan-50 text-cyan-800 border-cyan-300'
-                  : ds.provenanceType === 'uploaded'
-                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                    : ds.provenanceType === 'downloaded'
-                      ? 'bg-sky-50 text-sky-800 border-sky-200'
-                      : 'bg-amber-50 text-amber-800 border-amber-200';
+                  : qpInfo.style;
                 const provenanceText = sharedArchive
-                  ? `Shared Archive (${sharedArchive.chunkCount} chunks)`
-                  : ds.provenanceType === 'uploaded'
-                    ? 'Uploaded CSV'
-                    : ds.provenanceType === 'downloaded'
-                      ? 'OHLC-Derived Spot'
-                      : 'Synthetic Sandbox';
+                  ? `${qpInfo.label} (${sharedArchive.chunkCount} chunks)`
+                  : qpInfo.label;
 
                 return (
                   <tr

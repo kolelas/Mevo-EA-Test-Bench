@@ -228,6 +228,15 @@
           "type": "string",
           "enum": ["downloaded", "uploaded"]
         },
+        "quoteProvenance": {
+          "type": "string",
+          "enum": [
+            "authentic_bid_ask",
+            "executed_trade_estimated_spread",
+            "ohlc_derived_estimated",
+            "synthetic_simulator"
+          ]
+        },
         "assetClass": {
           "type": "string",
           "enum": ["Forex", "Commodities", "Crypto", "Indices", "Equities"]
@@ -327,6 +336,19 @@
           "type": "string",
           "maxLength": 120
         },
+        "quoteProvenance": {
+          "type": "string",
+          "enum": [
+            "authentic_bid_ask",
+            "executed_trade_estimated_spread",
+            "ohlc_derived_estimated",
+            "synthetic_simulator"
+          ]
+        },
+        "flags": {
+          "type": "string",
+          "maxLength": 40
+        },
         "fromUtc": {
           "type": "number"
         },
@@ -346,6 +368,9 @@
           "type": "array"
         },
         "v": {
+          "type": "array"
+        },
+        "l": {
           "type": "array"
         },
         "updatedBy": {
@@ -444,12 +469,50 @@
         }
       },
       "required": ["id", "packageId", "model", "status", "createdBy", "createdAt", "updatedAt"]
+    },
+    "UserProject": {
+      "title": "UserProject",
+      "description": "User-owned workspace configuration (active strategy, symbol, timeframe, date window, risk parameters).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "projectId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "activeStrategyId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "config": {
+          "type": "object"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "projectId", "activeStrategyId", "config", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
       "description": "User profile containing PII (email) and role, strictly isolated to owner and admin."
+    },
+    "/users/{userId}/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/UserProject" },
+      "description": "User-scoped active project settings and simulation preferences."
     },
     "/users/{userId}/strategies/{strategyId}": {
       "schema": { "$ref": "#/entities/UserStrategy" },

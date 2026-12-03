@@ -6,10 +6,12 @@ import {
   chunkTicksColumnar,
   compactBacktestForCloud,
   compactOptimisationForCloud,
+  estimateFirestoreChunkBytes,
   MAX_TICKS_PER_ARCHIVE_CHUNK,
   mergeArchiveChunkIndex,
   selectChunksForRange,
   unpackColumnarChunk,
+  validateArchiveChunkRecord,
 } from './tickArchive';
 import {
   buildBinanceVisionDailyAggTradesUrl,
@@ -36,6 +38,7 @@ function makeTick(tsUtc: number, bid = 1.085, ask = 1.0852, vol = 1.5): TickReco
     ask,
     volume: vol,
     flags: 'BID_ASK',
+    quoteProvenance: 'authentic_bid_ask',
     source: 'Dukascopy Historical Tick Archive (UTC)',
     qualityStatus: 'valid',
   };
@@ -81,8 +84,11 @@ test('tickArchive: chunkTicksColumnar partitions multi-month 12,500+ ticks into 
   for (const chunk of chunks) {
     assert.ok(chunk.count <= MAX_TICKS_PER_ARCHIVE_CHUNK);
     assert.equal(chunk.symbol, 'EURUSD');
+    const validation = validateArchiveChunkRecord(chunk);
+    assert.equal(validation.valid, true, validation.errors.join(' '));
     const restored = unpackColumnarChunk(chunk);
     assert.equal(restored.length, chunk.count);
+    assert.equal(restored[0].quoteProvenance, 'authentic_bid_ask');
     totalRestored += restored.length;
     assert.equal(restored[0].timestampUtc, chunk.fromUtc);
     assert.equal(restored[restored.length - 1].timestampUtc, chunk.toUtc);
@@ -108,6 +114,83 @@ test('tickArchive: chunkTicksColumnar partitions multi-month 12,500+ ticks into 
     selected.map((s) => s.chunkId),
     ['2025_02_p000', '2025_03_p000']
   );
+});
+
+test('tickArchive: daily partitioning prevents intra-month overwrite collisions and preserves trade provenance + last prices', () => {
+  const day1 = Date.UTC(2025, 0, 2, 12, 0, 0);
+  const day2 = Date.UTC(2025, 0, 3, 12, 0, 0);
+  const tradeTicks: TickRecord[] = [
+    {
+      timestampUtc: day1,
+      symbol: 'BTCUSDT',
+      bid: 94999,
+      ask: 95001,
+      last: 95000,
+      volume: 0.4,
+      flags: 'TRADE',
+      quoteProvenance: 'executed_trade_estimated_spread',
+      source: 'Binance Vision aggTrades (BTCUSDT, Trade-Derived L1 Spread)',
+      qualityStatus: 'valid',
+    },
+    // Exact duplicate must be deduplicated cleanly prior to slicing
+    {
+      timestampUtc: day1,
+      symbol: 'BTCUSDT',
+      bid: 94999,
+      ask: 95001,
+      last: 95000,
+      volume: 0.4,
+      flags: 'TRADE',
+      quoteProvenance: 'executed_trade_estimated_spread',
+      source: 'Binance Vision aggTrades (BTCUSDT, Trade-Derived L1 Spread)',
+      qualityStatus: 'valid',
+    },
+    {
+      timestampUtc: day2,
+      symbol: 'BTCUSDT',
+      bid: 95999,
+      ask: 96001,
+      last: 96000,
+      volume: 0.8,
+      flags: 'TRADE',
+      quoteProvenance: 'executed_trade_estimated_spread',
+      source: 'Binance Vision aggTrades (BTCUSDT, Trade-Derived L1 Spread)',
+      qualityStatus: 'valid',
+    },
+  ];
+
+  const { chunks } = chunkTicksColumnar({
+    symbol: 'BTCUSDT',
+    source: 'Binance Vision aggTrades (BTCUSDT, Trade-Derived L1 Spread)',
+    ticks: tradeTicks,
+    published: true,
+    partitionBy: 'day',
+    quoteProvenance: 'executed_trade_estimated_spread',
+    flags: 'TRADE',
+    includeLastPrices: true,
+    maxChunkBytes: 512_000,
+  });
+
+  assert.deepEqual(
+    chunks.map((c) => c.chunkId),
+    ['2025_01_02_p000', '2025_01_03_p000']
+  );
+  assert.equal(chunks[0].count, 1);
+  assert.equal(chunks[0].quoteProvenance, 'executed_trade_estimated_spread');
+  assert.equal(chunks[0].flags, 'TRADE');
+  assert.deepEqual(chunks[0].l, [95000]);
+
+  const restored = unpackColumnarChunk(chunks[0]);
+  assert.equal(restored[0].quoteProvenance, 'executed_trade_estimated_spread');
+  assert.equal(restored[0].flags, 'TRADE');
+  assert.equal(restored[0].last, 95000);
+  assert.ok(estimateFirestoreChunkBytes(chunks[0]) < 10_000);
+
+  // validateArchiveChunkRecord rejects corrupted chunks cleanly
+  const badChunk = { ...chunks[0], a: [94000] }; // mismatched length & crossed spread
+  const badRes = validateArchiveChunkRecord(badChunk);
+  assert.equal(badRes.valid, false);
+  assert.ok(badRes.errors.length > 0);
 });
 
 test('tickArchive: compactBacktestForCloud and compactOptimisationForCloud cap oversized arrays', () => {

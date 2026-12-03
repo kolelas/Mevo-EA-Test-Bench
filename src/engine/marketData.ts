@@ -5,9 +5,30 @@ import {
   DatasetInfo,
   MissingPeriodGap,
   TickQualityStatus,
+  TickQuoteProvenance,
   TickRecord,
   Timeframe,
 } from '../types/quant';
+
+export function inferTickQuoteProvenance(
+  flags?: string,
+  source?: string,
+  explicit?: TickQuoteProvenance
+): TickQuoteProvenance {
+  if (explicit) return explicit;
+  const f = (flags || '').toUpperCase();
+  const s = (source || '').toLowerCase();
+  if (f === 'SYNTHETIC_BID_ASK' || s.includes('synthetic')) {
+    return 'synthetic_simulator';
+  }
+  if (f === 'OHLC_SYNTH_TICK' || s.includes('ohlc-derived')) {
+    return 'ohlc_derived_estimated';
+  }
+  if (f === 'TRADE' || s.includes('aggtrades') || s.includes('trade-derived')) {
+    return 'executed_trade_estimated_spread';
+  }
+  return 'authentic_bid_ask';
+}
 
 export const TIMEFRAME_MS: Record<Timeframe, number> = {
   M1: 60_000,
@@ -67,6 +88,7 @@ export interface TickValidationSummary {
   recordsNormalized: number;
   headerSkipped: boolean;
   datasetSource: string;
+  quoteProvenance: TickQuoteProvenance;
   rejectionReasons: DataRejectionReasons;
   validationWarnings: string[];
   fingerprint: string;
@@ -91,6 +113,7 @@ interface NormalizationHints {
   normalizedCount?: number;
   warnings?: string[];
   datasetSource?: string;
+  quoteProvenance?: TickQuoteProvenance;
 }
 
 export function validateAndNormalizeTicks(
@@ -144,11 +167,18 @@ export function validateAndNormalizeTicks(
       recordsNormalized++;
     }
 
+    const inferredProvenance = inferTickQuoteProvenance(
+      t.flags,
+      t.source || hints?.datasetSource,
+      t.quoteProvenance ?? hints?.quoteProvenance
+    );
+
     validSortable.push({
       tick: {
         ...t,
         last: normLast,
         volume: normVol,
+        quoteProvenance: inferredProvenance,
       },
       origIdx: i,
     });
@@ -211,7 +241,7 @@ export function validateAndNormalizeTicks(
   }
 
   const totalInput = rawTicks.length;
-  const recordsReceived = totalInput + (hints?.malformedRowsRejected ? 0 : 0);
+  const recordsReceived = totalInput;
   const validCount = cleaned.length;
   const recordsRejected = badQuotesRemoved + duplicatesRemoved;
   const issueCount = duplicatesRemoved + badQuotesRemoved + gapsDetected;
@@ -259,6 +289,16 @@ export function validateAndNormalizeTicks(
 
   const datasetSource =
     hints?.datasetSource || cleaned[0]?.source || rawTicks[0]?.source || 'Normalized Tick Stream';
+  const resolvedProvenance: TickQuoteProvenance =
+    hints?.quoteProvenance ||
+    cleaned[0]?.quoteProvenance ||
+    inferTickQuoteProvenance(cleaned[0]?.flags || rawTicks[0]?.flags, datasetSource);
+
+  if (validCount > 0 && spreadMaxPrice === 0) {
+    validationWarnings.push(
+      'All accepted records have Ask == Bid (zero spread). Spread costs will remain zero unless realistic Bid/Ask quotes are supplied.'
+    );
+  }
 
   return {
     ticks: cleaned,
@@ -269,6 +309,7 @@ export function validateAndNormalizeTicks(
     recordsNormalized,
     headerSkipped: Boolean(hints?.headerSkipped),
     datasetSource,
+    quoteProvenance: resolvedProvenance,
     rejectionReasons,
     validationWarnings,
     fingerprint: computeTicksFingerprint(cleaned),
@@ -291,6 +332,7 @@ export function validateAndNormalizeTicks(
 export function buildDataQualitySummary(summary: TickValidationSummary): DataQualitySummary {
   return {
     datasetSource: summary.datasetSource,
+    quoteProvenance: summary.quoteProvenance,
     recordsReceived: summary.recordsReceived,
     recordsAccepted: summary.recordsAccepted,
     recordsRejected: summary.recordsRejected,
@@ -453,6 +495,7 @@ export function generateHistoricalTicks(
       last: bid,
       volume: Number((0.5 + rng() * 14.5).toFixed(2)),
       flags: 'SYNTHETIC_BID_ASK',
+      quoteProvenance: 'synthetic_simulator',
       source: 'MEVO Synthetic Test Simulator (Non-Historical)',
       qualityStatus: 'valid',
     });
@@ -485,6 +528,7 @@ export function synthesizeTicksFromBars(
         last: bid,
         volume: Number((bar.volume / 4).toFixed(2)),
         flags: 'OHLC_SYNTH_TICK',
+        quoteProvenance: 'ohlc_derived_estimated',
         source: provider,
         qualityStatus: 'valid',
       });
@@ -573,6 +617,7 @@ export function parseCsvTicks(
       last: lastOk ? rawLast : NaN,
       volume: volOk ? rawVolume : NaN,
       flags: 'CSV_UPLOADED_BID_ASK',
+      quoteProvenance: 'authentic_bid_ask',
       source: provider,
     });
   }
@@ -593,5 +638,6 @@ export function parseCsvTicks(
     normalizedCount,
     warnings,
     datasetSource: provider,
+    quoteProvenance: 'authentic_bid_ask',
   });
 }

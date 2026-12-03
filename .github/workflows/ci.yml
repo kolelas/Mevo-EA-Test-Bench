@@ -31,6 +31,9 @@ jobs:
       - name: Run TypeScript type check
         run: npm run lint
 
+      - name: Lint Firestore Security Rules
+        run: npx eslint firestore.rules
+
       - name: Run test suite with coverage report
         run: npm run test:coverage
 

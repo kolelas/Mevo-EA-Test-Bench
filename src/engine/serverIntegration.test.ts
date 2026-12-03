@@ -603,6 +603,63 @@ test('HTTP API: JSON persistence reports HTTP 500 write failures honestly and tr
         body: JSON.stringify({ items: [{ id: 'mvp-1', label: 'Test', done: true }] }),
       });
       assert.equal(failChecklist.status, 500);
+
+      // Admin CSV archive validator: blocks unauthenticated & non-admin, validates & chunks for admin
+      const csvUnauth = await fetch(`${adminUrl}/api/admin/archive/validate-csv`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ symbol: 'EURUSD', csv: '2025-01-02T00:00:00Z,1.085,1.0852,1.085,2' }),
+      });
+      assert.equal(csvUnauth.status, 401);
+
+      const csvNonAdmin = await fetch(`${adminUrl}/api/admin/archive/validate-csv`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer user-token',
+        },
+        body: JSON.stringify({ symbol: 'EURUSD', csv: '2025-01-02T00:00:00Z,1.085,1.0852,1.085,2' }),
+      });
+      assert.equal(csvNonAdmin.status, 403);
+
+      const csvBadAdmin = await fetch(`${adminUrl}/api/admin/archive/validate-csv`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer admin-token',
+        },
+        body: JSON.stringify({ symbol: 'EURUSD', csv: '2025-01-02T00:00:00Z,1.090,1.085,1.085,2' }),
+      });
+      assert.equal(csvBadAdmin.status, 422);
+
+      const csvGoodAdmin = await fetch(`${adminUrl}/api/admin/archive/validate-csv`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer admin-token',
+        },
+        body: JSON.stringify({
+          symbol: 'EURUSD',
+          csv: [
+            '2025-01-02T00:00:00Z,1.0850,1.0852,1.0850,2.0',
+            '2025-01-03T00:00:00Z,1.0860,1.0862,1.0860,3.0',
+          ].join('\n'),
+          quoteProvenance: 'authentic_bid_ask',
+        }),
+      });
+      assert.equal(csvGoodAdmin.status, 200);
+      const csvJson = (await csvGoodAdmin.json()) as {
+        ticksImported: number;
+        quoteProvenance: string;
+        chunks: { chunkId: string; quoteProvenance: string }[];
+      };
+      assert.equal(csvJson.ticksImported, 2);
+      assert.equal(csvJson.quoteProvenance, 'authentic_bid_ask');
+      assert.deepEqual(
+        csvJson.chunks.map((c) => c.chunkId),
+        ['2025_01_02_p000', '2025_01_03_p000']
+      );
+      assert.equal(csvJson.chunks[0].quoteProvenance, 'authentic_bid_ask');
     } finally {
       await new Promise<void>((resolve, reject) =>
         adminServer.close((err) => (err ? reject(err) : resolve()))

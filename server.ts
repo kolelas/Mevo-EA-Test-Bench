@@ -18,10 +18,11 @@ import {
   decodeDukascopyBi5,
   resolveArchiveInstrumentPreset,
 } from './src/engine/archiveImporters';
-import { chunkTicksColumnar } from './src/engine/tickArchive';
+import { chunkTicksColumnar, validateArchiveChunkRecord } from './src/engine/tickArchive';
 import { normalizeGeminiPlanResponse, RawGeminiPlanPayload } from './src/engine/geminiDirector';
 import {
   buildDataQualitySummary,
+  inferTickQuoteProvenance,
   parseCsvTicks,
   synthesizeTicksFromBars,
   validateAndNormalizeTicks,
@@ -665,6 +666,7 @@ export async function createApp(options?: {
     '/api/data/parse-csv',
     '/api/market/datasets',
     '/api/mt5/agent/submit-result',
+    '/api/admin/archive/validate-csv',
   ]);
 
   const idTokenVerifier = options?.verifyIdTokenOverride ?? verifyFirebaseIdTokenDefault();
@@ -1505,6 +1507,7 @@ export async function createApp(options?: {
         const dukSourceLabel = `Dukascopy Historical Feed (${dukSymbol}, UTC)`;
         const validation = validateAndNormalizeTicks(dayTicks, 15 * 60_000, {
           datasetSource: dukSourceLabel,
+          quoteProvenance: 'authentic_bid_ask',
         });
         const qualitySummary = buildDataQualitySummary(validation);
         const { chunks, indexEntries } = chunkTicksColumnar({
@@ -1512,11 +1515,24 @@ export async function createApp(options?: {
           source: dukSourceLabel,
           ticks: validation.ticks,
           published: true,
+          partitionBy: 'day',
+          quoteProvenance: 'authentic_bid_ask',
+          flags: 'BID_ASK',
         });
+        for (const chunk of chunks) {
+          const chunkCheck = validateArchiveChunkRecord(chunk);
+          if (!chunkCheck.valid) {
+            res.status(422).json({
+              error: `Server-side archive chunk validation failed (${chunk.chunkId}): ${chunkCheck.errors.join(' ')}`,
+            });
+            return;
+          }
+        }
 
         res.json({
           symbol: rawSymbol,
           source: 'dukascopy',
+          quoteProvenance: 'authentic_bid_ask',
           targetDate,
           preset,
           ticksImported: validation.ticks.length,
@@ -1565,6 +1581,7 @@ export async function createApp(options?: {
           res.json({
             symbol: rawSymbol,
             source: 'binance_vision',
+            quoteProvenance: 'executed_trade_estimated_spread',
             targetDate,
             preset,
             ticksImported: 0,
@@ -1583,23 +1600,38 @@ export async function createApp(options?: {
           return;
         }
         const zipBytes = new Uint8Array(await resp.arrayBuffer());
+        const binanceSourceLabel = `Binance Vision aggTrades (${binanceSym}, Trade-Derived L1 Spread)`;
         const validation = decodeBinanceVisionZip({
           symbol: rawSymbol,
           zipBuffer: zipBytes,
           nominalSpreadPips: preset.nominalSpreadPips,
           pipSize: preset.pipSize,
-          sourceLabel: `Binance Vision aggTrades (${binanceSym}, Trade-Derived L1 Spread)`,
+          sourceLabel: binanceSourceLabel,
         });
         const { chunks, indexEntries } = chunkTicksColumnar({
           symbol: rawSymbol,
-          source: `Binance Vision aggTrades (${binanceSym}, Trade-Derived L1 Spread)`,
+          source: binanceSourceLabel,
           ticks: validation.ticks,
           published: true,
+          partitionBy: granularity === 'day' ? 'day' : 'month',
+          quoteProvenance: 'executed_trade_estimated_spread',
+          flags: 'TRADE',
+          includeLastPrices: true,
         });
+        for (const chunk of chunks) {
+          const chunkCheck = validateArchiveChunkRecord(chunk);
+          if (!chunkCheck.valid) {
+            res.status(422).json({
+              error: `Server-side archive chunk validation failed (${chunk.chunkId}): ${chunkCheck.errors.join(' ')}`,
+            });
+            return;
+          }
+        }
         const qualitySummary = buildDataQualitySummary(validation);
         res.json({
           symbol: rawSymbol,
           source: 'binance_vision',
+          quoteProvenance: 'executed_trade_estimated_spread',
           targetDate,
           preset,
           ticksImported: validation.ticks.length,
@@ -1613,6 +1645,97 @@ export async function createApp(options?: {
       } catch (err) {
         res.status(502).json({
           error: `Binance Vision download failed: ${sanitizeServerError(err, 'network timeout')}`,
+        });
+      }
+    }
+  );
+
+  // Admin-Only Server-Side CSV Archive Validator & Columnar Chunker
+  app.post(
+    '/api/admin/archive/validate-csv',
+    requireAdminAuth,
+    archiveImportRateLimit,
+    uploadJson,
+    (req, res) => {
+      const rawCsv = req.body?.csv;
+      if (typeof rawCsv !== 'string' || !rawCsv.trim()) {
+        res.status(400).json({ error: 'Non-empty csv string payload is required.' });
+        return;
+      }
+      if (Buffer.byteLength(rawCsv, 'utf8') > MAX_UPLOAD_BYTES) {
+        res.status(413).json({ error: 'CSV payload exceeds the 5 MB batch upload limit.' });
+        return;
+      }
+
+      const rawSymbol = String(req.body?.symbol || '')
+        .trim()
+        .toUpperCase()
+        .replace(/[^A-Z0-9_-]/g, '');
+      if (!/^[A-Z0-9_-]{3,24}$/.test(rawSymbol)) {
+        res.status(400).json({ error: 'Invalid symbol. Expected 3-24 uppercase alphanumeric characters.' });
+        return;
+      }
+
+      const sourceLabel = (
+        typeof req.body?.source === 'string' && req.body.source.trim()
+          ? req.body.source.trim()
+          : 'Admin Bulk Archive CSV'
+      ).slice(0, 120);
+      const published = req.body?.published !== false;
+      const partitionBy = req.body?.partitionBy === 'month' ? 'month' : 'day';
+      const requestedProvenance =
+        typeof req.body?.quoteProvenance === 'string'
+          ? inferTickQuoteProvenance(undefined, sourceLabel, req.body.quoteProvenance)
+          : inferTickQuoteProvenance('CSV_UPLOADED_BID_ASK', sourceLabel);
+
+      try {
+        const parsed = parseCsvTicks(rawCsv, rawSymbol, sourceLabel);
+        if (parsed.ticks.length === 0) {
+          res.status(422).json({
+            error: `No valid Bid/Ask ticks parsed for ${rawSymbol} (${parsed.recordsReceived} rows inspected, ${parsed.recordsRejected} rejected).`,
+            qualitySummary: buildDataQualitySummary(parsed),
+          });
+          return;
+        }
+
+        const taggedTicks = parsed.ticks.map((t) => ({
+          ...t,
+          quoteProvenance: requestedProvenance,
+        }));
+        const { chunks, indexEntries } = chunkTicksColumnar({
+          symbol: rawSymbol,
+          source: sourceLabel,
+          ticks: taggedTicks,
+          published,
+          partitionBy,
+          quoteProvenance: requestedProvenance,
+          includeLastPrices: true,
+        });
+
+        for (const chunk of chunks) {
+          const chunkCheck = validateArchiveChunkRecord(chunk);
+          if (!chunkCheck.valid) {
+            res.status(422).json({
+              error: `Server-side archive chunk validation failed (${chunk.chunkId}): ${chunkCheck.errors.join(' ')}`,
+            });
+            return;
+          }
+        }
+
+        const qualitySummary = buildDataQualitySummary(parsed);
+        qualitySummary.quoteProvenance = requestedProvenance;
+        res.json({
+          symbol: rawSymbol,
+          quoteProvenance: requestedProvenance,
+          ticksImported: taggedTicks.length,
+          chunks,
+          indexEntries,
+          qualitySummary,
+          warnings: parsed.validationWarnings,
+        });
+      } catch (err) {
+        res.status(422).json({
+          error: sanitizeServerError(err, 'Unable to validate CSV archive payload.'),
         });
       }
     }

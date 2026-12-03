@@ -291,6 +291,7 @@ export function decodeDukascopyRawBytes(params: {
         ask,
         volume: Number((volSum > 0 ? volSum : 1).toFixed(4)),
         flags: 'BID_ASK',
+        quoteProvenance: 'authentic_bid_ask',
         source: sourceLabel,
         qualityStatus: 'valid',
       });
@@ -313,7 +314,10 @@ export function decodeDukascopyBi5(params: {
   const { bi5Buffer, symbol, hourStartUtcMs, pointValue, sourceLabel } = params;
   const resolvedSource = sourceLabel || 'Dukascopy Historical Tick Archive (UTC)';
   if (!bi5Buffer || bi5Buffer.byteLength === 0) {
-    return validateAndNormalizeTicks([], 15 * 60_000, { datasetSource: resolvedSource });
+    return validateAndNormalizeTicks([], 15 * 60_000, {
+      datasetSource: resolvedSource,
+      quoteProvenance: 'authentic_bid_ask',
+    });
   }
 
   const decompressed = lzmaDecompress(bi5Buffer, { maxOutputLength: 32 * 1024 * 1024 });
@@ -327,6 +331,7 @@ export function decodeDukascopyBi5(params: {
 
   return validateAndNormalizeTicks(rawTicks, 15 * 60_000, {
     datasetSource: resolvedSource,
+    quoteProvenance: 'authentic_bid_ask',
   });
 }
 
@@ -416,16 +421,27 @@ export function parseBinanceVisionAggTradesCsv(params: {
         last: price,
         volume: Number.isFinite(qty) && qty > 0 ? qty : 1,
         flags: 'TRADE',
+        quoteProvenance: 'executed_trade_estimated_spread',
         source: sourceLabel,
         qualityStatus: 'valid',
       });
     }
   }
 
-  return validateAndNormalizeTicks(parsed, 15 * 60_000, {
+  const summary = validateAndNormalizeTicks(parsed, 15 * 60_000, {
     headerSkipped,
     datasetSource: sourceLabel,
+    quoteProvenance: 'executed_trade_estimated_spread',
   });
+  summary.validationWarnings = [
+    `Executed-trade feed (${cleanSymbol}): Bid/Ask quotes are bracketed estimates (+/- ${(
+      nominalSpreadPips *
+      pipSize *
+      0.5
+    ).toFixed(6)}) around executed trade prices, not authentic L1 broker quotes.`,
+    ...summary.validationWarnings,
+  ];
+  return summary;
 }
 
 /**
@@ -444,6 +460,7 @@ export function decodeBinanceVisionZip(params: {
   if (!csvEntryName) {
     return validateAndNormalizeTicks([], 15 * 60_000, {
       datasetSource: sourceLabel || 'Binance Vision Public aggTrades Archive',
+      quoteProvenance: 'executed_trade_estimated_spread',
     });
   }
   const csvText = new TextDecoder('utf-8').decode(files[csvEntryName]);

@@ -13,6 +13,7 @@
     "test": "node --import tsx --test src/engine/engine.test.ts src/engine/quantFoundation.test.ts src/engine/qaHardening.test.ts src/engine/archiveAndTickEngine.test.ts firestore.rules.test.ts src/engine/serverIntegration.test.ts",
     "test:unit": "node --import tsx --test src/engine/engine.test.ts src/engine/quantFoundation.test.ts src/engine/qaHardening.test.ts src/engine/archiveAndTickEngine.test.ts firestore.rules.test.ts",
     "test:integration": "node --import tsx --test src/engine/serverIntegration.test.ts",
+    "test:emulator": "firebase emulators:exec --only firestore --project demo-mevo-quant-lab \"node --import tsx --test firestore.emulator.test.ts\"",
     "test:coverage": "node --import tsx --test --experimental-test-coverage src/engine/engine.test.ts src/engine/quantFoundation.test.ts src/engine/qaHardening.test.ts src/engine/archiveAndTickEngine.test.ts firestore.rules.test.ts src/engine/serverIntegration.test.ts",
     "verify": "npm run lint && npm test && npm run build"
   },
@@ -38,6 +39,8 @@
     "vite": "^8.3.0"
   },
   "devDependencies": {
+    "@firebase/rules-unit-testing": "^6.0.0",
+    "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
@@ -45,7 +48,6 @@
     "esbuild": "^0.25.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
-    "typescript": "^7.0.2",
-    "@types/express": "^4.17.21"
+    "typescript": "^7.0.2"
   }
 }

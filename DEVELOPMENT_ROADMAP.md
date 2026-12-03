@@ -42,6 +42,11 @@
 - [x] `StrategyLabView.tsx` + `App.tsx`: Surfaced persisted **Saved Strategy Library** selector & delete action (`GET`/`DELETE /api/strategies/:id`) without wiping unrelated `.data/backtests.json` history on strategy switch.
 - [x] `AnalyticsView.tsx` + `OptimisationView.tsx` + `D3EquityChart.tsx` + `Sidebar.tsx`: Preserved persisted backtests/imported MT5 reports as active default in Analytics across page reloads, added direct MT5 HTML upload button in Analytics, used custom dataset `pipSize` on the equity curve, fixed `OptimisationView` parameter edit resets wiping hydrated sweeps, increased `D3EquityChart` callout clearance with overlap avoidance, and synced `Sidebar.tsx` with `Supervisor`.
 
+### Batch 5 — Firebase Integration Completion, Emulator Security Rules & Historical Data Integrity
+- [x] `firebase.ts` + `AuthGate.tsx` + `App.tsx`: Added verified-email enforcement (`email_verified == true`), actionable Google OAuth domain/network error diagnostics, Master-Gated `users/{uid}` profile restoration, `/users/{uid}/projects/default` workspace state persistence/restoration, index-free user queries (`where('ownerId', '==', uid)` + in-memory sort), and explicit `storageNotice` surfacing on load/save errors instead of silent fallbacks.
+- [x] `firestore.rules` + `firebase-blueprint.json` + `firestore.emulator.test.ts`: Added `/users/{userId}/projects/{projectId}` rule block and chunk provenance/bounds/array-length validation; deployed `firestore.rules` cleanly (`npx eslint firestore.rules` = 0 issues) and verified against the real Firestore Emulator (`npm run test:emulator` — 6/6 integration suites).
+- [x] `marketData.ts` + `archiveImporters.ts` + `tickArchive.ts` + `presets.ts` + `server.ts` + `AdminArchiveView.tsx` + `MarketDataView.tsx`: Added strict `TickQuoteProvenance` (`authentic_bid_ask`, `executed_trade_estimated_spread`, `ohlc_derived_estimated`, `synthetic_simulator`) across ingestion, columnar chunking, CSV/JSON exports, and UI badges; added server-side `POST /api/admin/archive/validate-csv` + `validateArchiveChunkRecord` enforcement, byte-budgeted chunk splitting (`750 KB`), daily partitioning, `BATCH_SIZE = 10` retries, per-batch manifest checkpointing, and missing-chunk warnings.
+
 ---
 
 ## 3. External Connections Awaiting User Configuration / Hardware Pairing
@@ -50,12 +55,16 @@ These modules have complete server/client contracts and UI status badges, and cl
 1. **Local Windows 10 MT5 Agent (`MT5_AGENT_PAIRING_SECRET` + `mevo-mt5-agent.mjs`)**: Required because cloud Linux hosting cannot execute Windows `terminal64.exe` on the user's PC.
 2. **OpenAI Supervisor Mode B (`OPENAI_API_KEY`)**: Server secret only. Mode A manual ChatGPT review works without any key.
 3. **Gemini Combination Director (`GEMINI_API_KEY`)**: Server secret only when enabled in server Secrets (`server.ts`); Genetic, Monte Carlo, and Grid sweeps work without any key.
-4. **Institutional Historical Broker Tick Vendor (`historical_tick_provider`)**: Interface contract ready; authentic Bid/Ask CSV upload and Binance Spot OHLC bars work without any paid subscription.
+4. **Institutional Historical Broker Tick Vendor (`historical_tick_provider`)**: Interface contract ready; authentic Bid/Ask CSV upload, Admin Dukascopy/Binance archive importers, and Binance Spot OHLC bars work without any paid subscription.
+5. **Firebase Hosted Console & Quota Configuration**:
+   - **Authorized Domains**: Both `ais-dev-...` and `ais-pre-...` preview/shared hostnames must be added under Firebase Console -> Authentication -> Settings -> Authorized domains for Google Sign-In popups to work in the hosted browser.
+   - **Firestore Plan & Optional Admin SDK Service Account**: Current client-SDK + ID-token verification (`verifyIdToken`) runs without a private service-account JSON key; scaling shared tick archives across multi-year history requires Blaze quota beyond Spark's 1 GiB / 20k writes/day tier, and adding future server-side Admin SDK Firestore writes would require `GOOGLE_APPLICATION_CREDENTIALS` / IAM permissions.
 
 ---
 
 ## 4. Remaining Verification Items Before Declaring Production Complete
 
-1. **Deployed Container `.data/` Durability Verification**: Verify whether the deployed Cloud Run container mounts persistent disk storage across container restarts/redeploys; ephemeral container filesystems still retain session writes during an active instance while losing `.data/` on container eviction unless backed by a persistent volume or database.
-2. **External Hardware & Key Acceptance Tests**: Execute one end-to-end live paired Windows 10 `terminal64.exe` backtest via `mevo-mt5-agent.mjs` and verify Mode B OpenAI / Gemini API calls once user credentials are provisioned.
+1. **Interactive Hosted Google Sign-In Acceptance Test**: Sign in manually via Google popup on both the `ais-dev-...` and `ais-pre-...` URLs as `blacquebeat@gmail.com` (admin) and a standard verified Google account (ordinary trader) to confirm Firebase Console Authorized Domains and live cross-session restoration in the hosted environment.
+2. **Deployed Container `.data/` Durability Verification**: Verify whether the deployed Cloud Run container mounts persistent disk storage across container restarts/redeploys for local fallback JSON logs.
+3. **External Hardware & Key Acceptance Tests**: Execute one end-to-end live paired Windows 10 `terminal64.exe` backtest via `mevo-mt5-agent.mjs` and verify Mode B OpenAI / Gemini API calls once user credentials are provisioned.
 
