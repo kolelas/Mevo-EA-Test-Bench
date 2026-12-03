@@ -39,9 +39,11 @@ import {
   compactOptimisationForCloud,
   mergeArchiveChunkIndex,
   selectChunksForRange,
+  stripUndefinedForFirestore,
   unpackColumnarChunk,
   validateArchiveChunkRecord,
 } from './engine/tickArchive';
+import { removeChunkFromIndex } from './engine/archiveManagement';
 import type { MvpRequirement } from './engine/presets';
 
 export const ADMIN_EMAIL = 'blacquebeat@gmail.com';
@@ -104,16 +106,29 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
-async function testConnection() {
+export async function testFirestoreConnection(): Promise<{ ok: boolean; error?: string }> {
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
+    return { ok: true };
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
+    const message = error instanceof Error ? error.message : String(error);
+    const lower = message.toLowerCase();
+    // An ordinary "permission-denied" or "not-found" on /test/connection only happens if rules/doc aren't readable,
+    // whereas offline / unavailable / failed-precondition signals broken client connectivity or config.
+    if (
+      lower.includes('client is offline') ||
+      lower.includes('unavailable') ||
+      lower.includes('failed-precondition') ||
+      lower.includes('network')
+    ) {
+      return {
+        ok: false,
+        error: 'Cloud Firestore appears offline or unreachable. Check network connectivity and Firebase configuration.',
+      };
     }
+    return { ok: true };
   }
 }
-void testConnection();
 
 function toTimestampMs(val: unknown): number {
   if (typeof val === 'number' && Number.isFinite(val)) return val;
@@ -355,7 +370,7 @@ export async function saveAdminMarketArchiveBatch(params: {
     publishedFlag: boolean
   ): Promise<MarketArchiveSummary> => {
     const merged = mergeArchiveChunkIndex(targetIndex, []);
-    const summary: MarketArchiveSummary = {
+    const summary: MarketArchiveSummary = stripUndefinedForFirestore({
       ...baseManifest,
       symbol,
       provider: baseManifest.provider.slice(0, 120),
@@ -367,7 +382,7 @@ export async function saveAdminMarketArchiveBatch(params: {
       totalTicks: merged.totalTicks,
       chunkCount: merged.chunkCount,
       chunkIndex: merged.chunkIndex,
-    };
+    });
 
     try {
       if (!manifestExists) {
@@ -498,6 +513,59 @@ export async function saveAdminMarketArchiveBatch(params: {
   return latestSummary;
 }
 
+export async function deleteAdminArchiveChunk(
+  symbol: string,
+  chunkId: string,
+  uid: string
+): Promise<MarketArchiveSummary | null> {
+  const upper = symbol.trim().toUpperCase();
+  const manifestPath = `market_archives/${upper}`;
+  const chunkPath = `${manifestPath}/chunks/${chunkId}`;
+
+  try {
+    await deleteDoc(doc(db, 'market_archives', upper, 'chunks', chunkId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, chunkPath);
+  }
+
+  try {
+    const manifestRef = doc(db, 'market_archives', upper);
+    const snap = await getDoc(manifestRef);
+    if (!snap.exists()) return null;
+    const existingData = snap.data() as MarketArchiveSummary;
+    const recomputed = removeChunkFromIndex(existingData.chunkIndex || [], chunkId, {
+      fromUtc: existingData.fromUtc,
+      toUtc: existingData.toUtc,
+    });
+    const nextPublished = recomputed.chunkCount > 0 ? existingData.published : false;
+
+    await runWithRetry(() =>
+      updateDoc(manifestRef, {
+        fromUtc: recomputed.fromUtc,
+        toUtc: recomputed.toUtc,
+        totalTicks: recomputed.totalTicks,
+        chunkCount: recomputed.chunkCount,
+        chunkIndex: recomputed.chunkIndex,
+        published: nextPublished,
+        updatedBy: uid,
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    return {
+      ...existingData,
+      fromUtc: recomputed.fromUtc,
+      toUtc: recomputed.toUtc,
+      totalTicks: recomputed.totalTicks,
+      chunkCount: recomputed.chunkCount,
+      chunkIndex: recomputed.chunkIndex,
+      published: nextPublished,
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, manifestPath);
+  }
+}
+
 export async function deleteAdminMarketArchive(symbol: string): Promise<void> {
   const upper = symbol.trim().toUpperCase();
   const manifestPath = `market_archives/${upper}`;
@@ -548,6 +616,7 @@ export async function saveUserProjectConfig(
 ): Promise<void> {
   const path = `users/${uid}/projects/default`;
   const ref = doc(db, 'users', uid, 'projects', 'default');
+  const sanitizedConfig = stripUndefinedForFirestore(config);
   try {
     const snap = await getDoc(ref);
     if (!snap.exists()) {
@@ -555,14 +624,14 @@ export async function saveUserProjectConfig(
         ownerId: uid,
         projectId: 'default',
         activeStrategyId: activeStrategyId.slice(0, 128),
-        config,
+        config: sanitizedConfig,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
     } else {
       await updateDoc(ref, {
         activeStrategyId: activeStrategyId.slice(0, 128),
-        config,
+        config: sanitizedConfig,
         updatedAt: serverTimestamp(),
       });
     }
@@ -609,34 +678,38 @@ export async function loadUserStrategies(uid: string): Promise<StrategyDefinitio
 export async function saveUserStrategy(uid: string, strategy: StrategyDefinition): Promise<void> {
   const path = `users/${uid}/strategies/${strategy.id}`;
   const ref = doc(db, 'users', uid, 'strategies', strategy.id);
+  const cleanName = (strategy.name || 'Untitled Strategy').slice(0, 140);
+  const cleanCode = (strategy.code || '// Empty strategy').slice(0, 120_000);
+  const cleanParams = stripUndefinedForFirestore((strategy.params || []).slice(0, 64));
+  const cleanDiagnostics = stripUndefinedForFirestore((strategy.diagnostics || []).slice(0, 100));
   try {
     const snap = await getDoc(ref);
     if (!snap.exists()) {
       await setDoc(ref, {
         ownerId: uid,
         id: strategy.id,
-        name: strategy.name.slice(0, 140),
+        name: cleanName,
         engine: strategy.engine,
         version: (strategy.version || '1.0').slice(0, 40),
         description: (strategy.description || '').slice(0, 600),
-        code: strategy.code.slice(0, 120_000),
-        params: (strategy.params || []).slice(0, 64),
+        code: cleanCode,
+        params: cleanParams,
         compiledValid: Boolean(strategy.compiledValid),
-        diagnostics: (strategy.diagnostics || []).slice(0, 100),
+        diagnostics: cleanDiagnostics,
         ...(typeof strategy.usesDll === 'boolean' ? { usesDll: strategy.usesDll } : {}),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
     } else {
       await updateDoc(ref, {
-        name: strategy.name.slice(0, 140),
+        name: cleanName,
         engine: strategy.engine,
         version: (strategy.version || '1.0').slice(0, 40),
         description: (strategy.description || '').slice(0, 600),
-        code: strategy.code.slice(0, 120_000),
-        params: (strategy.params || []).slice(0, 64),
+        code: cleanCode,
+        params: cleanParams,
         compiledValid: Boolean(strategy.compiledValid),
-        diagnostics: (strategy.diagnostics || []).slice(0, 100),
+        diagnostics: cleanDiagnostics,
         ...(typeof strategy.usesDll === 'boolean' ? { usesDll: strategy.usesDll } : {}),
         updatedAt: serverTimestamp(),
       });
@@ -693,6 +766,7 @@ export async function saveUserBacktest(uid: string, result: BacktestResult): Pro
     : result.executionBackend === 'mt5_failed'
       ? 'failed'
       : 'not_performed';
+  const cleanStrategyName = (result.config.strategyName || 'Strategy').slice(0, 140);
   try {
     const snap = await getDoc(ref);
     if (!snap.exists()) {
@@ -700,7 +774,7 @@ export async function saveUserBacktest(uid: string, result: BacktestResult): Pro
         ownerId: uid,
         id: result.id,
         strategyId: result.config.strategyId,
-        strategyName: result.config.strategyName.slice(0, 140),
+        strategyName: cleanStrategyName,
         symbol: result.config.symbol.toUpperCase().slice(0, 32),
         timeframe: result.config.timeframe,
         executionStatus,
@@ -711,7 +785,7 @@ export async function saveUserBacktest(uid: string, result: BacktestResult): Pro
     } else {
       await updateDoc(ref, {
         strategyId: result.config.strategyId,
-        strategyName: result.config.strategyName.slice(0, 140),
+        strategyName: cleanStrategyName,
         symbol: result.config.symbol.toUpperCase().slice(0, 32),
         timeframe: result.config.timeframe,
         executionStatus,
@@ -764,9 +838,10 @@ export async function saveUserOptimisation(
   const path = `users/${uid}/optimisations/${strategyId}`;
   const ref = doc(db, 'users', uid, 'optimisations', strategyId);
   const compact = compactOptimisationForCloud(summary);
-  const evaluatedCount = Number.isFinite(summary.totalExecuted)
-    ? summary.totalExecuted
-    : summary.runs?.length ?? 0;
+  const evaluatedCount = Math.max(
+    0,
+    Number.isFinite(summary.totalExecuted) ? summary.totalExecuted : summary.runs?.length ?? 0
+  );
   try {
     const snap = await getDoc(ref);
     if (!snap.exists()) {
@@ -812,18 +887,19 @@ export async function saveAdminRoadmapChecklist(
 ): Promise<void> {
   const path = 'admin_config/roadmap_checklist';
   const ref = doc(db, 'admin_config', 'roadmap_checklist');
+  const cleanItems = stripUndefinedForFirestore(items.slice(0, 200));
   try {
     const snap = await getDoc(ref);
     if (!snap.exists()) {
       await setDoc(ref, {
-        items: items.slice(0, 200),
+        items: cleanItems,
         updatedBy: uid,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
     } else {
       await updateDoc(ref, {
-        items: items.slice(0, 200),
+        items: cleanItems,
         updatedBy: uid,
         updatedAt: serverTimestamp(),
       });

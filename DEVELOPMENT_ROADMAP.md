@@ -47,6 +47,12 @@
 - [x] `firestore.rules` + `firebase-blueprint.json` + `firestore.emulator.test.ts`: Added `/users/{userId}/projects/{projectId}` rule block and chunk provenance/bounds/array-length validation; deployed `firestore.rules` cleanly (`npx eslint firestore.rules` = 0 issues) and verified against the real Firestore Emulator (`npm run test:emulator` — 6/6 integration suites).
 - [x] `marketData.ts` + `archiveImporters.ts` + `tickArchive.ts` + `presets.ts` + `server.ts` + `AdminArchiveView.tsx` + `MarketDataView.tsx`: Added strict `TickQuoteProvenance` (`authentic_bid_ask`, `executed_trade_estimated_spread`, `ohlc_derived_estimated`, `synthetic_simulator`) across ingestion, columnar chunking, CSV/JSON exports, and UI badges; added server-side `POST /api/admin/archive/validate-csv` + `validateArchiveChunkRecord` enforcement, byte-budgeted chunk splitting (`750 KB`), daily partitioning, `BATCH_SIZE = 10` retries, per-batch manifest checkpointing, and missing-chunk warnings.
 
+### Batch 6 — Hosted Auth UX, Per-User Dataset Persistence, Archive Inspector & Market Workflows
+- [x] `AuthGate.tsx` + `firebase.ts` + `App.tsx`: Added exact `window.location.hostname` guidance on `auth/unauthorized-domain`, account-switch/sign-out button for unverified sessions, post-auth `testFirestoreConnection()` health checks, `?section=...` URL + `popstate` continuity across reloads, and non-silent `storageNotice` surfacing across archive streaming and strategy artifact loading.
+- [x] `userDatasetStore.ts` + `App.tsx`: Added per-`uid` browser IndexedDB persistence (`mevo_user_datasets_<uid>`) for authenticated users' custom CSV uploads and live-synced market feeds with deterministic cloud-archive merging and explicit write-failure reporting.
+- [x] `archiveManagement.ts` + `AdminArchiveView.tsx` + `firebase.ts`: Added archive search/asset/visibility/provenance filters, bulk CSV quote provenance selector + server validation warning/rejection surfacing, expandable Chunk & Coverage Inspector with inter-chunk gap detection, single-chunk removal (`deleteAdminArchiveChunk`), and one-click importer extension pre-fill.
+- [x] `MarketDataView.tsx`: Added dataset search/asset-class/provenance filters, explicit CSV validation warning notices, active-window Normalized Ticks CSV / OHLC Bars CSV / JSON exports, and direct **Backtest** & **Optimise** workflow launch actions.
+
 ---
 
 ## 3. External Connections Awaiting User Configuration / Hardware Pairing
@@ -67,4 +73,5 @@ These modules have complete server/client contracts and UI status badges, and cl
 1. **Interactive Hosted Google Sign-In Acceptance Test**: Sign in manually via Google popup on both the `ais-dev-...` and `ais-pre-...` URLs as `blacquebeat@gmail.com` (admin) and a standard verified Google account (ordinary trader) to confirm Firebase Console Authorized Domains and live cross-session restoration in the hosted environment.
 2. **Deployed Container `.data/` Durability Verification**: Verify whether the deployed Cloud Run container mounts persistent disk storage across container restarts/redeploys for local fallback JSON logs.
 3. **External Hardware & Key Acceptance Tests**: Execute one end-to-end live paired Windows 10 `terminal64.exe` backtest via `mevo-mt5-agent.mjs` and verify Mode B OpenAI / Gemini API calls once user credentials are provisioned.
+
 

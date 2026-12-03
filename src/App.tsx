@@ -50,7 +50,15 @@ import {
   saveUserProjectConfig,
   saveUserStrategy,
   signOutUser,
+  testFirestoreConnection,
 } from './firebase';
+import {
+  deleteUserDatasetEntry,
+  loadUserDatasetEntries,
+  mergeDatasetsWithUserOverrides,
+  saveUserDatasetEntry,
+  type UserDatasetEntry,
+} from './utils/userDatasetStore';
 import { TopHeader, ShellTheme } from './components/TopHeader';
 import { AuthGate } from './components/AuthGate';
 import { AdminArchiveView } from './components/AdminArchiveView';
@@ -106,16 +114,24 @@ function parseUtcRangeBounds(dateFrom: string, dateTo: string): { fromUtc: numbe
   };
 }
 
+function readSectionFromLocation(): AppSection {
+  if (typeof window === 'undefined') return 'dashboard';
+  const params = new URLSearchParams(window.location.search);
+  if (params.get('autostart') === '1') return 'workspace';
+  const sec = params.get('section') as AppSection | null;
+  return sec || 'dashboard';
+}
+
+function syncSectionUrl(section: AppSection): void {
+  if (typeof window === 'undefined') return;
+  const url = new URL(window.location.href);
+  if (url.searchParams.get('section') === section) return;
+  url.searchParams.set('section', section);
+  window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+}
+
 export default function App() {
-  const initialSection: AppSection = useMemo(() => {
-    if (typeof window !== 'undefined') {
-      const params = new URLSearchParams(window.location.search);
-      if (params.get('autostart') === '1') return 'workspace';
-      const sec = params.get('section') as AppSection | null;
-      if (sec) return sec;
-    }
-    return 'dashboard';
-  }, []);
+  const initialSection: AppSection = useMemo(() => readSectionFromLocation(), []);
 
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
@@ -136,6 +152,7 @@ export default function App() {
   const [datasets, setDatasets] = useState<DatasetInfo[]>(PRESET_DATASETS);
   const [archiveSummaries, setArchiveSummaries] = useState<Record<string, MarketArchiveSummary>>({});
   const [customTicksMap, setCustomTicksMap] = useState<Record<string, TickRecord[]>>({});
+  const userDatasetEntriesRef = useRef<Record<string, UserDatasetEntry>>({});
   const hydratedArchiveWindowsRef = useRef<Record<string, { fromUtc: number; toUtc: number }>>({});
   const didApplyInitialRouteRef = useRef(false);
   const projectHydratedRef = useRef(false);
@@ -179,13 +196,31 @@ export default function App() {
 
   const navigateSection = useCallback(
     (requested: AppSection) => {
-      setActiveSection(resolveAuthorizedSection(requested, isAdmin));
+      const authorized = resolveAuthorizedSection(requested, isAdmin);
+      setActiveSection(authorized);
+      syncSectionUrl(authorized);
     },
     [isAdmin]
   );
 
   useEffect(() => {
-    setActiveSection((prev) => resolveAuthorizedSection(prev, isAdmin));
+    setActiveSection((prev) => {
+      const resolved = resolveAuthorizedSection(prev, isAdmin);
+      if (authReady && firebaseUser?.emailVerified) {
+        syncSectionUrl(resolved);
+      }
+      return resolved;
+    });
+  }, [isAdmin, authReady, firebaseUser]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handlePopState = () => {
+      const requested = readSectionFromLocation();
+      setActiveSection(resolveAuthorizedSection(requested, isAdmin));
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
   }, [isAdmin]);
 
   const reportPersistenceFailure = useCallback((actionLabel: string, detail?: string) => {
@@ -354,7 +389,13 @@ export default function App() {
             targetDataset.symbol,
             targetConfig.dateFrom,
             targetConfig.dateTo
-          ).catch(() => [] as TickRecord[]);
+          ).catch((err) => {
+            setStorageNotice({
+              tone: 'warn',
+              text: `Could not stream cloud archive ticks for ${targetDataset.symbol} (${err instanceof Error ? err.message : 'network error'}). Using active local/session data.`,
+            });
+            return [] as TickRecord[];
+          });
           if (streamed.length > 0) {
             targetTicks = streamed;
           }
@@ -415,7 +456,7 @@ export default function App() {
             setHasUserRunBacktest(true);
             setRecentResults((prev) => [res, ...prev.filter((r) => r.id !== res.id)].slice(0, 15));
             if (navigateToWorkspace) {
-              setActiveSection('workspace');
+              navigateSection('workspace');
             }
             return;
           } else {
@@ -442,7 +483,7 @@ export default function App() {
         setHasUserRunBacktest(true);
         setRecentResults((prev) => [res, ...prev.filter((r) => r.id !== res.id)].slice(0, 15));
         if (navigateToWorkspace) {
-          setActiveSection('workspace');
+          navigateSection('workspace');
         }
         if (firebaseUser?.uid) {
           saveUserBacktest(firebaseUser.uid, res).catch((err) => {
@@ -487,6 +528,7 @@ export default function App() {
       archiveSummaries,
       ensureArchiveTicksForRange,
       firebaseUser,
+      navigateSection,
       persistRequest,
       reportPersistenceFailure,
     ]
@@ -494,20 +536,18 @@ export default function App() {
 
   const applyCloudArchiveList = useCallback((archivesList: MarketArchiveSummary[]) => {
     const bySymbol: Record<string, MarketArchiveSummary> = {};
-    const dsBySymbol = new Map<string, DatasetInfo>();
     for (const arc of archivesList) {
       bySymbol[arc.symbol] = arc;
-      dsBySymbol.set(arc.symbol, archiveSummaryToDatasetInfo(arc));
     }
     setArchiveSummaries(bySymbol);
-    setDatasets(() => {
-      const updatedPresets = PRESET_DATASETS.map((d) => dsBySymbol.get(d.symbol) ?? d);
-      const knownSymbols = new Set(updatedPresets.map((d) => d.symbol));
-      const customExtras = Array.from(dsBySymbol.values()).filter(
-        (d) => !knownSymbols.has(d.symbol)
-      );
-      return [...updatedPresets, ...customExtras];
+    const merged = mergeDatasetsWithUserOverrides({
+      presets: PRESET_DATASETS,
+      cloudArchives: archivesList,
+      userEntries: Object.values(userDatasetEntriesRef.current),
+      archiveToDataset: archiveSummaryToDatasetInfo,
     });
+    setDatasets(merged.datasets);
+    return merged;
   }, []);
 
   const refreshCloudArchives = useCallback(async () => {
@@ -520,6 +560,7 @@ export default function App() {
       setFirebaseUser(user);
       if (!user) {
         projectHydratedRef.current = false;
+        userDatasetEntriesRef.current = {};
         setUserProfile(null);
         setAuthError(null);
         setSavedStrategies([]);
@@ -529,6 +570,7 @@ export default function App() {
         setOptimisationSummary(null);
         setArchiveSummaries({});
         setCustomTicksMap({});
+        setDatasets(PRESET_DATASETS);
         hydratedArchiveWindowsRef.current = {};
         setAuthReady(true);
         return;
@@ -538,13 +580,14 @@ export default function App() {
         projectHydratedRef.current = false;
         setUserProfile(null);
         setAuthError(
-          'Your account email is not verified in Firebase Auth. Please verify your email before accessing private workspaces.'
+          'Your account email is not verified in Firebase Auth. Please verify your email or sign out to switch to a verified Google account.'
         );
         setAuthReady(true);
         return;
       }
 
       projectHydratedRef.current = false;
+      userDatasetEntriesRef.current = {};
       try {
         const profile = await ensureUserProfile(user);
         setUserProfile(profile);
@@ -552,46 +595,69 @@ export default function App() {
         const adminAccess = isAdminUser(user);
         if (!didApplyInitialRouteRef.current) {
           didApplyInitialRouteRef.current = true;
-          setActiveSection(resolveAuthorizedSection(initialSection, adminAccess));
+          const resolvedInit = resolveAuthorizedSection(initialSection, adminAccess);
+          setActiveSection(resolvedInit);
+          syncSectionUrl(resolvedInit);
         } else {
-          setActiveSection((prev) => resolveAuthorizedSection(prev, adminAccess));
-        }
-
-        const loadErrors: string[] = [];
-        const [archivesList, cloudStrategies, cloudBacktests, cloudOptimisations, savedProject] =
-          await Promise.all([
-            listMarketArchives(adminAccess).catch((err) => {
-              loadErrors.push(err instanceof Error ? `archives: ${err.message}` : 'archives');
-              return [] as MarketArchiveSummary[];
-            }),
-            loadUserStrategies(user.uid).catch((err) => {
-              loadErrors.push(err instanceof Error ? `strategies: ${err.message}` : 'strategies');
-              return [] as StrategyDefinition[];
-            }),
-            loadUserBacktests(user.uid).catch((err) => {
-              loadErrors.push(err instanceof Error ? `backtests: ${err.message}` : 'backtests');
-              return [] as BacktestResult[];
-            }),
-            loadUserOptimisations(user.uid).catch((err) => {
-              loadErrors.push(
-                err instanceof Error ? `optimisations: ${err.message}` : 'optimisations'
-              );
-              return {} as Record<string, OptimisationSearchSummary>;
-            }),
-            loadUserProjectConfig(user.uid).catch((err) => {
-              loadErrors.push(err instanceof Error ? `project: ${err.message}` : 'project');
-              return null;
-            }),
-          ]);
-
-        if (loadErrors.length > 0) {
-          setStorageNotice({
-            tone: 'warn',
-            text: `Some cloud workspace data failed to load (${loadErrors.length} collection error(s)). Check network/Firestore permissions or reload.`,
+          setActiveSection((prev) => {
+            const resolved = resolveAuthorizedSection(prev, adminAccess);
+            syncSectionUrl(resolved);
+            return resolved;
           });
         }
 
-        applyCloudArchiveList(archivesList);
+        const loadErrors: string[] = [];
+        const [
+          connStatus,
+          archivesList,
+          cloudStrategies,
+          cloudBacktests,
+          cloudOptimisations,
+          savedProject,
+          userDatasetEntries,
+        ] = await Promise.all([
+          testFirestoreConnection(),
+          listMarketArchives(adminAccess).catch((err) => {
+            loadErrors.push(err instanceof Error ? `archives: ${err.message}` : 'archives');
+            return [] as MarketArchiveSummary[];
+          }),
+          loadUserStrategies(user.uid).catch((err) => {
+            loadErrors.push(err instanceof Error ? `strategies: ${err.message}` : 'strategies');
+            return [] as StrategyDefinition[];
+          }),
+          loadUserBacktests(user.uid).catch((err) => {
+            loadErrors.push(err instanceof Error ? `backtests: ${err.message}` : 'backtests');
+            return [] as BacktestResult[];
+          }),
+          loadUserOptimisations(user.uid).catch((err) => {
+            loadErrors.push(
+              err instanceof Error ? `optimisations: ${err.message}` : 'optimisations'
+            );
+            return {} as Record<string, OptimisationSearchSummary>;
+          }),
+          loadUserProjectConfig(user.uid).catch((err) => {
+            loadErrors.push(err instanceof Error ? `project: ${err.message}` : 'project');
+            return null;
+          }),
+          loadUserDatasetEntries(user.uid),
+        ]);
+
+        if (!connStatus.ok && connStatus.error) {
+          loadErrors.push(connStatus.error);
+        }
+
+        const entryMap: Record<string, UserDatasetEntry> = {};
+        for (const entry of userDatasetEntries) {
+          entryMap[entry.symbol.toUpperCase()] = entry;
+        }
+        userDatasetEntriesRef.current = entryMap;
+
+        const mergedMarket = applyCloudArchiveList(archivesList);
+        if (Object.keys(mergedMarket.ticksBySymbol).length > 0) {
+          setCustomTicksMap(mergedMarket.ticksBySymbol);
+        } else {
+          setCustomTicksMap({});
+        }
 
         let resolvedEa = initialEa;
         if (cloudStrategies.length > 0) {
@@ -616,21 +682,23 @@ export default function App() {
 
         const archiveBySym = new Map(archivesList.map((a) => [a.symbol, a]));
         const savedSym = savedProject?.config?.symbol;
+        const savedUserDataset = savedSym ? entryMap[savedSym.toUpperCase()] : undefined;
         const preferredArchive =
           (savedSym ? archiveBySym.get(savedSym) : undefined) ||
-          archivesList.find((a) => a.published) ||
-          archivesList[0] ||
+          (!savedUserDataset ? archivesList.find((a) => a.published) || archivesList[0] : undefined) ||
           null;
 
-        const targetDataset = preferredArchive
-          ? archiveSummaryToDatasetInfo(preferredArchive)
-          : PRESET_DATASETS.find((d) => d.symbol === savedSym) || defaultDataset;
+        const targetDataset = savedUserDataset
+          ? savedUserDataset.dataset
+          : preferredArchive
+            ? archiveSummaryToDatasetInfo(preferredArchive)
+            : mergedMarket.datasets.find((d) => d.symbol === savedSym) || defaultDataset;
 
-        let initialFrom = savedProject?.config?.dateFrom || '2026-09-01';
-        let initialTo = savedProject?.config?.dateTo || '2026-10-10';
-        let preloadedTicks: TickRecord[] = [];
+        let initialFrom = savedProject?.config?.dateFrom || targetDataset.dateFrom || '2026-09-01';
+        let initialTo = savedProject?.config?.dateTo || targetDataset.dateTo || '2026-10-10';
+        let preloadedTicks: TickRecord[] = savedUserDataset ? savedUserDataset.ticks : [];
 
-        if (preferredArchive) {
+        if (!savedUserDataset && preferredArchive) {
           const endMs = preferredArchive.toUtc || Date.now();
           const defaultStartMs = Math.max(
             preferredArchive.fromUtc || endMs - 14 * 86_400_000,
@@ -646,8 +714,18 @@ export default function App() {
             dateFromUtc: fromUtc,
             dateToUtc: toUtc,
             adminAccess,
-          }).catch(() => ({ ticks: [] as TickRecord[], missingChunks: [] as string[], requestedChunks: 0 }));
+          }).catch((err) => {
+            loadErrors.push(
+              `tick stream (${preferredArchive.symbol}): ${err instanceof Error ? err.message : 'fetch error'}`
+            );
+            return { ticks: [] as TickRecord[], missingChunks: [] as string[], requestedChunks: 0 };
+          });
           preloadedTicks = windowRes.ticks;
+          if (windowRes.missingChunks.length > 0) {
+            loadErrors.push(
+              `Archive ${preferredArchive.symbol} missing ${windowRes.missingChunks.length} chunk(s)`
+            );
+          }
           if (preloadedTicks.length > 0) {
             hydratedArchiveWindowsRef.current[preferredArchive.symbol] = {
               fromUtc,
@@ -658,6 +736,15 @@ export default function App() {
               [preferredArchive.symbol]: preloadedTicks,
             }));
           }
+        }
+
+        if (loadErrors.length > 0) {
+          setStorageNotice({
+            tone: 'warn',
+            text: `Workspace load warning: ${loadErrors.slice(0, 3).join('; ')}${
+              loadErrors.length > 3 ? ` (+${loadErrors.length - 3} more)` : ''
+            }`,
+          });
         }
 
         const restoredConfig: BacktestConfig = {
@@ -796,8 +883,11 @@ export default function App() {
         setHydratedUserResult(matching.length > 0);
         setUserOptimisationsMap(allOpt);
         setOptimisationSummary(allOpt[strategyId] ?? null);
-      } catch {
-        // Leave clean empty state if Firestore fetch fails
+      } catch (err) {
+        setStorageNotice({
+          tone: 'warn',
+          text: `Failed to load saved results for strategy "${strategyId}" (${err instanceof Error ? err.message : 'Firestore read error'}).`,
+        });
       }
     },
     [firebaseUser]
@@ -824,11 +914,11 @@ export default function App() {
       }));
 
       if (navigateTo) {
-        setActiveSection(navigateTo);
+        navigateSection(navigateTo);
       }
       return cleanStrat;
     },
-    [persistStrategy]
+    [persistStrategy, navigateSection]
   );
 
   const handleSelectSavedStrategy = useCallback(
@@ -1000,7 +1090,20 @@ export default function App() {
 
       if (updatedDataset) {
         setDatasets((prev) => prev.map((d) => (d.symbol === symbol ? updatedDataset : d)));
-        if (!firebaseUser?.uid) {
+        if (firebaseUser?.uid) {
+          const entry: UserDatasetEntry = {
+            symbol,
+            dataset: updatedDataset,
+            ticks: data.ticks as TickRecord[],
+            updatedAt: Date.now(),
+          };
+          userDatasetEntriesRef.current[symbol] = entry;
+          void saveUserDatasetEntry(firebaseUser.uid, entry).then((saveRes) => {
+            if (!saveRes.ok) {
+              reportPersistenceFailure(`Browser storage for live feed "${symbol}"`, saveRes.error);
+            }
+          });
+        } else {
           void persistRequest(
             '/api/market/datasets',
             {
@@ -1213,7 +1316,20 @@ export default function App() {
         : [...prev, updatedDataset]
     );
 
-    if (!firebaseUser?.uid) {
+    if (firebaseUser?.uid) {
+      const entry: UserDatasetEntry = {
+        symbol,
+        dataset: updatedDataset,
+        ticks: summary.ticks,
+        updatedAt: Date.now(),
+      };
+      userDatasetEntriesRef.current[symbol] = entry;
+      void saveUserDatasetEntry(firebaseUser.uid, entry).then((saveRes) => {
+        if (!saveRes.ok) {
+          reportPersistenceFailure(`Browser storage for CSV "${symbol}"`, saveRes.error);
+        }
+      });
+    } else {
       if (summary.ticks.length > 5000) {
         setStorageNotice({
           tone: 'warn',
@@ -1244,6 +1360,7 @@ export default function App() {
   };
 
   const handleDeleteDatasetOverride = (symbol: string) => {
+    delete userDatasetEntriesRef.current[symbol.toUpperCase()];
     setCustomTicksMap((prev) => {
       const next = { ...prev };
       delete next[symbol];
@@ -1268,7 +1385,13 @@ export default function App() {
         spreadPips: fallback.avgSpreadPips,
       }));
     }
-    if (!firebaseUser?.uid) {
+    if (firebaseUser?.uid) {
+      void deleteUserDatasetEntry(firebaseUser.uid, symbol).then((delRes) => {
+        if (!delRes.ok) {
+          reportPersistenceFailure(`Remove local dataset "${symbol}"`, delRes.error);
+        }
+      });
+    } else {
       void persistRequest(
         `/api/market/datasets/${encodeURIComponent(symbol)}`,
         { method: 'DELETE' },
@@ -1300,7 +1423,13 @@ export default function App() {
   }
 
   if (!firebaseUser || !firebaseUser.emailVerified) {
-    return <AuthGate authError={authError} />;
+    return (
+      <AuthGate
+        authError={authError}
+        signedInEmail={firebaseUser && !firebaseUser.emailVerified ? firebaseUser.email : null}
+        onSignOut={() => void handleSignOut()}
+      />
+    );
   }
 
   return (
@@ -1382,7 +1511,7 @@ export default function App() {
                   ...res.config,
                   params: sanitizeParamsToStrategy(activeStrategy, res.config.params),
                 });
-                setActiveSection('workspace');
+                navigateSection('workspace');
               }}
               onDeleteResult={handleDeleteResult}
               onImportStrategyFile={(name, code) => handleImportStrategyFile(name, code)}
@@ -1465,7 +1594,7 @@ export default function App() {
               onImportMt5Report={handleImportMt5Report}
               onOpenOptimisation={() => {
                 setOptimisationAutoRunToken((t) => t + 1);
-                setActiveSection('optimisation');
+                navigateSection('optimisation');
               }}
               onRunBacktest={() => executeBacktest()}
             />
@@ -1478,6 +1607,7 @@ export default function App() {
               activeTicks={activeTicks}
               activeDateFrom={config.dateFrom}
               activeDateTo={config.dateTo}
+              activeTimeframe={config.timeframe}
               archiveSummaries={archiveSummaries}
               onSelectSymbol={(symbol) => {
                 const ds = datasets.find((d) => d.symbol === symbol);
@@ -1503,6 +1633,7 @@ export default function App() {
               onHydrateArchiveWindow={handleHydrateArchiveWindow}
               onLoadCustomTicks={handleLoadCustomTicks}
               onDeleteDatasetOverride={handleDeleteDatasetOverride}
+              onOpenSection={navigateSection}
             />
           )}
 

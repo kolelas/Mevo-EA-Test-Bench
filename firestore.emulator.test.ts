@@ -24,10 +24,17 @@ import {
 } from 'firebase/firestore';
 import {
   chunkTicksColumnar,
+  compactBacktestForCloud,
+  compactOptimisationForCloud,
   unpackColumnarChunk,
   validateArchiveChunkRecord,
 } from './src/engine/tickArchive';
-import type { MarketArchiveChunkRecord, TickRecord } from './src/types/quant';
+import type {
+  BacktestResult,
+  MarketArchiveChunkRecord,
+  OptimisationSearchSummary,
+  TickRecord,
+} from './src/types/quant';
 
 const PROJECT_ID = 'demo-mevo-quant-lab';
 const ADMIN_UID = 'admin_uid_1';
@@ -766,3 +773,181 @@ test('Emulator: Large multi-chunk columnar write & retrieval preserves 11,500+ t
   assert.equal(restored[11_499].timestampUtc, ticks[11_499].timestampUtc);
   assert.equal(restored[11_499].quoteProvenance, 'executed_trade_estimated_spread');
 });
+
+test('Emulator: Cloud compaction strips undefined fields so setDoc and updateDoc succeed on optimisations and backtests', async () => {
+  const trader1Db = traderCtx(TRADER1_UID, 't1@example.com', true).firestore();
+
+  await assertSucceeds(
+    setDoc(doc(trader1Db, 'users', TRADER1_UID), {
+      uid: TRADER1_UID,
+      email: 't1@example.com',
+      displayName: 'Trader One',
+      role: 'user',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  const strategyId = 'mt5-import-mx7s2t9s-6sr4';
+  const optRef = doc(trader1Db, 'users', TRADER1_UID, 'optimisations', strategyId);
+
+  const geneticSummary = compactOptimisationForCloud({
+    runs: [
+      {
+        id: 'OPT-0001',
+        passNumber: 1,
+        generation: 1,
+        params: { FastPeriod: 12 },
+        netProfit: 120,
+        netProfitPct: 1.2,
+        maxDrawdown: 30,
+        maxDrawdownPct: 0.3,
+        profitToDrawdownRatio: 4,
+        profitFactor: 1.5,
+        winRate: 60,
+        sharpeRatio: 1.4,
+        deflatedSharpeRatio: 0.8,
+        recoveryFactor: 4,
+        expectedPayoff: 12,
+        complexScore: 10,
+        criterionScore: 10,
+        totalTrades: 10,
+        winningTrades: 6,
+        bestTradePnl: 40,
+        isOverfitWarning: true,
+      },
+    ],
+    top10ByProfitToDrawdown: [],
+    algorithm: 'genetic',
+    criterion: 'complex_max',
+    totalPlanned: 1,
+    totalExecuted: 1,
+    generationsCompleted: 1,
+    profitableCount: 1,
+    stoppedEarly: false,
+    foundProfitable: true,
+    pboEstimatePct: null,
+    elapsedMs: 15,
+  } as OptimisationSearchSummary);
+
+  await assertSucceeds(
+    setDoc(optRef, {
+      ownerId: TRADER1_UID,
+      strategyId,
+      evaluatedCount: geneticSummary.totalExecuted,
+      summaryPayload: geneticSummary,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // Subsequent slow_complete run has optional generation & generationsCompleted unset (explicit undefined in caller object)
+  const slowSummary = compactOptimisationForCloud({
+    runs: [
+      {
+        id: 'OPT-0001',
+        passNumber: 1,
+        generation: undefined,
+        params: { FastPeriod: 15 },
+        netProfit: 220,
+        netProfitPct: 2.2,
+        maxDrawdown: 25,
+        maxDrawdownPct: 0.25,
+        profitToDrawdownRatio: 8.8,
+        profitFactor: 1.9,
+        winRate: 65,
+        sharpeRatio: 1.8,
+        deflatedSharpeRatio: 0.9,
+        recoveryFactor: 8.8,
+        expectedPayoff: 22,
+        complexScore: 15,
+        criterionScore: 15,
+        totalTrades: 10,
+        winningTrades: 7,
+        bestTradePnl: 55,
+        isOverfitWarning: false,
+      },
+    ],
+    top10ByProfitToDrawdown: [],
+    algorithm: 'slow_complete',
+    criterion: 'complex_max',
+    totalPlanned: 1,
+    totalExecuted: 1,
+    generationsCompleted: undefined,
+    profitableCount: 1,
+    stoppedEarly: false,
+    foundProfitable: true,
+    pboEstimatePct: null,
+    elapsedMs: 12,
+  } as OptimisationSearchSummary);
+
+  await assertSucceeds(
+    updateDoc(optRef, {
+      evaluatedCount: slowSummary.totalExecuted,
+      summaryPayload: slowSummary,
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  const btRef = doc(trader1Db, 'users', TRADER1_UID, 'backtests', 'bt_undef_1');
+  const cleanBt = compactBacktestForCloud({
+    id: 'bt_undef_1',
+    createdAt: new Date().toISOString(),
+    config: {
+      strategyId,
+      strategyName: 'Imported MT5 EA',
+      engine: 'mt5',
+      symbol: 'EURUSD',
+      provider: 'Archive',
+      timeframe: 'H1',
+      dateFrom: '2025-01-01',
+      dateTo: '2025-02-01',
+      initialCapital: 10_000,
+      lotSize: 0.1,
+      commissionPerLot: 7,
+      spreadPips: 0.4,
+      slippagePips: 0.1,
+      simulationMode: 'precision_tick',
+      modellingMode: undefined,
+      params: { FastPeriod: 15 },
+    },
+    engineVersion: '1.0',
+    executionBackend: 'ts_research_approximation',
+    executed: true,
+    nonExecutionReason: undefined,
+    provenanceType: 'downloaded',
+    isSyntheticData: false,
+    dataQuality: {
+      provider: 'Archive',
+      totalTicksProcessed: 100,
+      validTicksPct: 100,
+      gapsDetected: 0,
+      duplicatesRemoved: 0,
+      isIncomplete: false,
+      summary: undefined,
+    },
+    bars: [],
+    trades: [],
+    equityCurve: [],
+    indicators: [],
+    analytics: {} as BacktestResult['analytics'],
+    executionTimeMs: 5,
+    logs: [],
+  });
+
+  await assertSucceeds(
+    setDoc(btRef, {
+      ownerId: TRADER1_UID,
+      id: 'bt_undef_1',
+      strategyId,
+      strategyName: 'Imported MT5 EA',
+      symbol: 'EURUSD',
+      timeframe: 'H1',
+      executionStatus: 'executed',
+      resultPayload: cleanBt,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+});
+

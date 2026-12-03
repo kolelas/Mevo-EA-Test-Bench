@@ -10,6 +10,7 @@ import {
   MAX_TICKS_PER_ARCHIVE_CHUNK,
   mergeArchiveChunkIndex,
   selectChunksForRange,
+  stripUndefinedForFirestore,
   unpackColumnarChunk,
   validateArchiveChunkRecord,
 } from './tickArchive';
@@ -28,7 +29,28 @@ import {
   isAdminSection,
   resolveAuthorizedSection,
 } from './accessControl';
-import type { BacktestResult, OptimisationSearchSummary, TickRecord } from '../types/quant';
+import {
+  buildNormalizedTicksCsv,
+  buildOhlcBarsCsv,
+  computeChunkCoverageGaps,
+  computeNextArchiveExtensionRange,
+  filterAdminArchives,
+  filterMarketDatasets,
+  removeChunkFromIndex,
+} from './archiveManagement';
+import {
+  deleteUserDatasetEntry,
+  loadUserDatasetEntries,
+  mergeDatasetsWithUserOverrides,
+  saveUserDatasetEntry,
+} from '../utils/userDatasetStore';
+import { PRESET_DATASETS } from './presets';
+import type {
+  BacktestResult,
+  MarketArchiveSummary,
+  OptimisationSearchSummary,
+  TickRecord,
+} from '../types/quant';
 
 function makeTick(tsUtc: number, bid = 1.085, ask = 1.0852, vol = 1.5): TickRecord {
   return {
@@ -351,3 +373,187 @@ test('accessControl: non-admin users never receive admin-archive, supervisor, or
   assert.equal(resolveAuthorizedSection('supervisor', true), 'supervisor');
   assert.equal(resolveAuthorizedSection('roadmap', true), 'roadmap');
 });
+
+test('archiveManagement: computeChunkCoverageGaps and removeChunkFromIndex handle gaps and final-chunk bounds safely', () => {
+  const c1 = { chunkId: '2025_01_01_p000', fromUtc: Date.UTC(2025, 0, 1, 0), toUtc: Date.UTC(2025, 0, 1, 10), count: 100 };
+  const c2 = { chunkId: '2025_01_01_p001', fromUtc: Date.UTC(2025, 0, 1, 11), toUtc: Date.UTC(2025, 0, 1, 20), count: 150 };
+  const c3 = { chunkId: '2025_01_03_p000', fromUtc: Date.UTC(2025, 0, 3, 0), toUtc: Date.UTC(2025, 0, 3, 12), count: 200 };
+
+  const gaps = computeChunkCoverageGaps([c3, c1, c2], 6 * 60 * 60_000);
+  assert.equal(gaps.length, 1);
+  assert.equal(gaps[0].afterChunkId, '2025_01_01_p001');
+  assert.equal(gaps[0].beforeChunkId, '2025_01_03_p000');
+  assert.equal(gaps[0].durationMinutes, 28 * 60);
+
+  const afterRemoveMid = removeChunkFromIndex([c1, c2, c3], '2025_01_01_p001');
+  assert.equal(afterRemoveMid.chunkCount, 2);
+  assert.equal(afterRemoveMid.totalTicks, 300);
+  assert.equal(afterRemoveMid.fromUtc, c1.fromUtc);
+  assert.equal(afterRemoveMid.toUtc, c3.toUtc);
+
+  const afterRemoveLast = removeChunkFromIndex([c1], '2025_01_01_p000', {
+    fromUtc: c1.fromUtc,
+    toUtc: c1.toUtc,
+  });
+  assert.equal(afterRemoveLast.chunkCount, 0);
+  assert.equal(afterRemoveLast.totalTicks, 0);
+  assert.ok(afterRemoveLast.fromUtc > 0);
+  assert.ok(afterRemoveLast.toUtc >= afterRemoveLast.fromUtc);
+});
+
+test('archiveManagement: filtering, extension range, and CSV tick / OHLC bar exports', () => {
+  const baseSpec = PRESET_DATASETS[0].instrumentSpec;
+  const arcs: MarketArchiveSummary[] = [
+    {
+      symbol: 'EURUSD',
+      provider: 'Dukascopy Historical Feed',
+      archiveSource: 'dukascopy',
+      provenanceType: 'downloaded',
+      quoteProvenance: 'authentic_bid_ask',
+      assetClass: 'Forex',
+      description: 'FX major',
+      published: true,
+      avgSpreadPips: 0.6,
+      pipSize: 0.0001,
+      contractSize: 100_000,
+      fromUtc: Date.UTC(2025, 0, 1),
+      toUtc: Date.UTC(2025, 0, 10),
+      totalTicks: 5000,
+      chunkCount: 1,
+      chunkIndex: [],
+      instrumentSpec: baseSpec,
+    },
+    {
+      symbol: 'BTCUSDT',
+      provider: 'Binance Vision aggTrades',
+      archiveSource: 'binance_vision',
+      provenanceType: 'downloaded',
+      quoteProvenance: 'executed_trade_estimated_spread',
+      assetClass: 'Crypto',
+      description: 'BTC spot',
+      published: false,
+      avgSpreadPips: 1.5,
+      pipSize: 0.01,
+      contractSize: 1,
+      fromUtc: Date.UTC(2025, 1, 1),
+      toUtc: Date.UTC(2025, 1, 2),
+      totalTicks: 2000,
+      chunkCount: 1,
+      chunkIndex: [],
+      instrumentSpec: baseSpec,
+    },
+  ];
+
+  assert.equal(filterAdminArchives(arcs, { visibility: 'published' }).length, 1);
+  assert.equal(filterAdminArchives(arcs, { provenance: 'executed_trade_estimated_spread' })[0].symbol, 'BTCUSDT');
+
+  const ext = computeNextArchiveExtensionRange(arcs[1], Date.UTC(2025, 1, 15));
+  assert.equal(ext.source, 'binance_vision');
+  assert.equal(ext.fromDate, '2025-02-02');
+  assert.equal(ext.toDate, '2025-02-15');
+
+  const dsFiltered = filterMarketDatasets(
+    PRESET_DATASETS,
+    { EURUSD: arcs[0] },
+    { provenance: 'shared_archive' }
+  );
+  assert.deepEqual(
+    dsFiltered.map((d) => d.symbol),
+    ['EURUSD']
+  );
+
+  const ticks = [
+    makeTick(Date.UTC(2025, 0, 1, 0, 0), 1.081, 1.0812, 2),
+    makeTick(Date.UTC(2025, 0, 1, 0, 20), 1.082, 1.0822, 3),
+    makeTick(Date.UTC(2025, 0, 1, 1, 5), 1.084, 1.0842, 4),
+  ];
+  const tickCsv = buildNormalizedTicksCsv(ticks, 5);
+  assert.ok(tickCsv.includes('quote_provenance'));
+  assert.ok(tickCsv.includes('authentic_bid_ask'));
+
+  const barsExport = buildOhlcBarsCsv(ticks, 'EURUSD', 'H1', 5);
+  assert.equal(barsExport.barCount, 2);
+  assert.ok(barsExport.csv.includes('time_utc,symbol,timeframe,open,high,low,close'));
+});
+
+test('userDatasetStore: merges cloud archives with user overrides and degrades safely without IndexedDB', async () => {
+  const customDs = {
+    ...PRESET_DATASETS[0],
+    symbol: 'GBPUSD_CUSTOM',
+    name: 'GBPUSD_CUSTOM Uploaded Broker Tick Feed',
+    provenanceType: 'uploaded' as const,
+    quoteProvenance: 'authentic_bid_ask' as const,
+    isSynthetic: false,
+    tickCount: 2,
+  };
+  const customTick = makeTick(Date.UTC(2025, 2, 1, 12, 0), 1.26, 1.2602, 1);
+
+  const merged = mergeDatasetsWithUserOverrides({
+    presets: PRESET_DATASETS,
+    cloudArchives: [],
+    userEntries: [
+      {
+        symbol: 'GBPUSD_CUSTOM',
+        dataset: customDs,
+        ticks: [customTick],
+        updatedAt: 1,
+      },
+    ],
+    archiveToDataset: () => PRESET_DATASETS[0],
+  });
+
+  assert.ok(merged.datasets.some((d) => d.symbol === 'GBPUSD_CUSTOM'));
+  assert.equal(merged.ticksBySymbol['GBPUSD_CUSTOM']?.length, 1);
+
+  const entries = await loadUserDatasetEntries('user-1');
+  assert.deepEqual(entries, []);
+  const saveRes = await saveUserDatasetEntry('user-1', {
+    symbol: 'GBPUSD_CUSTOM',
+    dataset: customDs,
+    ticks: [customTick],
+    updatedAt: 1,
+  });
+  assert.equal(saveRes.ok, false);
+  const delRes = await deleteUserDatasetEntry('user-1', 'GBPUSD_CUSTOM');
+  assert.equal(delRes.ok, true);
+});
+
+test('tickArchive: stripUndefinedForFirestore removes nested undefined keys while preserving nulls and primitives', () => {
+  const dirty = {
+    a: 1,
+    b: undefined,
+    nested: {
+      ok: true,
+      omit: undefined,
+      arr: [1, undefined, { x: 'y', z: undefined }],
+    },
+  };
+  const cleaned = stripUndefinedForFirestore(dirty) as Record<string, unknown>;
+  assert.equal('b' in cleaned, false);
+  const nested = cleaned.nested as Record<string, unknown>;
+  assert.equal('omit' in nested, false);
+  assert.deepEqual(nested.arr, [1, null, { x: 'y' }]);
+
+  const optDirty = {
+    runs: [{ id: 'OPT-0001', passNumber: 1, generation: undefined, params: { Fast: 10, Extra: undefined } }],
+    top10ByProfitToDrawdown: [{ id: 'OPT-0001', passNumber: 1, generation: undefined, params: {} }],
+    algorithm: 'slow_complete',
+    criterion: 'complex_max',
+    totalPlanned: 1,
+    totalExecuted: 1,
+    generationsCompleted: undefined,
+    profitableCount: 0,
+    stoppedEarly: false,
+    foundProfitable: false,
+    pboEstimatePct: null,
+    elapsedMs: 12,
+  } as unknown as OptimisationSearchSummary;
+
+  const compacted = compactOptimisationForCloud(optDirty);
+  assert.equal('generationsCompleted' in compacted, false);
+  assert.equal('generation' in compacted.runs[0], false);
+  assert.equal('Extra' in compacted.runs[0].params, false);
+  assert.equal(compacted.pboEstimatePct, null);
+});
+
+

@@ -1,13 +1,18 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  CalendarPlus,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Database,
   DownloadCloud,
   Eye,
   EyeOff,
+  Layers,
   PauseCircle,
   Play,
+  Search,
   Shield,
   Trash2,
   Upload,
@@ -21,6 +26,12 @@ import type {
 } from '../types/quant';
 import { ARCHIVE_INSTRUMENT_PRESETS, resolveArchiveInstrumentPreset } from '../engine/archiveImporters';
 import {
+  computeChunkCoverageGaps,
+  computeNextArchiveExtensionRange,
+  filterAdminArchives,
+} from '../engine/archiveManagement';
+import {
+  deleteAdminArchiveChunk,
   deleteAdminMarketArchive,
   getFreshIdToken,
   saveAdminMarketArchiveBatch,
@@ -119,7 +130,17 @@ export const AdminArchiveView: React.FC<AdminArchiveViewProps> = ({
   const [fromDate, setFromDate] = useState('2025-01-01');
   const [toDate, setToDate] = useState('2025-01-07');
   const [binanceGranularity, setBinanceGranularity] = useState<'day' | 'month'>('month');
+  const [csvQuoteProvenance, setCsvQuoteProvenance] = useState<
+    'authentic_bid_ask' | 'executed_trade_estimated_spread'
+  >('authentic_bid_ask');
   const [publishOnImport, setPublishOnImport] = useState(true);
+
+  const [searchQuery, setSearchQuery] = useState('');
+  const [assetFilter, setAssetFilter] = useState<string>('all');
+  const [visibilityFilter, setVisibilityFilter] = useState<'all' | 'published' | 'draft'>('all');
+  const [provenanceFilter, setProvenanceFilter] = useState<'all' | TickQuoteProvenance>('all');
+  const [expandedSymbol, setExpandedSymbol] = useState<string | null>(null);
+  const [deletingChunkKey, setDeletingChunkKey] = useState<string | null>(null);
 
   const [importing, setImporting] = useState(false);
   const [progressText, setProgressText] = useState<string | null>(null);
@@ -134,6 +155,17 @@ export const AdminArchiveView: React.FC<AdminArchiveViewProps> = ({
   const totalStoredTicks = useMemo(
     () => archives.reduce((sum, a) => sum + (a.totalTicks || 0), 0),
     [archives]
+  );
+
+  const filteredArchives = useMemo(
+    () =>
+      filterAdminArchives(archives, {
+        search: searchQuery,
+        assetClass: assetFilter,
+        visibility: visibilityFilter,
+        provenance: provenanceFilter,
+      }),
+    [archives, searchQuery, assetFilter, visibilityFilter, provenanceFilter]
   );
 
   const handleStartArchiveImport = async () => {
@@ -166,6 +198,7 @@ export const AdminArchiveView: React.FC<AdminArchiveViewProps> = ({
     let cumulativeChunks = 0;
     let errorsCount = 0;
     let lastError = '';
+    const collectedWarnings: string[] = [];
 
     try {
       for (let idx = 0; idx < targets.length; idx++) {
@@ -222,6 +255,12 @@ export const AdminArchiveView: React.FC<AdminArchiveViewProps> = ({
           continue;
         }
 
+        if (Array.isArray(payload.warnings)) {
+          for (const w of payload.warnings) {
+            if (w && !collectedWarnings.includes(w)) collectedWarnings.push(w);
+          }
+        }
+
         const chunks = Array.isArray(payload.chunks) ? payload.chunks : [];
         if (chunks.length > 0) {
           setProgressText(
@@ -271,13 +310,17 @@ export const AdminArchiveView: React.FC<AdminArchiveViewProps> = ({
       await onRefreshArchives();
 
       if (!cancelRef.current) {
+        const warningNote =
+          collectedWarnings.length > 0
+            ? ` Notes: ${collectedWarnings.slice(0, 2).join(' ')}`
+            : '';
         setStatusBanner({
           ok: cumulativeTicks > 0 || errorsCount === 0,
           text:
             cumulativeTicks > 0
               ? `Archive import complete for ${cleanSym}: ${cumulativeTicks.toLocaleString()} valid ticks persisted across ${cumulativeChunks} columnar Firestore chunks.${
                   errorsCount > 0 ? ` (${errorsCount} batch warning(s): ${lastError})` : ''
-                }`
+                }${warningNote}`
               : `Completed ${targets.length} batch check(s) for ${cleanSym}, but 0 ticks were published in that range.${
                   lastError ? ` Last message: ${lastError}` : ''
                 }`,
@@ -314,6 +357,8 @@ export const AdminArchiveView: React.FC<AdminArchiveViewProps> = ({
 
       let importedTicks = 0;
       let importedChunks = 0;
+      let rejectedRows = 0;
+      const serverWarnings: string[] = [];
 
       for (let i = 0; i < csvBatches.length; i++) {
         const idToken = await getFreshIdToken();
@@ -338,7 +383,7 @@ export const AdminArchiveView: React.FC<AdminArchiveViewProps> = ({
             source: `Admin Bulk Archive (${file.name})`,
             published: publishOnImport,
             partitionBy: 'day',
-            quoteProvenance: 'authentic_bid_ask',
+            quoteProvenance: csvQuoteProvenance,
           }),
         });
 
@@ -348,10 +393,24 @@ export const AdminArchiveView: React.FC<AdminArchiveViewProps> = ({
           quoteProvenance?: TickQuoteProvenance;
           chunks?: MarketArchiveChunkRecord[];
           qualitySummary?: DataQualitySummary;
+          warnings?: string[];
         };
 
         if (!resp.ok) {
           throw new Error(payload.error || `Server validation failed on batch ${i + 1} (HTTP ${resp.status}).`);
+        }
+
+        rejectedRows += payload.qualitySummary?.recordsRejected ?? 0;
+        const batchWarnings = [
+          ...(Array.isArray(payload.warnings) ? payload.warnings : []),
+          ...(Array.isArray(payload.qualitySummary?.validationWarnings)
+            ? payload.qualitySummary.validationWarnings
+            : []),
+        ];
+        for (const w of batchWarnings) {
+          if (w && !serverWarnings.includes(w)) {
+            serverWarnings.push(w);
+          }
         }
 
         const chunks = Array.isArray(payload.chunks) ? payload.chunks : [];
@@ -362,7 +421,7 @@ export const AdminArchiveView: React.FC<AdminArchiveViewProps> = ({
               provider: `Admin Curated Archive (${file.name})`,
               archiveSource: 'csv_bulk',
               provenanceType: 'uploaded',
-              quoteProvenance: payload.quoteProvenance || 'authentic_bid_ask',
+              quoteProvenance: payload.quoteProvenance || csvQuoteProvenance,
               assetClass: preset.assetClass,
               description: `${preset.description} · Multi-year admin CSV archive`,
               published: publishOnImport,
@@ -386,9 +445,11 @@ export const AdminArchiveView: React.FC<AdminArchiveViewProps> = ({
       }
 
       await onRefreshArchives();
+      const warningText =
+        serverWarnings.length > 0 ? ` Validation notes: ${serverWarnings.slice(0, 3).join(' ')}` : '';
       setStatusBanner({
         ok: true,
-        text: `Server-validated & imported ${importedTicks.toLocaleString()} ticks from ${file.name} into ${importedChunks} Firestore chunks for ${cleanSym}.`,
+        text: `Server-validated & imported ${importedTicks.toLocaleString()} ticks (${rejectedRows.toLocaleString()} rejected) from ${file.name} into ${importedChunks} Firestore chunks for ${cleanSym}.${warningText}`,
       });
     } catch (err) {
       setStatusBanner({
@@ -435,6 +496,9 @@ export const AdminArchiveView: React.FC<AdminArchiveViewProps> = ({
   const handleDeleteArchive = async (archiveSymbol: string) => {
     try {
       await deleteAdminMarketArchive(archiveSymbol);
+      if (expandedSymbol === archiveSymbol) {
+        setExpandedSymbol(null);
+      }
       await onRefreshArchives();
       setStatusBanner({
         ok: true,
@@ -446,6 +510,43 @@ export const AdminArchiveView: React.FC<AdminArchiveViewProps> = ({
         text: err instanceof Error ? err.message : `Failed to delete archive ${archiveSymbol}.`,
       });
     }
+  };
+
+  const handleDeleteSingleChunk = async (archiveSymbol: string, chunkId: string) => {
+    const key = `${archiveSymbol}:${chunkId}`;
+    setDeletingChunkKey(key);
+    try {
+      await deleteAdminArchiveChunk(archiveSymbol, chunkId, adminUid);
+      await onRefreshArchives();
+      setStatusBanner({
+        ok: true,
+        text: `Removed chunk ${chunkId} from ${archiveSymbol} and recalculated manifest coverage.`,
+      });
+    } catch (err) {
+      setStatusBanner({
+        ok: false,
+        text: err instanceof Error ? err.message : `Failed to delete chunk ${chunkId}.`,
+      });
+    } finally {
+      setDeletingChunkKey(null);
+    }
+  };
+
+  const handlePrefillExtend = (archive: MarketArchiveSummary) => {
+    const next = computeNextArchiveExtensionRange(archive);
+    setSource(next.source);
+    if (presetSymbols.includes(next.symbol)) {
+      setSymbol(next.symbol);
+      setCustomSymbol('');
+    } else {
+      setCustomSymbol(next.symbol);
+    }
+    setFromDate(next.fromDate);
+    setToDate(next.toDate);
+    setStatusBanner({
+      ok: true,
+      text: `Pre-filled importer to extend ${next.symbol} from ${next.fromDate} → ${next.toDate}.`,
+    });
   };
 
   return (
@@ -482,6 +583,7 @@ export const AdminArchiveView: React.FC<AdminArchiveViewProps> = ({
 
       {statusBanner && (
         <div
+          role="status"
           className={`rounded-xl px-4 py-3 text-xs flex items-center gap-2 border ${
             statusBanner.ok
               ? 'card-white-bento text-slate-800 border-emerald-200'
@@ -639,7 +741,24 @@ export const AdminArchiveView: React.FC<AdminArchiveViewProps> = ({
             )}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="Bulk CSV quote provenance"
+              value={csvQuoteProvenance}
+              onChange={(e) =>
+                setCsvQuoteProvenance(
+                  e.target.value as 'authentic_bid_ask' | 'executed_trade_estimated_spread'
+                )
+              }
+              disabled={importing}
+              className="bg-slate-50 border border-slate-300 rounded-full px-3 py-2 text-xs text-slate-800"
+            >
+              <option value="authentic_bid_ask">Provenance: Authentic Bid/Ask Quotes</option>
+              <option value="executed_trade_estimated_spread">
+                Provenance: Executed Trades (Est. Spread)
+              </option>
+            </select>
+
             <input
               ref={csvFileRef}
               type="file"
@@ -677,21 +796,84 @@ export const AdminArchiveView: React.FC<AdminArchiveViewProps> = ({
 
       {/* Shared Multi-Year Archive Inventory */}
       <section className="card-white-bento rounded-2xl overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Database className="w-4 h-4 text-sky-600" />
-            <h3 className="text-sm font-bold text-slate-900">
-              Published &amp; Staged Multi-Year Tick Archives
-            </h3>
+        <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50/70 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Database className="w-4 h-4 text-sky-600" />
+              <h3 className="text-sm font-bold text-slate-900">
+                Published &amp; Staged Multi-Year Tick Archives
+              </h3>
+              <span className="text-[11px] font-mono text-slate-500">
+                ({filteredArchives.length} of {archives.length})
+              </span>
+            </div>
+            <span className="text-[11px] text-slate-500">
+              Partitioned columnar Firestore chunks (~5,000 ticks/doc · Spark free tier 1 GiB / Blaze scalable)
+            </span>
           </div>
-          <span className="text-[11px] text-slate-500">
-            Partitioned columnar Firestore chunks (~5,000 ticks/doc · Spark free tier 1 GiB / Blaze scalable)
-          </span>
+
+          {archives.length > 0 && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  aria-label="Filter stored archives"
+                  placeholder="Search symbol or provider..."
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  className="w-full bg-white border border-slate-300 rounded-lg pl-8 pr-3 py-1.5 text-xs text-slate-900"
+                />
+              </div>
+              <select
+                aria-label="Filter archive asset class"
+                value={assetFilter}
+                onChange={(e) => setAssetFilter(e.target.value)}
+                className="bg-white border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-slate-800"
+              >
+                <option value="all">All Asset Classes</option>
+                <option value="Forex">Forex</option>
+                <option value="Commodities">Commodities</option>
+                <option value="Crypto">Crypto</option>
+                <option value="Indices">Indices</option>
+              </select>
+              <select
+                aria-label="Filter archive visibility"
+                value={visibilityFilter}
+                onChange={(e) =>
+                  setVisibilityFilter(e.target.value as 'all' | 'published' | 'draft')
+                }
+                className="bg-white border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-slate-800"
+              >
+                <option value="all">All Visibility States</option>
+                <option value="published">Published to Traders</option>
+                <option value="draft">Admin Draft Only</option>
+              </select>
+              <select
+                aria-label="Filter archive provenance"
+                value={provenanceFilter}
+                onChange={(e) =>
+                  setProvenanceFilter(e.target.value as 'all' | TickQuoteProvenance)
+                }
+                className="bg-white border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-slate-800"
+              >
+                <option value="all">All Quote Provenance</option>
+                <option value="authentic_bid_ask">Authentic Bid/Ask</option>
+                <option value="executed_trade_estimated_spread">
+                  Executed Trades (Est. Spread)
+                </option>
+              </select>
+            </div>
+          )}
         </div>
 
         {archives.length === 0 ? (
           <div className="p-6 text-center text-xs text-slate-500">
             No multi-year tick archives imported yet. Choose Dukascopy, Binance Vision, or Bulk CSV above to populate shared tick libraries for logged-in traders.
+          </div>
+        ) : filteredArchives.length === 0 ? (
+          <div className="p-6 text-center text-xs text-slate-500">
+            No stored archives match the active search/filter criteria.
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -708,63 +890,191 @@ export const AdminArchiveView: React.FC<AdminArchiveViewProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200">
-                {archives.map((arc) => {
+                {filteredArchives.map((arc) => {
                   const fromStr = arc.fromUtc ? new Date(arc.fromUtc).toISOString().slice(0, 10) : '—';
                   const toStr = arc.toUtc ? new Date(arc.toUtc).toISOString().slice(0, 10) : '—';
+                  const isExpanded = expandedSymbol === arc.symbol;
+                  const gaps = computeChunkCoverageGaps(arc.chunkIndex || []);
+
                   return (
-                    <tr key={arc.symbol} className="hover:bg-slate-50">
-                      <td className="py-3 px-4 font-mono font-bold text-slate-900">
-                        {arc.symbol}
-                        <div className="text-[10px] font-sans font-normal text-slate-500">
-                          {arc.assetClass}
-                        </div>
-                      </td>
-                      <td className="py-3 px-3 text-slate-700">
-                        <div>{arc.provider}</div>
-                        <div className="text-[10px] font-mono text-slate-500 mt-0.5">
-                          {formatProvenanceBadgeLabel(arc.quoteProvenance)}
-                        </div>
-                      </td>
-                      <td className="py-3 px-3 font-mono text-slate-700">
-                        {fromStr} → {toStr}
-                      </td>
-                      <td className="py-3 px-3 text-right font-mono text-slate-700">
-                        {arc.chunkCount}
-                      </td>
-                      <td className="py-3 px-3 text-right font-mono font-semibold text-slate-900">
-                        {arc.totalTicks.toLocaleString()}
-                      </td>
-                      <td className="py-3 px-3 text-center">
-                        <span
-                          className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-semibold border ${
-                            arc.published
-                              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                              : 'bg-slate-100 text-slate-600 border-slate-300'
-                          }`}
-                        >
-                          {arc.published ? 'Published to Traders' : 'Admin Draft Only'}
-                        </span>
-                      </td>
-                      <td className="py-3 px-4 text-right space-x-2 whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => handleTogglePublished(arc)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-full cursor-pointer"
-                        >
-                          {arc.published ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
-                          <span>{arc.published ? 'Hide' : 'Publish'}</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteArchive(arc.symbol)}
-                          aria-label={`Delete archive ${arc.symbol}`}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-full cursor-pointer"
-                        >
-                          <Trash2 className="w-3 h-3" />
-                          <span>Delete</span>
-                        </button>
-                      </td>
-                    </tr>
+                    <React.Fragment key={arc.symbol}>
+                      <tr className="hover:bg-slate-50">
+                        <td className="py-3 px-4 font-mono font-bold text-slate-900">
+                          {arc.symbol}
+                          <div className="text-[10px] font-sans font-normal text-slate-500">
+                            {arc.assetClass}
+                          </div>
+                        </td>
+                        <td className="py-3 px-3 text-slate-700">
+                          <div>{arc.provider}</div>
+                          <div className="text-[10px] font-mono text-slate-500 mt-0.5">
+                            {formatProvenanceBadgeLabel(arc.quoteProvenance)}
+                            {gaps.length > 0 && (
+                              <span className="ml-2 text-amber-700 font-semibold">
+                                · {gaps.length} gap(s) &gt;6h
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="py-3 px-3 font-mono text-slate-700 whitespace-nowrap">
+                          {fromStr} → {toStr}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono text-slate-700">
+                          {arc.chunkCount}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono font-semibold text-slate-900">
+                          {arc.totalTicks.toLocaleString()}
+                        </td>
+                        <td className="py-3 px-3 text-center">
+                          <span
+                            className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-semibold border ${
+                              arc.published
+                                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                : 'bg-slate-100 text-slate-600 border-slate-300'
+                            }`}
+                          >
+                            {arc.published ? 'Published to Traders' : 'Admin Draft Only'}
+                          </span>
+                        </td>
+                        <td className="py-3 px-4 text-right space-x-1.5 whitespace-nowrap">
+                          <button
+                            type="button"
+                            aria-expanded={isExpanded}
+                            aria-label={`Inspect chunks for ${arc.symbol}`}
+                            onClick={() =>
+                              setExpandedSymbol((prev) => (prev === arc.symbol ? null : arc.symbol))
+                            }
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-sky-800 bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded-full cursor-pointer"
+                          >
+                            <Layers className="w-3 h-3" />
+                            <span>Chunks</span>
+                            {isExpanded ? (
+                              <ChevronUp className="w-3 h-3" />
+                            ) : (
+                              <ChevronDown className="w-3 h-3" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Extend archive ${arc.symbol}`}
+                            onClick={() => handlePrefillExtend(arc)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-full cursor-pointer"
+                          >
+                            <CalendarPlus className="w-3 h-3" />
+                            <span>Extend</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleTogglePublished(arc)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-full cursor-pointer"
+                          >
+                            {arc.published ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                            <span>{arc.published ? 'Hide' : 'Publish'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteArchive(arc.symbol)}
+                            aria-label={`Delete archive ${arc.symbol}`}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-full cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            <span>Delete</span>
+                          </button>
+                        </td>
+                      </tr>
+
+                      {isExpanded && (
+                        <tr className="bg-slate-50/90">
+                          <td colSpan={7} className="px-4 py-3 space-y-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="text-xs font-semibold text-slate-800">
+                                Chunk &amp; Coverage Inspector — {arc.symbol} (
+                                {(arc.chunkIndex || []).length} indexed chunk(s))
+                              </div>
+                              {gaps.length > 0 ? (
+                                <span className="text-[11px] font-mono text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-0.5 rounded-full">
+                                  {gaps.length} inter-chunk gap(s) &gt; 6h detected
+                                </span>
+                              ) : (
+                                <span className="text-[11px] font-mono text-emerald-800 bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 rounded-full">
+                                  Continuous coverage (no chunk gaps &gt; 6h)
+                                </span>
+                              )}
+                            </div>
+
+                            {gaps.length > 0 && (
+                              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
+                                {gaps.slice(0, 6).map((gap) => (
+                                  <div
+                                    key={`${gap.afterChunkId}-${gap.beforeChunkId}`}
+                                    className="bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 text-[11px] font-mono text-amber-900"
+                                  >
+                                    {new Date(gap.fromUtc).toISOString().slice(0, 16).replace('T', ' ')} →{' '}
+                                    {new Date(gap.toUtc).toISOString().slice(0, 16).replace('T', ' ')} (
+                                    {gap.durationMinutes}m · {gap.afterChunkId} → {gap.beforeChunkId})
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+
+                            {(arc.chunkIndex || []).length === 0 ? (
+                              <div className="text-xs text-slate-500">
+                                No chunks indexed for this archive manifest.
+                              </div>
+                            ) : (
+                              <div className="max-h-56 overflow-y-auto border border-slate-200 rounded-xl bg-white">
+                                <table className="w-full text-left text-[11px]">
+                                  <thead className="sticky top-0 bg-slate-100 border-b border-slate-200 text-slate-600">
+                                    <tr>
+                                      <th className="py-1.5 px-3 font-semibold">Chunk ID</th>
+                                      <th className="py-1.5 px-3 font-semibold">From (UTC)</th>
+                                      <th className="py-1.5 px-3 font-semibold">To (UTC)</th>
+                                      <th className="py-1.5 px-3 font-semibold text-right">Ticks</th>
+                                      <th className="py-1.5 px-3 font-semibold text-right">Action</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody className="divide-y divide-slate-100 font-mono">
+                                    {(arc.chunkIndex || []).map((chunk) => {
+                                      const busyKey = `${arc.symbol}:${chunk.chunkId}`;
+                                      return (
+                                        <tr key={chunk.chunkId} className="hover:bg-slate-50">
+                                          <td className="py-1.5 px-3 text-slate-800">{chunk.chunkId}</td>
+                                          <td className="py-1.5 px-3 text-slate-600">
+                                            {new Date(chunk.fromUtc).toISOString().replace('T', ' ').slice(0, 19)}
+                                          </td>
+                                          <td className="py-1.5 px-3 text-slate-600">
+                                            {new Date(chunk.toUtc).toISOString().replace('T', ' ').slice(0, 19)}
+                                          </td>
+                                          <td className="py-1.5 px-3 text-right text-slate-800">
+                                            {chunk.count.toLocaleString()}
+                                          </td>
+                                          <td className="py-1.5 px-3 text-right">
+                                            <button
+                                              type="button"
+                                              disabled={deletingChunkKey === busyKey}
+                                              aria-label={`Delete chunk ${chunk.chunkId} from ${arc.symbol}`}
+                                              onClick={() =>
+                                                void handleDeleteSingleChunk(arc.symbol, chunk.chunkId)
+                                              }
+                                              className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-sans font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded disabled:opacity-50 cursor-pointer"
+                                            >
+                                              <Trash2 className="w-2.5 h-2.5" />
+                                              <span>
+                                                {deletingChunkKey === busyKey ? 'Removing...' : 'Remove'}
+                                              </span>
+                                            </button>
+                                          </td>
+                                        </tr>
+                                      );
+                                    })}
+                                  </tbody>
+                                </table>
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      )}
+                    </React.Fragment>
                   );
                 })}
               </tbody>
@@ -775,3 +1085,4 @@ export const AdminArchiveView: React.FC<AdminArchiveViewProps> = ({
     </div>
   );
 };
+

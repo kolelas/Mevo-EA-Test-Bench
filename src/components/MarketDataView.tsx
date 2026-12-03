@@ -1,7 +1,30 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, CheckCircle2, CloudDownload, Download, RefreshCw, Trash2, Upload } from 'lucide-react';
-import { DatasetInfo, MarketArchiveSummary, TickQuoteProvenance, TickRecord } from '../types/quant';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowRight,
+  CheckCircle2,
+  CloudDownload,
+  Download,
+  RefreshCw,
+  Search,
+  SlidersHorizontal,
+  Trash2,
+  Upload,
+} from 'lucide-react';
+import {
+  AppSection,
+  DatasetInfo,
+  MarketArchiveSummary,
+  TickQuoteProvenance,
+  TickRecord,
+  Timeframe,
+} from '../types/quant';
 import { inferTickQuoteProvenance, parseCsvTicks, TickValidationSummary } from '../engine/marketData';
+import {
+  buildNormalizedTicksCsv,
+  buildOhlcBarsCsv,
+  filterMarketDatasets,
+} from '../engine/archiveManagement';
 import type { IntegrationSystemStatus } from '../engine/providerContracts';
 
 function describeQuoteProvenance(qp: TickQuoteProvenance): { label: string; style: string } {
@@ -36,6 +59,7 @@ interface MarketDataViewProps {
   activeTicks: TickRecord[];
   activeDateFrom?: string;
   activeDateTo?: string;
+  activeTimeframe?: Timeframe;
   archiveSummaries?: Record<string, MarketArchiveSummary>;
   onSelectSymbol: (symbol: string) => void;
   onSyncLiveMarket: (symbol: string) => Promise<{ ok: boolean; message: string }>;
@@ -46,6 +70,7 @@ interface MarketDataViewProps {
   ) => Promise<{ ok: boolean; message: string }>;
   onLoadCustomTicks: (symbol: string, summary: TickValidationSummary, provider: string) => void;
   onDeleteDatasetOverride?: (symbol: string) => void;
+  onOpenSection?: (section: AppSection) => void;
 }
 
 const TICK_SCHEMA_FIELDS = [
@@ -66,18 +91,25 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
   activeTicks,
   activeDateFrom = '2025-01-01',
   activeDateTo = '2025-01-14',
+  activeTimeframe = 'H1',
   archiveSummaries = {},
   onSelectSymbol,
   onSyncLiveMarket,
   onHydrateArchiveWindow,
   onLoadCustomTicks,
   onDeleteDatasetOverride,
+  onOpenSection,
 }) => {
   const [syncing, setSyncing] = useState(false);
   const [hydratingArchive, setHydratingArchive] = useState(false);
   const [windowFrom, setWindowFrom] = useState(activeDateFrom);
   const [windowTo, setWindowTo] = useState(activeDateTo);
   const [customUploadSymbol, setCustomUploadSymbol] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [assetFilter, setAssetFilter] = useState<string>('all');
+  const [provenanceFilter, setProvenanceFilter] = useState<
+    'all' | 'shared_archive' | TickQuoteProvenance
+  >('all');
   const [statusMessage, setStatusMessage] = useState<{ text: string; ok: boolean } | null>(null);
   const [integrations, setIntegrations] = useState<IntegrationSystemStatus | null>(null);
   const csvInputRef = useRef<HTMLInputElement>(null);
@@ -95,6 +127,16 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
       })
       .catch(() => {});
   }, []);
+
+  const filteredDatasets = useMemo(
+    () =>
+      filterMarketDatasets(datasets, archiveSummaries, {
+        search: searchQuery,
+        assetClass: assetFilter,
+        provenance: provenanceFilter,
+      }),
+    [datasets, archiveSummaries, searchQuery, assetFilter, provenanceFilter]
+  );
 
   const selectedDataset =
     datasets.find((d) => d.symbol === selectedSymbol) || datasets[0];
@@ -127,60 +169,59 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
       selectedSymbol;
     const text = await file.text();
     const summary = parseCsvTicks(text, targetSymbol, `CSV: ${file.name}`);
+    const warningSuffix =
+      summary.validationWarnings.length > 0
+        ? ` Warnings: ${summary.validationWarnings.slice(0, 3).join(' ')}`
+        : '';
+
     if (summary.ticks.length === 0) {
       setStatusMessage({
         ok: false,
-        text: `No valid tick rows parsed from ${file.name} for ${targetSymbol} (${summary.recordsReceived} rows inspected, ${summary.recordsRejected} rejected). Expected CSV columns: timestamp,bid,ask,last,volume.`,
+        text: `No valid tick rows parsed from ${file.name} for ${targetSymbol} (${summary.recordsReceived} rows inspected, ${summary.recordsRejected} rejected). Expected CSV columns: timestamp,bid,ask,last,volume.${warningSuffix}`,
       });
     } else {
       onLoadCustomTicks(targetSymbol, summary, `Uploaded CSV: ${file.name}`);
       setCustomUploadSymbol('');
       setStatusMessage({
         ok: true,
-        text: `Ingested ${summary.recordsAccepted}/${summary.recordsReceived} rows into ${targetSymbol} (${summary.recordsRejected} rejected, ${summary.recordsNormalized} normalized, ${summary.gapsDetected} gaps; fingerprint ${summary.fingerprint}).`,
+        text: `Ingested ${summary.recordsAccepted}/${summary.recordsReceived} rows into ${targetSymbol} (${summary.recordsRejected} rejected, ${summary.recordsNormalized} normalized, ${summary.gapsDetected} gaps; fingerprint ${summary.fingerprint}).${warningSuffix}`,
       });
     }
     e.target.value = '';
   };
 
-  const escapeCsvCell = (value: string | number): string => {
-    const raw = String(value);
-    const formulaSafe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
-    if (/[",\r\n]/.test(formulaSafe)) {
-      return `"${formulaSafe.replace(/"/g, '""')}"`;
-    }
-    return formulaSafe;
-  };
-
-  const handleExportNormalizedCsv = () => {
-    if (activeTicks.length === 0) return;
-    const header = 'timestamp_utc,symbol,bid,ask,last,volume,flags,quote_provenance,source,quality_status';
-    const rows = activeTicks.map((t) => {
-      const qp = inferTickQuoteProvenance(t.flags, t.source, t.quoteProvenance || selectedDataset.quoteProvenance);
-      return [
-        new Date(t.timestampUtc).toISOString(),
-        t.symbol,
-        t.bid.toFixed(decimals),
-        t.ask.toFixed(decimals),
-        t.last !== undefined ? t.last.toFixed(decimals) : '',
-        t.volume.toFixed(2),
-        t.flags,
-        qp,
-        t.source,
-        t.qualityStatus,
-      ]
-        .map(escapeCsvCell)
-        .join(',');
-    });
-    const blob = new Blob([[header, ...rows].join('\n')], { type: 'text/csv;charset=utf-8' });
+  const triggerDownload = (content: string, mime: string, filename: string) => {
+    const blob = new Blob([content], { type: mime });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${selectedSymbol}_normalized_ticks.csv`;
+    a.download = filename;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
+  };
+
+  const handleExportNormalizedCsv = () => {
+    if (activeTicks.length === 0) return;
+    const csv = buildNormalizedTicksCsv(activeTicks, decimals, selectedDataset.quoteProvenance);
+    triggerDownload(csv, 'text/csv;charset=utf-8', `${selectedSymbol}_${activeDateFrom}_to_${activeDateTo}_ticks.csv`);
+  };
+
+  const handleExportOhlcBarsCsv = () => {
+    if (activeTicks.length === 0) return;
+    const { csv, barCount } = buildOhlcBarsCsv(
+      activeTicks,
+      selectedSymbol,
+      activeTimeframe,
+      decimals
+    );
+    if (barCount === 0) return;
+    triggerDownload(
+      csv,
+      'text/csv;charset=utf-8',
+      `${selectedSymbol}_${activeTimeframe}_${activeDateFrom}_to_${activeDateTo}_bars.csv`
+    );
   };
 
   const handleExportNormalizedJson = () => {
@@ -190,6 +231,8 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
       inferTickQuoteProvenance(activeTicks[0]?.flags, selectedDataset.provider);
     const payload = {
       symbol: selectedDataset.symbol,
+      dateFrom: activeDateFrom,
+      dateTo: activeDateTo,
       provenanceType: selectedDataset.provenanceType,
       quoteProvenance: datasetProvenance,
       isSynthetic: selectedDataset.isSynthetic,
@@ -200,21 +243,17 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
         quoteProvenance: inferTickQuoteProvenance(t.flags, t.source, t.quoteProvenance || datasetProvenance),
       })),
     };
-    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${selectedSymbol}_normalized_ticks.json`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    triggerDownload(
+      JSON.stringify(payload, null, 2),
+      'application/json',
+      `${selectedSymbol}_${activeDateFrom}_to_${activeDateTo}_ticks.json`
+    );
   };
 
   return (
     <div className="p-4 sm:p-6 space-y-5 text-slate-900">
       {/* Dark Spotlight Summary Hero Card (Panel 3 Accent) */}
-      <section className="card-spotlight-navy rounded-2xl p-5 text-white flex flex-col md:flex-row md:items-center justify-between gap-4">
+      <section className="card-spotlight-navy rounded-2xl p-5 text-white flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div className="space-y-1">
           <div className="text-[11px] font-mono uppercase tracking-wider text-cyan-300">
             {totalArchiveTicks > 0
@@ -282,11 +321,33 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
             <Upload className="w-3.5 h-3.5" />
             <span>Upload Tick CSV</span>
           </button>
+
+          {onOpenSection && (
+            <>
+              <button
+                type="button"
+                onClick={() => onOpenSection('workspace')}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-sky-600/80 hover:bg-sky-500 border border-sky-300/30 rounded-full whitespace-nowrap cursor-pointer"
+              >
+                <span>Backtest {selectedSymbol}</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenSection('optimisation')}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-cyan-100 bg-white/10 hover:bg-white/15 border border-white/20 rounded-full whitespace-nowrap cursor-pointer"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                <span>Optimise</span>
+              </button>
+            </>
+          )}
         </div>
       </section>
 
       {statusMessage && (
         <div
+          role="status"
           className={`rounded-xl px-4 py-3 text-xs flex items-center gap-2 border ${
             statusMessage.ok
               ? 'card-white-bento text-slate-800 border-emerald-200'
@@ -304,12 +365,67 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
 
       {/* White Bento Card: Instruments Table */}
       <section className="card-white-bento rounded-2xl overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-sm font-bold text-slate-900">Available Tick Datasets</h3>
-          <span className="text-xs text-slate-500">
-            Select an instrument to inspect tick provenance, spread bounds, and gaps
-          </span>
+        <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50/70 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <h3 className="text-sm font-bold text-slate-900">Available Tick Datasets</h3>
+              <span className="text-[11px] font-mono text-slate-500">
+                ({filteredDatasets.length} of {datasets.length})
+              </span>
+            </div>
+            <span className="text-xs text-slate-500">
+              Select an instrument to inspect tick provenance, spread bounds, and gaps
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                aria-label="Filter tick datasets"
+                placeholder="Search symbol or provider..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                className="w-full bg-white border border-slate-300 rounded-lg pl-8 pr-3 py-1.5 text-xs text-slate-900"
+              />
+            </div>
+
+            <select
+              aria-label="Filter dataset asset class"
+              value={assetFilter}
+              onChange={(e) => setAssetFilter(e.target.value)}
+              className="bg-white border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-slate-800"
+            >
+              <option value="all">All Asset Classes</option>
+              <option value="Forex">Forex</option>
+              <option value="Commodities">Commodities</option>
+              <option value="Crypto">Crypto</option>
+              <option value="Indices">Indices</option>
+            </select>
+
+            <select
+              aria-label="Filter dataset provenance"
+              value={provenanceFilter}
+              onChange={(e) =>
+                setProvenanceFilter(
+                  e.target.value as 'all' | 'shared_archive' | TickQuoteProvenance
+                )
+              }
+              className="bg-white border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-slate-800"
+            >
+              <option value="all">All Provenance Tiers</option>
+              <option value="shared_archive">Shared Multi-Year Archives</option>
+              <option value="authentic_bid_ask">Authentic Bid/Ask Quotes</option>
+              <option value="executed_trade_estimated_spread">
+                Executed Trades (Est. Spread)
+              </option>
+              <option value="ohlc_derived_estimated">OHLC-Derived (Est. Spread)</option>
+              <option value="synthetic_simulator">Synthetic Sandbox</option>
+            </select>
+          </div>
         </div>
+
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
             <thead>
@@ -325,101 +441,110 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200">
-              {datasets.map((ds) => {
-                const isSelected = ds.symbol === selectedSymbol;
-                const sharedArchive = archiveSummaries[ds.symbol];
-                const resolvedQuoteProv: TickQuoteProvenance =
-                  sharedArchive?.quoteProvenance ||
-                  ds.quoteProvenance ||
-                  (ds.isSynthetic
-                    ? 'synthetic_simulator'
-                    : ds.provenanceType === 'uploaded'
-                      ? 'authentic_bid_ask'
-                      : ds.provenanceType === 'downloaded'
-                        ? inferTickQuoteProvenance(undefined, ds.provider)
-                        : 'synthetic_simulator');
-                const qpInfo = describeQuoteProvenance(resolvedQuoteProv);
-                const provenanceBadge = sharedArchive && resolvedQuoteProv === 'authentic_bid_ask'
-                  ? 'bg-cyan-50 text-cyan-800 border-cyan-300'
-                  : qpInfo.style;
-                const provenanceText = sharedArchive
-                  ? `${qpInfo.label} (${sharedArchive.chunkCount} chunks)`
-                  : qpInfo.label;
+              {filteredDatasets.length === 0 ? (
+                <tr>
+                  <td colSpan={8} className="py-6 px-4 text-center text-slate-500">
+                    No datasets match the active search or filter settings.
+                  </td>
+                </tr>
+              ) : (
+                filteredDatasets.map((ds) => {
+                  const isSelected = ds.symbol === selectedSymbol;
+                  const sharedArchive = archiveSummaries[ds.symbol];
+                  const resolvedQuoteProv: TickQuoteProvenance =
+                    sharedArchive?.quoteProvenance ||
+                    ds.quoteProvenance ||
+                    (ds.isSynthetic
+                      ? 'synthetic_simulator'
+                      : ds.provenanceType === 'uploaded'
+                        ? 'authentic_bid_ask'
+                        : ds.provenanceType === 'downloaded'
+                          ? inferTickQuoteProvenance(undefined, ds.provider)
+                          : 'synthetic_simulator');
+                  const qpInfo = describeQuoteProvenance(resolvedQuoteProv);
+                  const provenanceBadge =
+                    sharedArchive && resolvedQuoteProv === 'authentic_bid_ask'
+                      ? 'bg-cyan-50 text-cyan-800 border-cyan-300'
+                      : qpInfo.style;
+                  const provenanceText = sharedArchive
+                    ? `${qpInfo.label} (${sharedArchive.chunkCount} chunks)`
+                    : qpInfo.label;
 
-                return (
-                  <tr
-                    key={ds.symbol}
-                    onClick={() => onSelectSymbol(ds.symbol)}
-                    className={`cursor-pointer transition-colors ${
-                      isSelected ? 'bg-sky-100/70' : 'hover:bg-sky-50/50'
-                    }`}
-                  >
-                    <td className="py-2.5 px-4 font-mono font-bold text-slate-900">
-                      {ds.symbol}
-                      <div className="font-sans font-normal text-[11px] text-slate-500">
-                        {ds.assetClass}
-                      </div>
-                    </td>
-                    <td className="py-2.5 px-3 whitespace-nowrap">
-                      <span
-                        className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-semibold border ${provenanceBadge}`}
-                      >
-                        {provenanceText}
-                      </span>
-                      {ds.isIncomplete && (
-                        <div className="text-[10px] text-amber-700 font-medium mt-0.5">
-                          Incomplete Archive
-                        </div>
-                      )}
-                    </td>
-                    <td className="py-2.5 px-3 text-slate-700">
-                      <div className="font-medium">{ds.provider}</div>
-                      <div className="text-[11px] text-slate-500">{ds.licenseNote}</div>
-                    </td>
-                    <td className="py-2.5 px-3 font-mono tabular-nums text-slate-700 whitespace-nowrap">
-                      {ds.dateFrom} → {ds.dateTo}
-                    </td>
-                    <td className="py-2.5 px-3 font-mono tabular-nums text-right text-slate-900">
-                      {ds.tickCount > 0 ? ds.tickCount.toLocaleString() : '0 (Sim)'}
-                    </td>
-                    <td className="py-2.5 px-3 font-mono tabular-nums text-right text-slate-700 whitespace-nowrap">
-                      {ds.spreadMinPips !== undefined && ds.spreadMaxPips !== undefined
-                        ? `${ds.spreadMinPips} / ${ds.avgSpreadPips} / ${ds.spreadMaxPips}p`
-                        : `${ds.avgSpreadPips}p nominal`}
-                    </td>
-                    <td className="py-2.5 px-3 font-mono tabular-nums text-right text-slate-500">
-                      {ds.gapsDetected} / {ds.duplicatesRemoved}
-                    </td>
-                    <td
-                      className={`py-2.5 px-4 font-mono tabular-nums text-right font-bold ${
-                        ds.isSynthetic ? 'text-amber-700' : 'text-emerald-700'
+                  return (
+                    <tr
+                      key={ds.symbol}
+                      onClick={() => onSelectSymbol(ds.symbol)}
+                      className={`cursor-pointer transition-colors ${
+                        isSelected ? 'bg-sky-100/70' : 'hover:bg-sky-50/50'
                       }`}
                     >
-                      <div className="inline-flex items-center justify-end gap-2">
-                        <span>{ds.isSynthetic ? 'SYNTH' : `${ds.qualityScore.toFixed(1)}%`}</span>
-                        {!ds.isSynthetic && onDeleteDatasetOverride && (
-                          <button
-                            type="button"
-                            title={`Clear uploaded/synced data for ${ds.symbol}`}
-                            aria-label={`Clear saved dataset ${ds.symbol}`}
-                            onClick={(ev) => {
-                              ev.stopPropagation();
-                              onDeleteDatasetOverride(ds.symbol);
-                              setStatusMessage({
-                                ok: true,
-                                text: `Cleared saved market data override for ${ds.symbol}.`,
-                              });
-                            }}
-                            className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                      <td className="py-2.5 px-4 font-mono font-bold text-slate-900">
+                        {ds.symbol}
+                        <div className="font-sans font-normal text-[11px] text-slate-500">
+                          {ds.assetClass}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-3 whitespace-nowrap">
+                        <span
+                          className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-semibold border ${provenanceBadge}`}
+                        >
+                          {provenanceText}
+                        </span>
+                        {ds.isIncomplete && (
+                          <div className="text-[10px] text-amber-700 font-medium mt-0.5">
+                            Incomplete Archive
+                          </div>
                         )}
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
+                      </td>
+                      <td className="py-2.5 px-3 text-slate-700">
+                        <div className="font-medium">{ds.provider}</div>
+                        <div className="text-[11px] text-slate-500">{ds.licenseNote}</div>
+                      </td>
+                      <td className="py-2.5 px-3 font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                        {ds.dateFrom} → {ds.dateTo}
+                      </td>
+                      <td className="py-2.5 px-3 font-mono tabular-nums text-right text-slate-900">
+                        {ds.tickCount > 0 ? ds.tickCount.toLocaleString() : '0 (Sim)'}
+                      </td>
+                      <td className="py-2.5 px-3 font-mono tabular-nums text-right text-slate-700 whitespace-nowrap">
+                        {ds.spreadMinPips !== undefined && ds.spreadMaxPips !== undefined
+                          ? `${ds.spreadMinPips} / ${ds.avgSpreadPips} / ${ds.spreadMaxPips}p`
+                          : `${ds.avgSpreadPips}p nominal`}
+                      </td>
+                      <td className="py-2.5 px-3 font-mono tabular-nums text-right text-slate-500">
+                        {ds.gapsDetected} / {ds.duplicatesRemoved}
+                      </td>
+                      <td
+                        className={`py-2.5 px-4 font-mono tabular-nums text-right font-bold ${
+                          ds.isSynthetic ? 'text-amber-700' : 'text-emerald-700'
+                        }`}
+                      >
+                        <div className="inline-flex items-center justify-end gap-2">
+                          <span>{ds.isSynthetic ? 'SYNTH' : `${ds.qualityScore.toFixed(1)}%`}</span>
+                          {!ds.isSynthetic && onDeleteDatasetOverride && (
+                            <button
+                              type="button"
+                              title={`Clear uploaded/synced data for ${ds.symbol}`}
+                              aria-label={`Clear saved dataset ${ds.symbol}`}
+                              onClick={(ev) => {
+                                ev.stopPropagation();
+                                onDeleteDatasetOverride(ds.symbol);
+                                setStatusMessage({
+                                  ok: true,
+                                  text: `Cleared saved market data override for ${ds.symbol}.`,
+                                });
+                              }}
+                              className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
             </tbody>
           </table>
         </div>
@@ -504,11 +629,13 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
           crossedSpread: 0,
           duplicate: selectedDataset.duplicatesRemoved,
         };
-        const warnings = dq?.validationWarnings ?? (
-          selectedDataset.isSynthetic
-            ? ['Active feed is generated by the deterministic synthetic test simulator (non-historical development mode).']
-            : []
-        );
+        const warnings =
+          dq?.validationWarnings ??
+          (selectedDataset.isSynthetic
+            ? [
+                'Active feed is generated by the deterministic synthetic test simulator (non-historical development mode).',
+              ]
+            : []);
 
         return (
           <section className="card-white-bento rounded-2xl p-5 space-y-3" aria-label="Dataset Data Quality Report">
@@ -599,10 +726,10 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
                   : `Normalized Tick Stream Preview (${selectedSymbol})`}
               </h3>
               <span className="text-xs font-mono tabular-nums text-slate-500">
-                Showing 25 of {activeTicks.length.toLocaleString()} session ticks
+                Showing 25 of {activeTicks.length.toLocaleString()} ticks · Window {activeDateFrom} → {activeDateTo}
               </span>
             </div>
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
               <button
                 type="button"
                 onClick={handleExportNormalizedCsv}
@@ -610,7 +737,16 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
                 className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-md cursor-pointer disabled:opacity-40"
               >
                 <Download className="w-3 h-3" />
-                <span>Export CSV</span>
+                <span>Export Ticks CSV</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleExportOhlcBarsCsv}
+                disabled={activeTicks.length === 0}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-indigo-700 bg-indigo-50 border border-indigo-200 hover:bg-indigo-100 rounded-md cursor-pointer disabled:opacity-40"
+              >
+                <Download className="w-3 h-3" />
+                <span>Export {activeTimeframe} Bars CSV</span>
               </button>
               <button
                 type="button"
@@ -685,3 +821,4 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
     </div>
   );
 };
+

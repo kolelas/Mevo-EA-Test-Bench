@@ -4,7 +4,7 @@
 **Independent Supervisor:** ChatGPT (Mode A: Manual Review Package / Mode B: OpenAI API Adapter)  
 **Quantitative Authority:** Agent 6 — Quantitative Researcher  
 **Runtime Environment:** Hosted Cloud Web Container (Linux) + Firebase Auth & Cloud Firestore (`hardy-handbook-tmn89`)  
-**Last Updated:** 2026-12-03 (Firebase Integration, Emulator Security Rules & Data Integrity Batch)  
+**Last Updated:** 2026-12-03 (Batch 6 — Auth UX, User Dataset Persistence, Archive Inspector & Market Workflows)  
 
 ---
 
@@ -16,9 +16,10 @@ These capabilities are verified by deterministic TypeScript unit/integration tes
    - Real `firestore.rules` deployed to database `ai-studio-mevoquantlab-df76e57b-e622-4745-8014-b40e6f078851`, linted cleanly (`npx eslint firestore.rules`), and tested against the real Firebase Firestore Emulator (`@firebase/rules-unit-testing@^6.0.0`, **6/6 integration tests passed**).
    - Verified enforcement: unauthenticated access denied; unverified emails and spoofed admin claims (`email_verified: false`) rejected; self-assigned admin role escalation and client timestamp forgery blocked; Master-Gated private workspaces (`/users/{uid}/strategies`, `/users/{uid}/projects`, `/users/{uid}/backtests`, `/users/{uid}/optimisations`) strictly isolated per owner; ordinary traders can read only `published == true` archives and are blocked from draft archives, `admin_config`, `supervisor_logs`, and all archive mutations.
    - Index-free workspace queries (`where('ownerId', '==', uid)` + deterministic in-memory descending sort) prevent silent missing-composite-index failures.
-   - Workspace project configuration (`UserProjectConfigRecord` at `users/{uid}/projects/default`) and backtest/strategy/optimisation histories restore automatically on sign-in and surface non-silent `storageNotice` errors if Firestore reads/writes fail.
+   - Workspace project configuration (`UserProjectConfigRecord` at `users/{uid}/projects/default`), backtest/strategy/optimisation histories, URL `?section=...` continuity (`popstate` + `replaceState`), post-auth `testFirestoreConnection()` health checks, and per-user IndexedDB custom/live datasets (`mevo_user_datasets_<uid>`) restore automatically on sign-in and surface non-silent `storageNotice` alerts if reads/writes fail.
+   - `AuthGate` surfaces exact `window.location.hostname` troubleshooting instructions for `auth/unauthorized-domain` and provides a direct sign-out/account-switch escape button when an unverified Google account is active.
 
-2. **Historical Market Data Provenance & Integrity (`src/engine/marketData.ts`, `src/engine/archiveImporters.ts`, `src/engine/tickArchive.ts`, `src/components/MarketDataView.tsx`)**
+2. **Historical Market Data Provenance, Archive Management & Export Workflows (`src/engine/marketData.ts`, `src/engine/archiveManagement.ts`, `src/components/AdminArchiveView.tsx`, `src/components/MarketDataView.tsx`)**
    - Strict `TickQuoteProvenance` preserved from ingestion through Firestore columnar chunking, retrieval, UI badges, and CSV/JSON exports (`quote_provenance` / `quoteProvenance`):
      - `authentic_bid_ask` — Authentic L1 Bid/Ask broker CSVs & Dukascopy `.bi5` archives.
      - `executed_trade_estimated_spread` — Binance Vision `aggTrades` (preserves optional `last` prices `l` and warns explicitly that Bid/Ask quotes carry an estimated spread).
@@ -27,6 +28,8 @@ These capabilities are verified by deterministic TypeScript unit/integration tes
    - Explicit warning surfaced whenever an uploaded CSV has `Ask == Bid` across all accepted ticks (zero-spread feed).
    - Monotonic deduplication across chunks, `missingChunks` tracking in `fetchMarketArchiveTicksWindow`, `750 KB` byte-budgeted chunk splitting under Firestore's 1 MiB document ceiling, daily chunk-ID partitioning, `BATCH_SIZE = 10` writes with transient retry backoff, and per-batch manifest checkpointing.
    - Server-side chunk validation enforced both on Express (`POST /api/admin/archive/validate-csv` and `POST /api/admin/archive/import-batch` via `validateArchiveChunkRecord`) and in `firestore.rules` (array lengths matching `count`, positive Bid, `Ask >= Bid`, `t[0] >= fromUtc`, `t[last] <= toUtc`, `t[last] >= t[0]`, valid `quoteProvenance`).
+   - `AdminArchiveView` provides search & asset/visibility/provenance filters, selectable bulk CSV provenance + surfaced server validation warnings, expandable per-archive Chunk & Coverage Gap inspection (`computeChunkCoverageGaps`), individual chunk deletion (`deleteAdminArchiveChunk`), and one-click importer extension pre-fill.
+   - `MarketDataView` provides dataset search & asset/provenance filters, explicit CSV validation warning notices, active-window Normalized Ticks CSV / OHLC Bars CSV / JSON exports, and direct **Backtest** / **Optimise** launch navigation.
 
 3. **Deterministic Strategy Backtesting, Agent 6 Statistics, Monte Carlo & Walk-Forward (`src/engine/*`)**
    - Pine Script v5 subset verification (`auditPineCompatibility()`), MQL5 EA input parsing (`mql5Parser.ts`), realistic FX/Metals/Crypto/Index contract & rollover/stop-out simulation, equal-spaced Sharpe/Sortino/CAGR-Calmar/HAC t-stats, CSCV PBO, Bailey & López de Prado DSR, causal expanding regimes, 7-mode Monte Carlo, chronological Walk-Forward + untouched holdout, MT5 HTML reconciled deal parsing, and SHA-256-bound Mode A Supervisor verification.
@@ -57,7 +60,7 @@ These capabilities are verified by deterministic TypeScript unit/integration tes
 
 - `npm run lint` (`tsc --noEmit`) — **0 errors**
 - `npx eslint firestore.rules` — **0 warnings / 0 errors**
-- `npm test` — **72/72 unit & HTTP integration tests passed** (`engine.test.ts`, `quantFoundation.test.ts`, `qaHardening.test.ts`, `archiveAndTickEngine.test.ts`, `firestore.rules.test.ts`, `serverIntegration.test.ts`)
+- `npm test` — **75/75 unit & HTTP integration tests passed** (`engine.test.ts`, `quantFoundation.test.ts`, `qaHardening.test.ts`, `archiveAndTickEngine.test.ts`, `firestore.rules.test.ts`, `serverIntegration.test.ts`)
 - `npm run test:emulator` — **6/6 real Firebase Firestore Emulator rule tests passed** (`firestore.emulator.test.ts`)
 - `npm run build` (`vite build`) — **clean production bundle**
-- Headless Playwright verification (`playwright-cli`) against running `http://localhost:3000` — clean render and AuthGate / admin route gating check with zero console errors.
+- Headless Playwright verification (`playwright-cli`) against running `http://localhost:3000` — verified clean desktop/mobile rendering, AuthGate UI, admin route gating, and zero console/runtime errors.

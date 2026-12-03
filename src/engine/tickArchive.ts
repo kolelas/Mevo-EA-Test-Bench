@@ -433,12 +433,41 @@ function downsampleEquityCurve(points: EquityPoint[], maxPoints = 350): EquityPo
   return out;
 }
 
+function isPlainRecord(val: unknown): val is Record<string, unknown> {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) return false;
+  const proto = Object.getPrototypeOf(val);
+  return proto === Object.prototype || proto === null;
+}
+
 /**
- * Strips oversized tick/candle arrays from a BacktestResult so persisted user backtest
- * documents remain comfortably inside Firestore's 1 MiB document size ceiling.
+ * Recursively removes object keys whose value is `undefined` and converts
+ * `undefined` array elements to `null`, preventing Firebase Firestore SDK errors
+ * (`Unsupported field value: undefined`) during `setDoc` and `updateDoc`.
+ */
+export function stripUndefinedForFirestore<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) =>
+      item === undefined ? null : stripUndefinedForFirestore(item)
+    ) as unknown as T;
+  }
+  if (isPlainRecord(value)) {
+    const out: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(value)) {
+      if (val !== undefined) {
+        out[key] = stripUndefinedForFirestore(val);
+      }
+    }
+    return out as T;
+  }
+  return value;
+}
+
+/**
+ * Strips oversized tick/candle arrays and `undefined` properties from a BacktestResult
+ * so persisted user backtest documents remain inside Firestore limits and schema rules.
  */
 export function compactBacktestForCloud(result: BacktestResult): BacktestResult {
-  return {
+  return stripUndefinedForFirestore({
     ...result,
     equityCurve: downsampleEquityCurve(result.equityCurve || [], 350),
     trades: (result.trades || []).slice(0, 400),
@@ -447,15 +476,15 @@ export function compactBacktestForCloud(result: BacktestResult): BacktestResult 
       ...ind,
       values: ind.values.slice(-300),
     })),
-  };
+  });
 }
 
 export function compactOptimisationForCloud(
   summary: OptimisationSearchSummary
 ): OptimisationSearchSummary {
-  return {
+  return stripUndefinedForFirestore({
     ...summary,
     runs: (summary.runs || []).slice(0, 100),
     top10ByProfitToDrawdown: (summary.top10ByProfitToDrawdown || []).slice(0, 10),
-  };
+  });
 }
