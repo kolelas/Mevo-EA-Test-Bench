@@ -6,10 +6,22 @@ import path from 'path';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { fileURLToPath } from 'url';
+import { getApp as getAdminApp, getApps as getAdminApps, initializeApp as initializeAdminApp } from 'firebase-admin/app';
+import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 import OpenAI from 'openai';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import {
+  buildBinanceVisionDailyAggTradesUrl,
+  buildBinanceVisionMonthlyAggTradesUrl,
+  buildDukascopyHourUrl,
+  decodeBinanceVisionZip,
+  decodeDukascopyBi5,
+  resolveArchiveInstrumentPreset,
+} from './src/engine/archiveImporters';
+import { chunkTicksColumnar } from './src/engine/tickArchive';
 import { normalizeGeminiPlanResponse, RawGeminiPlanPayload } from './src/engine/geminiDirector';
 import {
+  buildDataQualitySummary,
   parseCsvTicks,
   synthesizeTicksFromBars,
   validateAndNormalizeTicks,
@@ -47,6 +59,47 @@ const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MB strict cap on upload/report en
 const DEFAULT_DATA_DIR = path.join(__dirname, '.data');
 const MT5_SANDBOX_DIR = path.join(__dirname, '.mt5_sandbox');
 const AGENT_HEARTBEAT_TTL_MS = 45_000;
+const DEFAULT_ADMIN_EMAIL = 'blacquebeat@gmail.com';
+
+export interface DecodedFirebaseIdentity {
+  uid: string;
+  email?: string;
+  email_verified?: boolean;
+}
+
+export type VerifyIdTokenFn = (idToken: string) => Promise<DecodedFirebaseIdentity>;
+
+function loadFirebaseProjectId(): string | null {
+  try {
+    const cfgPath = path.join(__dirname, 'firebase-applet-config.json');
+    if (!fs.existsSync(cfgPath)) return null;
+    const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf-8')) as { projectId?: string };
+    const projectId = (raw.projectId || '').trim();
+    if (!projectId || projectId === 'remixed-project-id') return null;
+    return projectId;
+  } catch {
+    return null;
+  }
+}
+
+function getConfiguredAdminEmail(): string {
+  return (process.env.ADMIN_EMAIL || DEFAULT_ADMIN_EMAIL).trim().toLowerCase();
+}
+
+function verifyFirebaseIdTokenDefault(): VerifyIdTokenFn | null {
+  const projectId = loadFirebaseProjectId();
+  if (!projectId) return null;
+  const app = getAdminApps().length ? getAdminApp() : initializeAdminApp({ projectId });
+  const auth = getAdminAuth(app);
+  return async (idToken: string) => {
+    const decoded = await auth.verifyIdToken(idToken);
+    return {
+      uid: decoded.uid,
+      email: decoded.email,
+      email_verified: decoded.email_verified,
+    };
+  };
+}
 
 function getDataDir(): string {
   const override = (process.env.MEVO_DATA_DIR || '').trim();
@@ -599,7 +652,11 @@ function getIntegrationFlags() {
   };
 }
 
-export async function createApp(options?: { enableVite?: boolean; allowStatic?: boolean }) {
+export async function createApp(options?: {
+  enableVite?: boolean;
+  allowStatic?: boolean;
+  verifyIdTokenOverride?: VerifyIdTokenFn;
+}) {
   const app = express();
   const smallJson = express.json({ limit: '512kb' });
   const uploadJson = express.json({ limit: '5mb' });
@@ -609,6 +666,41 @@ export async function createApp(options?: { enableVite?: boolean; allowStatic?: 
     '/api/market/datasets',
     '/api/mt5/agent/submit-result',
   ]);
+
+  const idTokenVerifier = options?.verifyIdTokenOverride ?? verifyFirebaseIdTokenDefault();
+
+  const requireAdminAuth = async (req: Request, res: Response, next: NextFunction) => {
+    const authHeader = req.headers.authorization || '';
+    const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+    if (!match) {
+      res.status(401).json({
+        error: 'Authentication required. Sign in with an administrator account to access this route.',
+      });
+      return;
+    }
+    if (!idTokenVerifier) {
+      res.status(503).json({
+        error: 'Firebase authentication is not configured on this server.',
+      });
+      return;
+    }
+    try {
+      const decoded = await idTokenVerifier(match[1]);
+      const adminEmail = getConfiguredAdminEmail();
+      if (!decoded.email_verified || (decoded.email || '').toLowerCase() !== adminEmail) {
+        res.status(403).json({
+          error: 'Forbidden: administrator privileges are required for this operation.',
+        });
+        return;
+      }
+      (req as Request & { authUser?: DecodedFirebaseIdentity }).authUser = decoded;
+      next();
+    } catch {
+      res.status(401).json({
+        error: 'Invalid or expired authentication token.',
+      });
+    }
+  };
 
   const registeredAgents = new Map<string, PairedWindowsAgentRecord>();
   const agentJobs = new Map<string, QueuedMt5Job>();
@@ -633,6 +725,7 @@ export async function createApp(options?: { enableVite?: boolean; allowStatic?: 
   });
 
   const marketRateLimit = createSlidingWindowRateLimiter(60_000, 30, 'market kline sync');
+  const archiveImportRateLimit = createSlidingWindowRateLimiter(60_000, 120, 'admin free-archive import');
   const csvRateLimit = createSlidingWindowRateLimiter(60_000, 30, 'CSV tick parsing');
   const mt5RateLimit = createSlidingWindowRateLimiter(60_000, 20, 'MT5 execution adapter');
   const supervisorRateLimit = createSlidingWindowRateLimiter(60_000, 15, 'OpenAI supervisor');
@@ -804,8 +897,8 @@ export async function createApp(options?: { enableVite?: boolean; allowStatic?: 
     });
   });
 
-  // Real git repository metadata for Supervisor Review Packages (never fabricates diffs/files)
-  app.get('/api/supervisor/git-context', async (_req, res) => {
+  // Real git repository metadata for Admin Supervisor Review Packages (never fabricates diffs/files)
+  app.get('/api/supervisor/git-context', requireAdminAuth, async (_req, res) => {
     try {
       const { stdout: shaOut } = await execFileAsync('git', ['rev-parse', 'HEAD'], {
         cwd: __dirname,
@@ -1272,12 +1365,12 @@ export async function createApp(options?: { enableVite?: boolean; allowStatic?: 
     }
   });
 
-  // Persisted Roadmap MVP Checklist API
-  app.get('/api/roadmap/checklist', (_req, res) => {
+  // Admin-Only Persisted Roadmap MVP Checklist API
+  app.get('/api/roadmap/checklist', requireAdminAuth, (_req, res) => {
     res.json({ items: readStoredRoadmapChecklist() });
   });
 
-  app.post('/api/roadmap/checklist', (req, res) => {
+  app.post('/api/roadmap/checklist', requireAdminAuth, (req, res) => {
     const rawItems = req.body?.items;
     if (!Array.isArray(rawItems)) {
       res.status(400).json({ error: 'Invalid checklist payload: expected items array.' });
@@ -1301,6 +1394,229 @@ export async function createApp(options?: { enableVite?: boolean; allowStatic?: 
       });
     }
   });
+
+  // Admin-Only Free Public Archive Importer (Dukascopy .bi5 & Binance Vision aggTrades ZIP)
+  app.post(
+    '/api/admin/archive/import-batch',
+    requireAdminAuth,
+    archiveImportRateLimit,
+    async (req, res) => {
+      const source = String(req.body?.source || '').trim();
+      const rawSymbol = String(req.body?.symbol || '')
+        .trim()
+        .toUpperCase();
+      const targetDate = String(req.body?.targetDate || '').trim();
+      const granularity = req.body?.granularity === 'month' ? 'month' : 'day';
+
+      if (!/^[A-Z0-9]{3,16}$/.test(rawSymbol)) {
+        res.status(400).json({ error: 'Invalid symbol. Expected 3-16 uppercase alphanumeric characters.' });
+        return;
+      }
+
+      if (source !== 'dukascopy' && source !== 'binance_vision') {
+        res.status(400).json({ error: 'Unsupported archive source. Use "dukascopy" or "binance_vision".' });
+        return;
+      }
+
+      const preset = resolveArchiveInstrumentPreset(rawSymbol);
+
+      if (source === 'dukascopy') {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(targetDate)) {
+          res.status(400).json({ error: 'Dukascopy batch import requires targetDate in YYYY-MM-DD format.' });
+          return;
+        }
+        const [yearStr, monthStr, dayStr] = targetDate.split('-');
+        const year = Number(yearStr);
+        const monthIdx = Number(monthStr) - 1;
+        const day = Number(dayStr);
+        const dukSymbol = preset.dukascopySymbol || rawSymbol;
+
+        const dayTicks: TickRecord[] = [];
+        let missingHours = 0;
+        let fetchedHours = 0;
+        let networkFailureMsg: string | null = null;
+
+        // Fetch 24 UTC hours in 4 concurrent batches of 6
+        for (let startHour = 0; startHour < 24; startHour += 6) {
+          const hours = [0, 1, 2, 3, 4, 5].map((off) => startHour + off);
+          const results = await Promise.all(
+            hours.map(async (hr) => {
+              const hourDate = new Date(Date.UTC(year, monthIdx, day, hr, 0, 0));
+              const url = buildDukascopyHourUrl(dukSymbol, hourDate);
+              try {
+                const resp = await fetch(url, {
+                  signal: AbortSignal.timeout(12_000),
+                  headers: { 'User-Agent': 'MEVO-Quant-Lab/1.0' },
+                });
+                if (resp.status === 404) {
+                  return { ok: true, missing: true, ticks: [] as TickRecord[] };
+                }
+                if (!resp.ok) {
+                  return {
+                    ok: false,
+                    missing: true,
+                    error: `Dukascopy HTTP ${resp.status} for ${targetDate} ${String(hr).padStart(2, '0')}h UTC`,
+                    ticks: [] as TickRecord[],
+                  };
+                }
+                const arrBuf = await resp.arrayBuffer();
+                if (arrBuf.byteLength === 0) {
+                  return { ok: true, missing: true, ticks: [] as TickRecord[] };
+                }
+                const summary = decodeDukascopyBi5({
+                  symbol: rawSymbol,
+                  hourStartUtcMs: hourDate.getTime(),
+                  pointValue: preset.pointValue,
+                  bi5Buffer: new Uint8Array(arrBuf),
+                  sourceLabel: `Dukascopy Historical Feed (${dukSymbol}, UTC)`,
+                });
+                return { ok: true, missing: false, ticks: summary.ticks };
+              } catch (err) {
+                return {
+                  ok: false,
+                  missing: true,
+                  error: sanitizeServerError(err, 'Dukascopy feed request failed'),
+                  ticks: [] as TickRecord[],
+                };
+              }
+            })
+          );
+
+          for (const item of results) {
+            if (!item.ok && item.error && !networkFailureMsg) {
+              networkFailureMsg = item.error;
+            }
+            if (item.missing) {
+              missingHours += 1;
+            } else {
+              fetchedHours += 1;
+              dayTicks.push(...item.ticks);
+            }
+          }
+        }
+
+        if (fetchedHours === 0 && networkFailureMsg) {
+          res.status(502).json({
+            error: `Dukascopy archive fetch failed for ${rawSymbol} on ${targetDate}: ${networkFailureMsg}`,
+          });
+          return;
+        }
+
+        const dukSourceLabel = `Dukascopy Historical Feed (${dukSymbol}, UTC)`;
+        const validation = validateAndNormalizeTicks(dayTicks, 15 * 60_000, {
+          datasetSource: dukSourceLabel,
+        });
+        const qualitySummary = buildDataQualitySummary(validation);
+        const { chunks, indexEntries } = chunkTicksColumnar({
+          symbol: rawSymbol,
+          source: dukSourceLabel,
+          ticks: validation.ticks,
+          published: true,
+        });
+
+        res.json({
+          symbol: rawSymbol,
+          source: 'dukascopy',
+          targetDate,
+          preset,
+          ticksImported: validation.ticks.length,
+          missingHours,
+          fetchedHours,
+          chunks,
+          indexEntries,
+          qualitySummary,
+          warnings:
+            validation.ticks.length === 0
+              ? [`No ticks published on ${targetDate} UTC (weekend market closure or archive gap).`]
+              : qualitySummary.validationWarnings,
+        });
+        return;
+      }
+
+      // Binance Vision Public aggTrades ZIP importer
+      if (!preset.binanceSymbol && !rawSymbol.endsWith('USDT')) {
+        res.status(400).json({
+          error: `Symbol "${rawSymbol}" is not a Spot USDT crypto pair. Binance Vision only publishes real crypto pairs (e.g. BTCUSDT, ETHUSDT); use Dukascopy for FX, Gold, or Indices.`,
+        });
+        return;
+      }
+
+      const binanceSym = preset.binanceSymbol || rawSymbol;
+      if (granularity === 'month' && !/^\d{4}-\d{2}$/.test(targetDate)) {
+        res.status(400).json({ error: 'Monthly Binance Vision import requires targetDate in YYYY-MM format.' });
+        return;
+      }
+      if (granularity === 'day' && !/^\d{4}-\d{2}-\d{2}$/.test(targetDate)) {
+        res.status(400).json({ error: 'Daily Binance Vision import requires targetDate in YYYY-MM-DD format.' });
+        return;
+      }
+
+      const archiveUrl =
+        granularity === 'month'
+          ? buildBinanceVisionMonthlyAggTradesUrl(binanceSym, targetDate)
+          : buildBinanceVisionDailyAggTradesUrl(binanceSym, targetDate);
+
+      try {
+        const resp = await fetch(archiveUrl, {
+          signal: AbortSignal.timeout(30_000),
+          headers: { 'User-Agent': 'MEVO-Quant-Lab/1.0' },
+        });
+        if (resp.status === 404) {
+          res.json({
+            symbol: rawSymbol,
+            source: 'binance_vision',
+            targetDate,
+            preset,
+            ticksImported: 0,
+            missingHours: 0,
+            fetchedHours: 0,
+            chunks: [],
+            indexEntries: [],
+            warnings: [`No Binance Vision aggTrades file found for ${binanceSym} (${targetDate}).`],
+          });
+          return;
+        }
+        if (!resp.ok) {
+          res.status(502).json({
+            error: `Binance Vision HTTP ${resp.status} while fetching ${binanceSym} (${targetDate}).`,
+          });
+          return;
+        }
+        const zipBytes = new Uint8Array(await resp.arrayBuffer());
+        const validation = decodeBinanceVisionZip({
+          symbol: rawSymbol,
+          zipBuffer: zipBytes,
+          nominalSpreadPips: preset.nominalSpreadPips,
+          pipSize: preset.pipSize,
+          sourceLabel: `Binance Vision aggTrades (${binanceSym}, Trade-Derived L1 Spread)`,
+        });
+        const { chunks, indexEntries } = chunkTicksColumnar({
+          symbol: rawSymbol,
+          source: `Binance Vision aggTrades (${binanceSym}, Trade-Derived L1 Spread)`,
+          ticks: validation.ticks,
+          published: true,
+        });
+        const qualitySummary = buildDataQualitySummary(validation);
+        res.json({
+          symbol: rawSymbol,
+          source: 'binance_vision',
+          targetDate,
+          preset,
+          ticksImported: validation.ticks.length,
+          missingHours: 0,
+          fetchedHours: 1,
+          chunks,
+          indexEntries,
+          qualitySummary,
+          warnings: qualitySummary.validationWarnings,
+        });
+      } catch (err) {
+        res.status(502).json({
+          error: `Binance Vision download failed: ${sanitizeServerError(err, 'network timeout')}`,
+        });
+      }
+    }
+  );
 
   // Outbound Windows MT5 Agent Pairing & Job Dispatch Endpoints
   app.get('/api/mt5/agent/script', (_req, res) => {
@@ -1907,8 +2223,8 @@ export async function createApp(options?: { enableVite?: boolean; allowStatic?: 
     }
   });
 
-  // Independent AI Supervisor (MODE B — OpenAI API server adapter; NEVER silently falls back to Gemini)
-  app.get('/api/supervisor/status', (_req, res) => {
+  // Independent AI Supervisor (MODE B — Admin-Only OpenAI API server adapter; NEVER silently falls back to Gemini)
+  app.get('/api/supervisor/status', requireAdminAuth, (_req, res) => {
     const flags = getIntegrationFlags();
     const rawDefaultModel = (process.env.OPENAI_SUPERVISOR_MODEL || 'gpt-4.1').trim();
     const defaultModel = (ALLOWED_OPENAI_MODELS as readonly string[]).includes(rawDefaultModel)
@@ -1926,11 +2242,11 @@ export async function createApp(options?: { enableVite?: boolean; allowStatic?: 
     });
   });
 
-  app.get('/api/supervisor/logs', (_req, res) => {
+  app.get('/api/supervisor/logs', requireAdminAuth, (_req, res) => {
     res.json({ items: readSupervisorLogs() });
   });
 
-  app.post('/api/supervisor/review', supervisorRateLimit, async (req, res) => {
+  app.post('/api/supervisor/review', requireAdminAuth, supervisorRateLimit, async (req, res) => {
     const apiKey = (process.env.OPENAI_API_KEY || '').trim();
     if (!apiKey || apiKey === 'MY_OPENAI_API_KEY') {
       res.status(503).json({

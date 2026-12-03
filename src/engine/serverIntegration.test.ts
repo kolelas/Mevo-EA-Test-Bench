@@ -508,12 +508,106 @@ test('HTTP API: JSON persistence reports HTTP 500 write failures honestly and tr
     });
     assert.equal(failBacktest.status, 500);
 
-    const failChecklist = await fetch(`${baseUrl}/api/roadmap/checklist`, {
+    // 3. Verify RBAC + Admin API endpoints via isolated verifyIdTokenOverride instance
+    const unauthChecklist = await fetch(`${baseUrl}/api/roadmap/checklist`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ items: [{ id: 'mvp-1', label: 'Test', done: true }] }),
     });
-    assert.equal(failChecklist.status, 500);
+    assert.equal(unauthChecklist.status, 401);
+
+    const { createApp } = await import('../../server');
+    const adminApp = await createApp({
+      enableVite: false,
+      allowStatic: false,
+      verifyIdTokenOverride: async (token: string) => {
+        if (token === 'admin-token') {
+          return { uid: 'admin-1', email: 'blacquebeat@gmail.com', email_verified: true };
+        }
+        if (token === 'unverified-admin') {
+          return { uid: 'admin-2', email: 'blacquebeat@gmail.com', email_verified: false };
+        }
+        if (token === 'user-token') {
+          return { uid: 'user-1', email: 'trader@example.com', email_verified: true };
+        }
+        throw new Error('Invalid token');
+      },
+    });
+    const adminServer = http.createServer(adminApp);
+    await new Promise<void>((resolve) => adminServer.listen(0, '127.0.0.1', () => resolve()));
+    const adminAddr = adminServer.address() as AddressInfo;
+    const adminUrl = `http://127.0.0.1:${adminAddr.port}`;
+
+    try {
+      // Unauthenticated -> 401
+      const supUnauth = await fetch(`${adminUrl}/api/supervisor/status`);
+      assert.equal(supUnauth.status, 401);
+
+      const archUnauth = await fetch(`${adminUrl}/api/admin/archive/import-batch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source: 'dukascopy', symbol: 'EURUSD', dateStr: '2025-01-02' }),
+      });
+      assert.equal(archUnauth.status, 401);
+
+      // Non-admin verified user -> 403
+      const userSup = await fetch(`${adminUrl}/api/supervisor/status`, {
+        headers: { Authorization: 'Bearer user-token' },
+      });
+      assert.equal(userSup.status, 403);
+
+      const userRoadmap = await fetch(`${adminUrl}/api/roadmap/checklist`, {
+        headers: { Authorization: 'Bearer user-token' },
+      });
+      assert.equal(userRoadmap.status, 403);
+
+      const userArch = await fetch(`${adminUrl}/api/admin/archive/import-batch`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer user-token',
+        },
+        body: JSON.stringify({ source: 'dukascopy', symbol: 'EURUSD', dateStr: '2025-01-02' }),
+      });
+      assert.equal(userArch.status, 403);
+
+      // Unverified admin email -> 403
+      const unverifiedAdmin = await fetch(`${adminUrl}/api/supervisor/status`, {
+        headers: { Authorization: 'Bearer unverified-admin' },
+      });
+      assert.equal(unverifiedAdmin.status, 403);
+
+      // Verified admin -> 200 on supervisor status & 400 validation check on malformed import batch
+      const okSup = await fetch(`${adminUrl}/api/supervisor/status`, {
+        headers: { Authorization: 'Bearer admin-token' },
+      });
+      assert.equal(okSup.status, 200);
+
+      const badArch = await fetch(`${adminUrl}/api/admin/archive/import-batch`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer admin-token',
+        },
+        body: JSON.stringify({ source: 'invalid_source', symbol: 'EURUSD' }),
+      });
+      assert.equal(badArch.status, 400);
+
+      // Authenticated admin hitting locked MEVO_DATA_DIR must honestly propagate HTTP 500
+      const failChecklist = await fetch(`${adminUrl}/api/roadmap/checklist`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer admin-token',
+        },
+        body: JSON.stringify({ items: [{ id: 'mvp-1', label: 'Test', done: true }] }),
+      });
+      assert.equal(failChecklist.status, 500);
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        adminServer.close((err) => (err ? reject(err) : resolve()))
+      );
+    }
   } finally {
     if (prevDataDir === undefined) {
       delete process.env.MEVO_DATA_DIR;

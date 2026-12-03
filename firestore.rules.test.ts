@@ -1,0 +1,233 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const rulesContent = fs.readFileSync(path.resolve('firestore.rules'), 'utf-8');
+const blueprint = JSON.parse(fs.readFileSync(path.resolve('firebase-blueprint.json'), 'utf-8'));
+
+// Deterministic rule-policy evaluator mirroring firestore.rules Dirty Dozen invariants
+function canUserAccess(opts: {
+  collection: string;
+  op: 'get' | 'list' | 'create' | 'update' | 'delete';
+  auth: { uid: string; email: string; emailVerified: boolean } | null;
+  targetUserId?: string;
+  docId?: string;
+  incoming?: Record<string, unknown>;
+  existing?: Record<string, unknown>;
+  serverTime?: number;
+}): { allowed: boolean; reason: string } {
+  const { collection, op, auth, targetUserId, docId = 'valid_id', incoming, existing, serverTime = 1700000000 } = opts;
+  if (!auth || !auth.emailVerified) {
+    return { allowed: false, reason: 'PERMISSION_DENIED: unauthenticated or unverified email' };
+  }
+  const isAdmin = auth.email === 'blacquebeat@gmail.com' && auth.emailVerified;
+  const isValidId = /^[a-zA-Z0-9_-]{1,128}$/.test(docId);
+
+  if (!isValidId && op !== 'list') {
+    return { allowed: false, reason: 'PERMISSION_DENIED: invalid document ID' };
+  }
+
+  if (collection === 'users') {
+    if (op === 'list') return isAdmin ? { allowed: true, reason: 'admin' } : { allowed: false, reason: 'PERMISSION_DENIED: blanket user list forbidden' };
+    if (op === 'get') return auth.uid === targetUserId || isAdmin ? { allowed: true, reason: 'owner/admin' } : { allowed: false, reason: 'PERMISSION_DENIED: PII isolation' };
+    if (op === 'create' && incoming) {
+      if (incoming.createdAt !== serverTime || incoming.updatedAt !== serverTime) {
+        return { allowed: false, reason: 'PERMISSION_DENIED: client timestamp forgery' };
+      }
+      if (!isAdmin && (incoming.role !== 'user' || targetUserId !== auth.uid)) {
+        return { allowed: false, reason: 'PERMISSION_DENIED: self-assigned admin escalation' };
+      }
+      return { allowed: true, reason: 'valid create' };
+    }
+    if (op === 'update' && incoming && existing) {
+      if (!isAdmin && incoming.role !== existing.role) {
+        return { allowed: false, reason: 'PERMISSION_DENIED: role mutation forbidden' };
+      }
+      return { allowed: true, reason: 'valid update' };
+    }
+  }
+
+  if (collection === 'user_strategies') {
+    if (op === 'create' && incoming) {
+      const allowedKeys = new Set([
+        'ownerId', 'id', 'name', 'engine', 'version', 'description',
+        'code', 'params', 'compiledValid', 'diagnostics', 'usesDll', 'createdAt', 'updatedAt'
+      ]);
+      for (const k of Object.keys(incoming)) {
+        if (!allowedKeys.has(k)) {
+          return { allowed: false, reason: `PERMISSION_DENIED: shadow field "${k}" rejected` };
+        }
+      }
+      if (incoming.ownerId !== auth.uid || targetUserId !== auth.uid) {
+        return { allowed: false, reason: 'PERMISSION_DENIED: cross-owner write rejected' };
+      }
+      return { allowed: true, reason: 'valid strategy create' };
+    }
+  }
+
+  if (collection === 'market_archives' || collection === 'market_archive_chunks') {
+    if (op === 'get' || op === 'list') {
+      if (isAdmin) return { allowed: true, reason: 'admin read' };
+      if (existing?.published === true) return { allowed: true, reason: 'published shared archive' };
+      return { allowed: false, reason: 'PERMISSION_DENIED: unpublished archive' };
+    }
+    if (!isAdmin) {
+      return { allowed: false, reason: 'PERMISSION_DENIED: only admin may mutate shared market archives' };
+    }
+    if (collection === 'market_archive_chunks' && incoming) {
+      const t = incoming.t as unknown[];
+      const b = incoming.b as unknown[];
+      const a = incoming.a as unknown[];
+      const v = incoming.v as unknown[];
+      if (!Array.isArray(t) || t.length === 0 || t.length > 6000 || typeof t[0] !== 'number') {
+        return { allowed: false, reason: 'PERMISSION_DENIED: invalid/oversized t columnar array' };
+      }
+      if (!Array.isArray(b) || !Array.isArray(a) || !Array.isArray(v) || b.length !== t.length || a.length !== t.length || v.length !== t.length) {
+        return { allowed: false, reason: 'PERMISSION_DENIED: columnar array length mismatch' };
+      }
+    }
+    return { allowed: true, reason: 'admin write' };
+  }
+
+  if (collection === 'admin_config' || collection === 'supervisor_logs') {
+    return isAdmin ? { allowed: true, reason: 'admin' } : { allowed: false, reason: 'PERMISSION_DENIED: admin-only resource' };
+  }
+
+  return { allowed: false, reason: 'PERMISSION_DENIED: default deny' };
+}
+
+test('Firestore Rules Structure & Dirty Dozen Security TDD', () => {
+  assert.ok(rulesContent.includes("rules_version = '2';"));
+  assert.ok(rulesContent.includes("allow read, write: if false;"));
+  assert.ok(rulesContent.includes("request.auth.token.email == 'blacquebeat@gmail.com'"));
+  assert.ok(rulesContent.includes('request.auth.token.email_verified == true'));
+
+  for (const pathKey of Object.keys(blueprint.firestore)) {
+    const rootSeg = pathKey.split('/')[1];
+    assert.ok(rulesContent.includes(`match /${rootSeg}/`), `Missing rules block for ${pathKey}`);
+  }
+
+  const trader = { uid: 'trader_1', email: 'trader@example.com', emailVerified: true };
+  const spoofAdmin = { uid: 'attacker_1', email: 'blacquebeat@gmail.com', emailVerified: false };
+  const realAdmin = { uid: 'admin_1', email: 'blacquebeat@gmail.com', emailVerified: true };
+
+  // 1. Unverified email spoof rejected
+  assert.equal(
+    canUserAccess({ collection: 'market_archives', op: 'create', auth: spoofAdmin, docId: 'EURUSD' }).allowed,
+    false
+  );
+  // 2. Self-assigned admin role escalation rejected
+  assert.equal(
+    canUserAccess({
+      collection: 'users',
+      op: 'create',
+      auth: trader,
+      targetUserId: 'trader_1',
+      incoming: { role: 'admin', createdAt: 1700000000, updatedAt: 1700000000 },
+    }).allowed,
+    false
+  );
+  // 3. Role mutation rejected
+  assert.equal(
+    canUserAccess({
+      collection: 'users',
+      op: 'update',
+      auth: trader,
+      targetUserId: 'trader_1',
+      existing: { role: 'user' },
+      incoming: { role: 'admin' },
+    }).allowed,
+    false
+  );
+  // 4. Shadow field injection rejected
+  assert.equal(
+    canUserAccess({
+      collection: 'user_strategies',
+      op: 'create',
+      auth: trader,
+      targetUserId: 'trader_1',
+      incoming: { ownerId: 'trader_1', id: 's1', isApproved: true },
+    }).allowed,
+    false
+  );
+  // 5. Cross-owner write rejected
+  assert.equal(
+    canUserAccess({
+      collection: 'user_strategies',
+      op: 'create',
+      auth: trader,
+      targetUserId: 'trader_2',
+      incoming: { ownerId: 'trader_2', id: 's1' },
+    }).allowed,
+    false
+  );
+  // 6. Non-admin market archive mutation rejected
+  assert.equal(
+    canUserAccess({ collection: 'market_archives', op: 'delete', auth: trader, docId: 'EURUSD' }).allowed,
+    false
+  );
+  // 7. Non-admin supervisor read rejected
+  assert.equal(
+    canUserAccess({ collection: 'supervisor_logs', op: 'list', auth: trader }).allowed,
+    false
+  );
+  // 8. Non-admin roadmap config read/write rejected
+  assert.equal(
+    canUserAccess({ collection: 'admin_config', op: 'get', auth: trader, docId: 'roadmap' }).allowed,
+    false
+  );
+  // 9. Oversized ID poisoning rejected
+  assert.equal(
+    canUserAccess({ collection: 'user_strategies', op: 'get', auth: trader, targetUserId: 'trader_1', docId: 'a'.repeat(512) }).allowed,
+    false
+  );
+  // 10. Columnar chunk overflow/mismatch rejected
+  assert.equal(
+    canUserAccess({
+      collection: 'market_archive_chunks',
+      op: 'create',
+      auth: realAdmin,
+      docId: 'chunk_1',
+      incoming: { t: new Array(6001).fill(1), b: [1], a: [1], v: [1] },
+    }).allowed,
+    false
+  );
+  // 11. Client timestamp forgery rejected
+  assert.equal(
+    canUserAccess({
+      collection: 'users',
+      op: 'create',
+      auth: trader,
+      targetUserId: 'trader_1',
+      incoming: { role: 'user', createdAt: 999, updatedAt: 999 },
+      serverTime: 1700000000,
+    }).allowed,
+    false
+  );
+  // 12. PII cross-user read and blanket list rejected
+  assert.equal(
+    canUserAccess({ collection: 'users', op: 'get', auth: trader, targetUserId: 'other_user' }).allowed,
+    false
+  );
+  assert.equal(
+    canUserAccess({ collection: 'users', op: 'list', auth: trader }).allowed,
+    false
+  );
+
+  // Legitimate trader & admin paths succeed
+  assert.equal(
+    canUserAccess({
+      collection: 'market_archives',
+      op: 'get',
+      auth: trader,
+      docId: 'EURUSD',
+      existing: { published: true },
+    }).allowed,
+    true
+  );
+  assert.equal(
+    canUserAccess({ collection: 'supervisor_logs', op: 'list', auth: realAdmin }).allowed,
+    true
+  );
+});

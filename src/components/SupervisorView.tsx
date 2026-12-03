@@ -27,6 +27,7 @@ import {
   renderReviewPackageMarkdown,
 } from '../engine/supervisor';
 import type { IntegrationSystemStatus } from '../engine/providerContracts';
+import { getFreshIdToken } from '../firebase';
 
 interface SupervisorViewProps {
   activeStrategy: StrategyDefinition;
@@ -119,10 +120,14 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
 
   const refreshServerSupervisor = async () => {
     try {
+      const idToken = await getFreshIdToken();
+      const authHeaders: Record<string, string> = idToken
+        ? { Authorization: `Bearer ${idToken}` }
+        : {};
       const [statusResp, logsResp, gitResp, intResp] = await Promise.all([
-        fetch('/api/supervisor/status'),
-        fetch('/api/supervisor/logs'),
-        fetch('/api/supervisor/git-context'),
+        fetch('/api/supervisor/status', { headers: authHeaders }),
+        fetch('/api/supervisor/logs', { headers: authHeaders }),
+        fetch('/api/supervisor/git-context', { headers: authHeaders }),
         fetch('/api/integrations/status'),
       ]);
       if (statusResp.ok) {
@@ -237,9 +242,17 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
     const pkg = reviewPkg || handleBuildPackage();
     setIsRunningOpenAi(true);
     try {
+      const idToken = await getFreshIdToken();
+      if (!idToken) {
+        setOpenAiError('Admin authentication token missing. Sign in as administrator.');
+        return;
+      }
       const resp = await fetch('/api/supervisor/review', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
         body: JSON.stringify({
           model: selectedModel,
           maxTokens,

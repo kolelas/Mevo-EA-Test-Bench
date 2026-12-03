@@ -774,5 +774,56 @@ export type AppSection =
   | 'market-data'
   | 'optimisation'
   | 'analytics'
+  | 'admin-archive'
   | 'supervisor'
   | 'roadmap';
+
+export type ArchiveSourceId = 'dukascopy' | 'binance_vision' | 'csv_bulk' | 'mt5_export';
+
+export interface AuthUserProfile {
+  uid: string;
+  email: string;
+  displayName: string;
+  role: 'admin' | 'user';
+}
+
+export interface MarketArchiveChunkIndexEntry {
+  chunkId: string;
+  fromUtc: number;
+  toUtc: number;
+  count: number;
+}
+
+export interface MarketArchiveSummary {
+  symbol: string;
+  provider: string;
+  archiveSource: ArchiveSourceId;
+  provenanceType: DatasetProvenanceType;
+  assetClass: 'Forex' | 'Commodities' | 'Crypto' | 'Indices';
+  description: string;
+  published: boolean;
+  avgSpreadPips: number;
+  pipSize: number;
+  contractSize: number;
+  fromUtc: number;
+  toUtc: number;
+  totalTicks: number;
+  chunkCount: number;
+  chunkIndex: MarketArchiveChunkIndexEntry[];
+  instrumentSpec: InstrumentSpec;
+  dataQuality?: DataQualitySummary;
+}
+
+export interface MarketArchiveChunkRecord {
+  symbol: string;
+  chunkId: string;
+  published: boolean;
+  source: string;
+  fromUtc: number;
+  toUtc: number;
+  count: number;
+  t: number[];
+  b: number[];
+  a: number[];
+  v: number[];
+}

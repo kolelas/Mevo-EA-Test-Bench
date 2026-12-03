@@ -1,0 +1,460 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 4 Global Safety Net: Default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Global Hardened Primitives (Pillar 3, Pillar 4, Bootstrapped Verified Admin)
+    // -------------------------------------------------------------------------
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidSymbol(symbol) {
+      return symbol is string && symbol.size() >= 1 && symbol.size() <= 32 && symbol.matches('^[A-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'blacquebeat@gmail.com';
+    }
+
+    function isAdminDocMember() {
+      return isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || isAdminDocMember();
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    // Startup connection check document (single known path, zero PII, no list)
+    match /test/connection {
+      allow get: if isSignedIn();
+      allow list, write: if false;
+    }
+
+    // Admin membership registry (client writes forbidden)
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Validation Helpers (Pillar 2 & Pillar 5)
+    // -------------------------------------------------------------------------
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.role in ['user', 'admin']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserStrategy(data, userId, strategyId) {
+      return data.keys().hasAll([
+          'ownerId', 'id', 'name', 'engine', 'version', 'description',
+          'code', 'params', 'compiledValid', 'diagnostics', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'id', 'name', 'engine', 'version', 'description',
+          'code', 'params', 'compiledValid', 'diagnostics', 'usesDll', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && isValidId(data.id)
+        && data.id == strategyId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 140
+        && data.engine in ['pine', 'mt5']
+        && data.version is string && data.version.size() >= 1 && data.version.size() <= 40
+        && data.description is string && data.description.size() <= 600
+        && data.code is string && data.code.size() >= 1 && data.code.size() <= 120000
+        && data.params is list && data.params.size() <= 64
+        && (data.params.size() == 0 || data.params[0] is map)
+        && data.compiledValid is bool
+        && data.diagnostics is list && data.diagnostics.size() <= 100
+        && (data.diagnostics.size() == 0 || data.diagnostics[0] is map)
+        && (!('usesDll' in data) || data.usesDll is bool)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserBacktest(data, userId, backtestId) {
+      return data.keys().hasAll([
+          'ownerId', 'id', 'strategyId', 'strategyName', 'symbol',
+          'timeframe', 'executionStatus', 'resultPayload', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'id', 'strategyId', 'strategyName', 'symbol',
+          'timeframe', 'executionStatus', 'resultPayload', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && isValidId(data.id)
+        && data.id == backtestId
+        && isValidId(data.strategyId)
+        && data.strategyName is string && data.strategyName.size() >= 1 && data.strategyName.size() <= 140
+        && isValidSymbol(data.symbol)
+        && data.timeframe in ['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1']
+        && data.executionStatus in ['executed', 'not_performed', 'failed']
+        && data.resultPayload is map
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserOptimisation(data, userId, strategyId) {
+      return data.keys().hasAll([
+          'ownerId', 'strategyId', 'evaluatedCount', 'summaryPayload', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'strategyId', 'evaluatedCount', 'summaryPayload', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && isValidId(data.strategyId)
+        && data.strategyId == strategyId
+        && data.evaluatedCount is number && data.evaluatedCount >= 0
+        && data.summaryPayload is map
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMarketArchive(data, symbol) {
+      return data.keys().hasAll([
+          'symbol', 'provider', 'archiveSource', 'provenanceType', 'assetClass',
+          'description', 'published', 'avgSpreadPips', 'pipSize', 'contractSize',
+          'fromUtc', 'toUtc', 'totalTicks', 'chunkCount', 'chunkIndex',
+          'instrumentSpec', 'updatedBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'symbol', 'provider', 'archiveSource', 'provenanceType', 'assetClass',
+          'description', 'published', 'avgSpreadPips', 'pipSize', 'contractSize',
+          'fromUtc', 'toUtc', 'totalTicks', 'chunkCount', 'chunkIndex',
+          'instrumentSpec', 'dataQuality', 'updatedBy', 'createdAt', 'updatedAt'
+        ])
+        && isValidSymbol(data.symbol)
+        && data.symbol == symbol
+        && data.provider is string && data.provider.size() >= 1 && data.provider.size() <= 120
+        && data.archiveSource in ['dukascopy', 'binance_vision', 'csv_bulk', 'mt5_export']
+        && data.provenanceType in ['downloaded', 'uploaded']
+        && data.assetClass in ['Forex', 'Commodities', 'Crypto', 'Indices', 'Equities']
+        && data.description is string && data.description.size() <= 500
+        && data.published is bool
+        && data.avgSpreadPips is number && data.avgSpreadPips >= 0
+        && data.pipSize is number && data.pipSize > 0
+        && data.contractSize is number && data.contractSize > 0
+        && data.fromUtc is number && data.fromUtc > 0
+        && data.toUtc is number && data.toUtc >= data.fromUtc
+        && data.totalTicks is number && data.totalTicks >= 0
+        && data.chunkCount is number && data.chunkCount >= 0
+        && data.chunkIndex is list && data.chunkIndex.size() <= 5000
+        && (data.chunkIndex.size() == 0 || data.chunkIndex[0] is map)
+        && data.instrumentSpec is map
+        && (!('dataQuality' in data) || data.dataQuality is map)
+        && isValidId(data.updatedBy)
+        && data.updatedBy == request.auth.uid
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMarketArchiveChunk(data, symbol, chunkId) {
+      return data.keys().hasAll([
+          'symbol', 'chunkId', 'published', 'source', 'fromUtc', 'toUtc',
+          'count', 't', 'b', 'a', 'v', 'updatedBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'symbol', 'chunkId', 'published', 'source', 'fromUtc', 'toUtc',
+          'count', 't', 'b', 'a', 'v', 'updatedBy', 'createdAt', 'updatedAt'
+        ])
+        && isValidSymbol(data.symbol)
+        && data.symbol == symbol
+        && isValidId(data.chunkId)
+        && data.chunkId == chunkId
+        && data.published is bool
+        && data.source is string && data.source.size() >= 1 && data.source.size() <= 120
+        && data.fromUtc is number && data.fromUtc > 0
+        && data.toUtc is number && data.toUtc >= data.fromUtc
+        && data.count is number && data.count >= 1 && data.count <= 6000
+        && data.t is list && data.t.size() >= 1 && data.t.size() <= 6000 && data.t[0] is number
+        && data.b is list && data.b.size() == data.t.size() && data.b[0] is number
+        && data.a is list && data.a.size() == data.t.size() && data.a[0] is number
+        && data.v is list && data.v.size() == data.t.size() && data.v[0] is number
+        && isValidId(data.updatedBy)
+        && data.updatedBy == request.auth.uid
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminRoadmapState(data) {
+      return data.keys().hasAll(['items', 'updatedBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['items', 'updatedBy', 'createdAt', 'updatedAt'])
+        && data.items is list && data.items.size() <= 200
+        && (data.items.size() == 0 || data.items[0] is map)
+        && isValidId(data.updatedBy)
+        && data.updatedBy == request.auth.uid
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSupervisorLog(data, logId) {
+      return data.keys().hasAll(['id', 'packageId', 'model', 'status', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'packageId', 'model', 'verdict', 'promptTokens', 'completionTokens',
+          'estimatedCostUsd', 'latencyMs', 'status', 'error', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == logId
+        && data.packageId is string && data.packageId.size() >= 1 && data.packageId.size() <= 128
+        && data.model is string && data.model.size() >= 1 && data.model.size() <= 64
+        && (!('verdict' in data) || (data.verdict is string && data.verdict.size() <= 64))
+        && data.status in ['ok', 'error']
+        && (!('promptTokens' in data) || data.promptTokens is number)
+        && (!('completionTokens' in data) || data.completionTokens is number)
+        && (!('estimatedCostUsd' in data) || data.estimatedCostUsd is number)
+        && (!('latencyMs' in data) || data.latencyMs is number)
+        && (!('error' in data) || (data.error is string && data.error.size() <= 300))
+        && isValidId(data.createdBy)
+        && data.createdBy == request.auth.uid
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection Rules
+    // -------------------------------------------------------------------------
+
+    // User profile PII & Role isolation (Pillar 6)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (isOwner(userId) && incoming().role == 'user' && incoming().email == request.auth.token.email)
+        );
+      allow update: if isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isOwner(userId)
+            && incoming().role == existing().role
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(userId) && isAdmin();
+
+      // Master Gate on /users/{userId} for private strategies
+      match /strategies/{strategyId} {
+        allow get: if isValidId(strategyId) && (isOwner(userId) || isAdmin());
+        allow list: if (isVerifiedUser() && request.auth.uid == userId && resource.data.ownerId == request.auth.uid) || isAdmin();
+        allow create: if isValidId(strategyId)
+          && isValidUserStrategy(incoming(), userId, strategyId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (isOwner(userId) || isAdmin())
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isValidId(strategyId)
+          && isValidUserStrategy(incoming(), userId, strategyId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().id == existing().id
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            isAdmin()
+            || (
+              isOwner(userId)
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'name', 'engine', 'version', 'description', 'code', 'params',
+                'compiledValid', 'diagnostics', 'usesDll', 'updatedAt'
+              ])
+            )
+          );
+        allow delete: if isValidId(strategyId) && (isOwner(userId) || isAdmin());
+      }
+
+      // Master Gate on /users/{userId} for private backtests
+      match /backtests/{backtestId} {
+        allow get: if isValidId(backtestId) && (isOwner(userId) || isAdmin());
+        allow list: if (isVerifiedUser() && request.auth.uid == userId && resource.data.ownerId == request.auth.uid) || isAdmin();
+        allow create: if isValidId(backtestId)
+          && isValidUserBacktest(incoming(), userId, backtestId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (isOwner(userId) || isAdmin())
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isValidId(backtestId)
+          && isValidUserBacktest(incoming(), userId, backtestId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().id == existing().id
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            isAdmin()
+            || (
+              isOwner(userId)
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'strategyId', 'strategyName', 'symbol', 'timeframe',
+                'executionStatus', 'resultPayload', 'updatedAt'
+              ])
+            )
+          );
+        allow delete: if isValidId(backtestId) && (isOwner(userId) || isAdmin());
+      }
+
+      // Master Gate on /users/{userId} for private optimisations
+      match /optimisations/{strategyId} {
+        allow get: if isValidId(strategyId) && (isOwner(userId) || isAdmin());
+        allow list: if (isVerifiedUser() && request.auth.uid == userId && resource.data.ownerId == request.auth.uid) || isAdmin();
+        allow create: if isValidId(strategyId)
+          && isValidUserOptimisation(incoming(), userId, strategyId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (isOwner(userId) || isAdmin())
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isValidId(strategyId)
+          && isValidUserOptimisation(incoming(), userId, strategyId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().strategyId == existing().strategyId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            isAdmin()
+            || (
+              isOwner(userId)
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'evaluatedCount', 'summaryPayload', 'updatedAt'
+              ])
+            )
+          );
+        allow delete: if isValidId(strategyId) && (isOwner(userId) || isAdmin());
+      }
+    }
+
+    // Shared Market Tick Archives: Read-only published access for verified users, Admin-only mutations
+    match /market_archives/{symbol} {
+      allow get: if isValidSymbol(symbol) && (isAdmin() || (isVerifiedUser() && resource.data.published == true));
+      allow list: if isAdmin() || (isVerifiedUser() && resource.data.published == true);
+      allow create: if isValidSymbol(symbol)
+        && isAdmin()
+        && isValidMarketArchive(incoming(), symbol)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidSymbol(symbol)
+        && isAdmin()
+        && isValidMarketArchive(incoming(), symbol)
+        && incoming().symbol == existing().symbol
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'provider', 'archiveSource', 'provenanceType', 'assetClass', 'description',
+          'published', 'avgSpreadPips', 'pipSize', 'contractSize', 'fromUtc', 'toUtc',
+          'totalTicks', 'chunkCount', 'chunkIndex', 'instrumentSpec', 'dataQuality',
+          'updatedBy', 'updatedAt'
+        ]);
+      allow delete: if isValidSymbol(symbol) && isAdmin();
+
+      // Master Gate on /market_archives/{symbol} for tick chunks
+      match /chunks/{chunkId} {
+        allow get: if isValidSymbol(symbol) && isValidId(chunkId) && (
+          isAdmin()
+          || (isVerifiedUser() && resource.data.published == true
+              && get(/databases/$(database)/documents/market_archives/$(symbol)).data.published == true)
+        );
+        allow list: if isAdmin() || (isVerifiedUser() && resource.data.published == true);
+        allow create: if isValidSymbol(symbol) && isValidId(chunkId)
+          && isAdmin()
+          && isValidMarketArchiveChunk(incoming(), symbol, chunkId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/market_archives/$(symbol));
+        allow update: if isValidSymbol(symbol) && isValidId(chunkId)
+          && isAdmin()
+          && isValidMarketArchiveChunk(incoming(), symbol, chunkId)
+          && incoming().symbol == existing().symbol
+          && incoming().chunkId == existing().chunkId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'published', 'source', 'fromUtc', 'toUtc', 'count', 't', 'b', 'a', 'v', 'updatedBy', 'updatedAt'
+          ]);
+        allow delete: if isValidSymbol(symbol) && isValidId(chunkId) && isAdmin();
+      }
+    }
+
+    // Admin-Only Roadmap & Governance State
+    match /admin_config/{docId} {
+      allow get: if isValidId(docId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(docId)
+        && isAdmin()
+        && isValidAdminRoadmapState(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(docId)
+        && isAdmin()
+        && isValidAdminRoadmapState(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['items', 'updatedBy', 'updatedAt']);
+      allow delete: if isValidId(docId) && isAdmin();
+    }
+
+    // Admin-Only Supervisor Logs
+    match /supervisor_logs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(logId)
+        && isAdmin()
+        && isValidSupervisorLog(incoming(), logId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(logId)
+        && isAdmin()
+        && isValidSupervisorLog(incoming(), logId)
+        && incoming().id == existing().id
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'packageId', 'model', 'verdict', 'promptTokens', 'completionTokens',
+          'estimatedCostUsd', 'latencyMs', 'status', 'error', 'updatedAt'
+        ]);
+      allow delete: if isValidId(logId) && isAdmin();
+    }
+  }
+}

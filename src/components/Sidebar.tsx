@@ -11,12 +11,14 @@ import {
   X,
 } from 'lucide-react';
 import { AppSection } from '../types/quant';
+import { isAdminSection } from '../engine/accessControl';
 
 interface SidebarProps {
   activeSection: AppSection;
   onSelectSection: (section: AppSection) => void;
   mobileOpen: boolean;
   onCloseMobile: () => void;
+  isAdmin?: boolean;
 }
 
 const NAV_ITEMS: { id: AppSection; label: string; index: string; icon: React.ComponentType<{ className?: string }> }[] = [
@@ -26,8 +28,9 @@ const NAV_ITEMS: { id: AppSection; label: string; index: string; icon: React.Com
   { id: 'market-data', label: 'Market Data Centre', index: '04', icon: Database },
   { id: 'optimisation', label: 'Optimisation Lab', index: '05', icon: SlidersHorizontal },
   { id: 'analytics', label: 'Analytics', index: '06', icon: BarChart3 },
-  { id: 'supervisor', label: 'Supervisor', index: '07', icon: ShieldCheck },
-  { id: 'roadmap', label: 'Roadmap & Stack', index: '08', icon: Map },
+  { id: 'admin-archive', label: 'Archive Vault', index: '07', icon: Database },
+  { id: 'supervisor', label: 'Supervisor', index: '08', icon: ShieldCheck },
+  { id: 'roadmap', label: 'Roadmap & Stack', index: '09', icon: Map },
 ];
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -35,7 +38,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onSelectSection,
   mobileOpen,
   onCloseMobile,
+  isAdmin = false,
 }) => {
+  const visibleItems = NAV_ITEMS.filter((item) => isAdmin || !isAdminSection(item.id));
   const navContent = (
     <div className="flex h-full flex-col bg-[#0E131D] border-r border-slate-800 w-64 select-none">
       <div className="flex items-center justify-between h-14 px-5 border-b border-slate-800 shrink-0">
@@ -61,7 +66,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       </div>
 
       <nav aria-label="Primary sections" className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
-        {NAV_ITEMS.map((item) => {
+        {visibleItems.map((item) => {
           const Icon = item.icon;
           const active = activeSection === item.id;
           return (

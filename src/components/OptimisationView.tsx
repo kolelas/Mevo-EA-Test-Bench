@@ -65,6 +65,11 @@ interface OptimisationViewProps {
   config: BacktestConfig;
   savedSummary?: OptimisationSearchSummary | null;
   autoRunTrigger?: number;
+  onEnsureTicksForRange?: (
+    symbol: string,
+    dateFrom: string,
+    dateTo: string
+  ) => Promise<TickRecord[]>;
   onOptimisationComplete?: (summary: OptimisationSearchSummary) => void;
   onUpdateConfig: (partial: Partial<BacktestConfig>) => void;
   onApplyParamsToWorkspace: (
@@ -89,6 +94,7 @@ export const OptimisationView: React.FC<OptimisationViewProps> = ({
   config,
   savedSummary = null,
   autoRunTrigger = 0,
+  onEnsureTicksForRange,
   onOptimisationComplete,
   onUpdateConfig,
   onApplyParamsToWorkspace,
@@ -329,9 +335,16 @@ export const OptimisationView: React.FC<OptimisationViewProps> = ({
 
     const optAxesForSearch = axesConfigToOptimisationAxes(workingAxes);
     const ds = datasets.find((d) => d.symbol === optSymbol) || datasets[0];
-    const ticks =
-      customTicksMap[ds.symbol] ||
-      generateHistoricalTicks(ds, optDateFrom, optDateTo);
+    let ticks = customTicksMap[ds.symbol];
+    if (onEnsureTicksForRange) {
+      const hydrated = await onEnsureTicksForRange(ds.symbol, optDateFrom, optDateTo).catch(
+        () => [] as TickRecord[]
+      );
+      if (hydrated.length > 0) ticks = hydrated;
+    }
+    if (!ticks || ticks.length === 0) {
+      ticks = generateHistoricalTicks(ds, optDateFrom, optDateTo);
+    }
 
     const controller = new AbortController();
     abortRef.current = controller;

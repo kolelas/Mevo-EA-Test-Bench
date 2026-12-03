@@ -18,6 +18,11 @@ import type {
   IntegrationSystemStatus,
 } from '../engine/providerContracts';
 import type { Mt5PairingStatus } from '../engine/mt5BridgeContract';
+import {
+  getFreshIdToken,
+  loadAdminRoadmapChecklist,
+  saveAdminRoadmapChecklist,
+} from '../firebase';
 
 interface IntegrationsWithPairing extends IntegrationSystemStatus {
   mt5Pairing?: Mt5PairingStatus;
@@ -30,7 +35,11 @@ interface ProbeOutcome {
   message: string;
 }
 
-export const RoadmapView: React.FC = () => {
+interface RoadmapViewProps {
+  adminUid?: string;
+}
+
+export const RoadmapView: React.FC<RoadmapViewProps> = ({ adminUid }) => {
   const [mvpItems, setMvpItems] = useState<MvpRequirement[]>(INITIAL_MVP_CHECKLIST);
   const [integrations, setIntegrations] = useState<IntegrationsWithPairing | null>(null);
   const [loadingStatus, setLoadingStatus] = useState(false);
@@ -55,14 +64,27 @@ export const RoadmapView: React.FC = () => {
 
   useEffect(() => {
     void refreshIntegrations();
-    fetch('/api/roadmap/checklist')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data: { items?: MvpRequirement[] | null } | null) => {
+    (async () => {
+      try {
+        const cloudItems = await loadAdminRoadmapChecklist().catch(() => null);
+        if (cloudItems && cloudItems.length > 0) {
+          setMvpItems(cloudItems);
+          return;
+        }
+        const idToken = await getFreshIdToken();
+        if (!idToken) return;
+        const resp = await fetch('/api/roadmap/checklist', {
+          headers: { Authorization: `Bearer ${idToken}` },
+        });
+        if (!resp.ok) return;
+        const data = (await resp.json()) as { items?: MvpRequirement[] | null };
         if (data?.items && Array.isArray(data.items) && data.items.length > 0) {
           setMvpItems(data.items);
         }
-      })
-      .catch(() => {});
+      } catch {
+        // Non-fatal initial checklist hydration
+      }
+    })();
   }, [refreshIntegrations]);
 
   const toggleMvp = (id: string) => {
@@ -71,20 +93,34 @@ export const RoadmapView: React.FC = () => {
       const updated = prev.map((item) =>
         item.id === id ? { ...item, done: !item.done } : item
       );
-      void fetch('/api/roadmap/checklist', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ items: updated }),
-      })
-        .then(async (resp) => {
-          if (!resp.ok) {
-            const payload = (await resp.json().catch(() => ({}))) as { error?: string };
-            setChecklistSaveError(payload.error || `Failed to persist checklist (HTTP ${resp.status}).`);
+      void (async () => {
+        try {
+          if (adminUid) {
+            await saveAdminRoadmapChecklist(adminUid, updated);
           }
-        })
-        .catch(() => {
-          setChecklistSaveError('Failed to persist checklist due to network or server error.');
-        });
+          const idToken = await getFreshIdToken();
+          if (idToken) {
+            const resp = await fetch('/api/roadmap/checklist', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${idToken}`,
+              },
+              body: JSON.stringify({ items: updated }),
+            });
+            if (!resp.ok && !adminUid) {
+              const payload = (await resp.json().catch(() => ({}))) as { error?: string };
+              setChecklistSaveError(payload.error || `Failed to persist checklist (HTTP ${resp.status}).`);
+            }
+          }
+        } catch (err) {
+          setChecklistSaveError(
+            err instanceof Error
+              ? err.message
+              : 'Failed to persist checklist due to network or server error.'
+          );
+        }
+      })();
       return updated;
     });
   };

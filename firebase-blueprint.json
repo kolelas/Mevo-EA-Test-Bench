@@ -1,0 +1,483 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user account profile isolating email PII and platform role.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "admin"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "displayName", "role", "createdAt", "updatedAt"]
+    },
+    "UserStrategy": {
+      "title": "UserStrategy",
+      "description": "User-owned Pine Script or MQL5 strategy definition stored in private workspace.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "engine": {
+          "type": "string",
+          "enum": ["pine", "mt5"]
+        },
+        "version": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "code": {
+          "type": "string",
+          "maxLength": 120000
+        },
+        "params": {
+          "type": "array"
+        },
+        "compiledValid": {
+          "type": "boolean"
+        },
+        "diagnostics": {
+          "type": "array"
+        },
+        "usesDll": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "id",
+        "name",
+        "engine",
+        "version",
+        "description",
+        "code",
+        "params",
+        "compiledValid",
+        "diagnostics",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserBacktest": {
+      "title": "UserBacktest",
+      "description": "User-owned backtest execution record with summary metrics and bounded equity trace.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "strategyId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "strategyName": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "symbol": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9_\\-]+$"
+        },
+        "timeframe": {
+          "type": "string",
+          "enum": ["M1", "M5", "M15", "M30", "H1", "H4", "D1"]
+        },
+        "executionStatus": {
+          "type": "string",
+          "enum": ["executed", "not_performed", "failed"]
+        },
+        "resultPayload": {
+          "type": "object"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "id",
+        "strategyId",
+        "strategyName",
+        "symbol",
+        "timeframe",
+        "executionStatus",
+        "resultPayload",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserOptimisation": {
+      "title": "UserOptimisation",
+      "description": "User-owned parameter optimisation summary scoped per strategy.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "strategyId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "evaluatedCount": {
+          "type": "number"
+        },
+        "summaryPayload": {
+          "type": "object"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "strategyId",
+        "evaluatedCount",
+        "summaryPayload",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MarketArchive": {
+      "title": "MarketArchive",
+      "description": "Admin-curated shared historical market tick archive manifest readable by authenticated traders.",
+      "type": "object",
+      "properties": {
+        "symbol": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9_\\-]+$"
+        },
+        "provider": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "archiveSource": {
+          "type": "string",
+          "enum": ["dukascopy", "binance_vision", "csv_bulk", "mt5_export"]
+        },
+        "provenanceType": {
+          "type": "string",
+          "enum": ["downloaded", "uploaded"]
+        },
+        "assetClass": {
+          "type": "string",
+          "enum": ["Forex", "Commodities", "Crypto", "Indices", "Equities"]
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "published": {
+          "type": "boolean"
+        },
+        "avgSpreadPips": {
+          "type": "number"
+        },
+        "pipSize": {
+          "type": "number"
+        },
+        "contractSize": {
+          "type": "number"
+        },
+        "fromUtc": {
+          "type": "number"
+        },
+        "toUtc": {
+          "type": "number"
+        },
+        "totalTicks": {
+          "type": "number"
+        },
+        "chunkCount": {
+          "type": "number"
+        },
+        "chunkIndex": {
+          "type": "array"
+        },
+        "instrumentSpec": {
+          "type": "object"
+        },
+        "dataQuality": {
+          "type": "object"
+        },
+        "updatedBy": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "symbol",
+        "provider",
+        "archiveSource",
+        "provenanceType",
+        "assetClass",
+        "description",
+        "published",
+        "avgSpreadPips",
+        "pipSize",
+        "contractSize",
+        "fromUtc",
+        "toUtc",
+        "totalTicks",
+        "chunkCount",
+        "chunkIndex",
+        "instrumentSpec",
+        "updatedBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MarketArchiveChunk": {
+      "title": "MarketArchiveChunk",
+      "description": "Time-partitioned columnar tick slice (<=6000 ticks per doc) enabling multi-year tick archives within Firestore limits.",
+      "type": "object",
+      "properties": {
+        "symbol": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9_\\-]+$"
+        },
+        "chunkId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "published": {
+          "type": "boolean"
+        },
+        "source": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "fromUtc": {
+          "type": "number"
+        },
+        "toUtc": {
+          "type": "number"
+        },
+        "count": {
+          "type": "number"
+        },
+        "t": {
+          "type": "array"
+        },
+        "b": {
+          "type": "array"
+        },
+        "a": {
+          "type": "array"
+        },
+        "v": {
+          "type": "array"
+        },
+        "updatedBy": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "symbol",
+        "chunkId",
+        "published",
+        "source",
+        "fromUtc",
+        "toUtc",
+        "count",
+        "t",
+        "b",
+        "a",
+        "v",
+        "updatedBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminRoadmapState": {
+      "title": "AdminRoadmapState",
+      "description": "Admin-only roadmap checklist state.",
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array"
+        },
+        "updatedBy": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["items", "updatedBy", "createdAt", "updatedAt"]
+    },
+    "AdminSupervisorLog": {
+      "title": "AdminSupervisorLog",
+      "description": "Admin-only supervisor review audit log entry.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "packageId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "model": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "verdict": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "status": {
+          "type": "string",
+          "enum": ["ok", "error"]
+        },
+        "createdBy": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "packageId", "model", "status", "createdBy", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User profile containing PII (email) and role, strictly isolated to owner and admin."
+    },
+    "/users/{userId}/strategies/{strategyId}": {
+      "schema": { "$ref": "#/entities/UserStrategy" },
+      "description": "User-scoped EA / Pine Script definitions."
+    },
+    "/users/{userId}/backtests/{backtestId}": {
+      "schema": { "$ref": "#/entities/UserBacktest" },
+      "description": "User-scoped backtest execution records."
+    },
+    "/users/{userId}/optimisations/{strategyId}": {
+      "schema": { "$ref": "#/entities/UserOptimisation" },
+      "description": "User-scoped parameter optimisation summaries."
+    },
+    "/market_archives/{symbol}": {
+      "schema": { "$ref": "#/entities/MarketArchive" },
+      "description": "Shared multi-year historical market tick archive metadata; readable by verified users, writable only by admin."
+    },
+    "/market_archives/{symbol}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/MarketArchiveChunk" },
+      "description": "Partitioned columnar tick slices (<=6000 ticks/doc) readable by verified users when published, writable only by admin."
+    },
+    "/admin_config/{docId}": {
+      "schema": { "$ref": "#/entities/AdminRoadmapState" },
+      "description": "Admin-only roadmap and governance settings; inaccessible to standard users."
+    },
+    "/supervisor_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AdminSupervisorLog" },
+      "description": "Admin-only AI supervisor review logs; inaccessible to standard users."
+    }
+  }
+}

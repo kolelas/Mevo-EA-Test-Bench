@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, CheckCircle2, Download, RefreshCw, Trash2, Upload } from 'lucide-react';
-import { DatasetInfo, TickRecord } from '../types/quant';
+import { AlertTriangle, CheckCircle2, CloudDownload, Download, RefreshCw, Trash2, Upload } from 'lucide-react';
+import { DatasetInfo, MarketArchiveSummary, TickRecord } from '../types/quant';
 import { parseCsvTicks, TickValidationSummary } from '../engine/marketData';
 import type { IntegrationSystemStatus } from '../engine/providerContracts';
 
@@ -8,8 +8,16 @@ interface MarketDataViewProps {
   datasets: DatasetInfo[];
   selectedSymbol: string;
   activeTicks: TickRecord[];
+  activeDateFrom?: string;
+  activeDateTo?: string;
+  archiveSummaries?: Record<string, MarketArchiveSummary>;
   onSelectSymbol: (symbol: string) => void;
   onSyncLiveMarket: (symbol: string) => Promise<{ ok: boolean; message: string }>;
+  onHydrateArchiveWindow?: (
+    symbol: string,
+    dateFrom: string,
+    dateTo: string
+  ) => Promise<{ ok: boolean; message: string }>;
   onLoadCustomTicks: (symbol: string, summary: TickValidationSummary, provider: string) => void;
   onDeleteDatasetOverride?: (symbol: string) => void;
 }
@@ -30,16 +38,28 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
   datasets,
   selectedSymbol,
   activeTicks,
+  activeDateFrom = '2025-01-01',
+  activeDateTo = '2025-01-14',
+  archiveSummaries = {},
   onSelectSymbol,
   onSyncLiveMarket,
+  onHydrateArchiveWindow,
   onLoadCustomTicks,
   onDeleteDatasetOverride,
 }) => {
   const [syncing, setSyncing] = useState(false);
+  const [hydratingArchive, setHydratingArchive] = useState(false);
+  const [windowFrom, setWindowFrom] = useState(activeDateFrom);
+  const [windowTo, setWindowTo] = useState(activeDateTo);
   const [customUploadSymbol, setCustomUploadSymbol] = useState('');
   const [statusMessage, setStatusMessage] = useState<{ text: string; ok: boolean } | null>(null);
   const [integrations, setIntegrations] = useState<IntegrationSystemStatus | null>(null);
   const csvInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    setWindowFrom(activeDateFrom);
+    setWindowTo(activeDateTo);
+  }, [activeDateFrom, activeDateTo]);
 
   useEffect(() => {
     fetch('/api/integrations/status')
@@ -52,6 +72,7 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
 
   const selectedDataset =
     datasets.find((d) => d.symbol === selectedSymbol) || datasets[0];
+  const selectedArchive = archiveSummaries[selectedSymbol];
   const decimals = selectedDataset.pipSize < 0.001 ? 5 : 2;
   const totalArchiveTicks = datasets.reduce((sum, d) => sum + d.tickCount, 0);
 
@@ -61,6 +82,15 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
     const res = await onSyncLiveMarket(selectedSymbol);
     setStatusMessage({ text: res.message, ok: res.ok });
     setSyncing(false);
+  };
+
+  const handleHydrateWindow = async () => {
+    if (!onHydrateArchiveWindow) return;
+    setHydratingArchive(true);
+    setStatusMessage(null);
+    const res = await onHydrateArchiveWindow(selectedSymbol, windowFrom, windowTo);
+    setStatusMessage({ text: res.message, ok: res.ok });
+    setHydratingArchive(false);
   };
 
   const handleCsvUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -262,14 +292,17 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
             <tbody className="divide-y divide-slate-200">
               {datasets.map((ds) => {
                 const isSelected = ds.symbol === selectedSymbol;
-                const provenanceBadge =
-                  ds.provenanceType === 'uploaded'
+                const sharedArchive = archiveSummaries[ds.symbol];
+                const provenanceBadge = sharedArchive
+                  ? 'bg-cyan-50 text-cyan-800 border-cyan-300'
+                  : ds.provenanceType === 'uploaded'
                     ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
                     : ds.provenanceType === 'downloaded'
                       ? 'bg-sky-50 text-sky-800 border-sky-200'
                       : 'bg-amber-50 text-amber-800 border-amber-200';
-                const provenanceText =
-                  ds.provenanceType === 'uploaded'
+                const provenanceText = sharedArchive
+                  ? `Shared Archive (${sharedArchive.chunkCount} chunks)`
+                  : ds.provenanceType === 'uploaded'
                     ? 'Uploaded CSV'
                     : ds.provenanceType === 'downloaded'
                       ? 'OHLC-Derived Spot'
@@ -353,6 +386,51 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
           </table>
         </div>
       </section>
+
+      {selectedArchive && onHydrateArchiveWindow && (
+        <section className="card-white-bento rounded-2xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-3 text-xs border border-cyan-200">
+          <div className="space-y-0.5">
+            <div className="font-bold text-slate-900 flex items-center gap-1.5">
+              <CloudDownload className="w-4 h-4 text-cyan-700" />
+              <span>
+                Shared Multi-Year Tick Archive Ready — {selectedArchive.symbol} (
+                {selectedArchive.totalTicks.toLocaleString()} ticks ·{' '}
+                {new Date(selectedArchive.fromUtc).toISOString().slice(0, 10)} →{' '}
+                {new Date(selectedArchive.toUtc).toISOString().slice(0, 10)})
+              </span>
+            </div>
+            <p className="text-slate-600">
+              Stream only the historical date range needed into your active backtest memory.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <input
+              type="date"
+              aria-label="Archive window start date"
+              value={windowFrom}
+              onChange={(e) => setWindowFrom(e.target.value)}
+              className="bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 font-mono text-slate-800"
+            />
+            <span className="text-slate-400">→</span>
+            <input
+              type="date"
+              aria-label="Archive window end date"
+              value={windowTo}
+              onChange={(e) => setWindowTo(e.target.value)}
+              className="bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 font-mono text-slate-800"
+            />
+            <button
+              type="button"
+              onClick={() => void handleHydrateWindow()}
+              disabled={hydratingArchive}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full font-semibold text-white bg-[#0F233C] hover:bg-[#17365B] disabled:opacity-50 cursor-pointer"
+            >
+              <CloudDownload className="w-3.5 h-3.5 text-cyan-300" />
+              <span>{hydratingArchive ? 'Streaming...' : 'Load Date Window'}</span>
+            </button>
+          </div>
+        </section>
+      )}
 
       {selectedDataset.missingPeriods && selectedDataset.missingPeriods.length > 0 && (
         <section className="bg-amber-50 border border-amber-200 rounded-2xl p-4 space-y-2 text-xs">
