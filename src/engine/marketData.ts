@@ -9,6 +9,7 @@ import {
   TickRecord,
   Timeframe,
 } from '../types/quant';
+import { computeTicksSha256 } from './contentHash';
 
 export function inferTickQuoteProvenance(
   flags?: string,
@@ -61,22 +62,9 @@ function hashString(str: string): number {
 }
 
 export function computeTicksFingerprint(
-  ticks: Pick<TickRecord, 'timestampUtc' | 'symbol' | 'bid' | 'ask' | 'volume'>[]
+  ticks: Pick<TickRecord, 'timestampUtc' | 'symbol' | 'bid' | 'ask' | 'volume' | 'last' | 'flags' | 'quoteProvenance'>[]
 ): string {
-  let h1 = 2166136261;
-  let h2 = 0x811c9dc5 ^ ticks.length;
-  for (let i = 0; i < ticks.length; i++) {
-    const t = ticks[i];
-    const sample = `${t.symbol}|${t.timestampUtc}|${t.bid}|${t.ask}|${t.volume}`;
-    for (let j = 0; j < sample.length; j++) {
-      const c = sample.charCodeAt(j);
-      h1 ^= c;
-      h1 = Math.imul(h1, 16777619);
-      h2 ^= c + i;
-      h2 = Math.imul(h2, 16777619);
-    }
-  }
-  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+  return computeTicksSha256(ticks);
 }
 
 export interface TickValidationSummary {

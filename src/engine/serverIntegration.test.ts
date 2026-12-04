@@ -86,7 +86,7 @@ test('HTTP API: /api/data/parse-csv enforces validation, rejects non-string/over
   assert.equal(summary.recordsRejected, 2);
   assert.equal(summary.rejectionReasons.invalidTimestamp, 1);
   assert.equal(summary.rejectionReasons.crossedSpread, 1);
-  assert.match(summary.fingerprint, /^[0-9a-f]{16}$/);
+  assert.match(summary.fingerprint, /^[0-9a-f]{64}$/);
 
   const badTypeResp = await fetch(`${baseUrl}/api/data/parse-csv`, {
     method: 'POST',

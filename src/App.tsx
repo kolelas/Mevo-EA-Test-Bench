@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   AppSection,
@@ -14,7 +14,12 @@ import {
   UserDatasetCloudManifest,
 } from './types/quant';
 import { PRESET_DATASETS, PRESET_STRATEGIES } from './engine/presets';
-import { buildDataQualitySummary, generateHistoricalTicks, TickValidationSummary } from './engine/marketData';
+import {
+  buildDataQualitySummary,
+  computeTicksFingerprint,
+  generateHistoricalTicks,
+  TickValidationSummary,
+} from './engine/marketData';
 import { runBacktest } from './engine/backtestEngine';
 import { sanitizeParamsToStrategy } from './engine/genericOptimiser';
 import {
@@ -69,15 +74,34 @@ import {
 } from './utils/userDatasetStore';
 import { TopHeader, ShellTheme } from './components/TopHeader';
 import { AuthGate } from './components/AuthGate';
-import { AdminArchiveView } from './components/AdminArchiveView';
-import { DashboardView } from './components/DashboardView';
-import { StrategyLabView } from './components/StrategyLabView';
-import { WorkspaceView } from './components/WorkspaceView';
-import { MarketDataView } from './components/MarketDataView';
-import { OptimisationView } from './components/OptimisationView';
-import { AnalyticsView } from './components/AnalyticsView';
-import { SupervisorView } from './components/SupervisorView';
-import { RoadmapView } from './components/RoadmapView';
+
+const AdminArchiveView = lazy(() =>
+  import('./components/AdminArchiveView').then((m) => ({ default: m.AdminArchiveView }))
+);
+const DashboardView = lazy(() =>
+  import('./components/DashboardView').then((m) => ({ default: m.DashboardView }))
+);
+const StrategyLabView = lazy(() =>
+  import('./components/StrategyLabView').then((m) => ({ default: m.StrategyLabView }))
+);
+const WorkspaceView = lazy(() =>
+  import('./components/WorkspaceView').then((m) => ({ default: m.WorkspaceView }))
+);
+const MarketDataView = lazy(() =>
+  import('./components/MarketDataView').then((m) => ({ default: m.MarketDataView }))
+);
+const OptimisationView = lazy(() =>
+  import('./components/OptimisationView').then((m) => ({ default: m.OptimisationView }))
+);
+const AnalyticsView = lazy(() =>
+  import('./components/AnalyticsView').then((m) => ({ default: m.AnalyticsView }))
+);
+const SupervisorView = lazy(() =>
+  import('./components/SupervisorView').then((m) => ({ default: m.SupervisorView }))
+);
+const RoadmapView = lazy(() =>
+  import('./components/RoadmapView').then((m) => ({ default: m.RoadmapView }))
+);
 
 function archiveSummaryToDatasetInfo(arc: MarketArchiveSummary): DatasetInfo {
   const dateFrom = arc.fromUtc ? new Date(arc.fromUtc).toISOString().slice(0, 10) : '2025-01-01';
@@ -803,7 +827,8 @@ export default function App() {
           const localEntry = entryMap[sym];
           const localMatchesCloud = Boolean(
             localEntry &&
-              localEntry.dataset.dataQualityReport?.fingerprint === rec.manifest.fingerprint &&
+              (localEntry.dataset.cloudFingerprint === rec.manifest.fingerprint ||
+                localEntry.dataset.dataQualityReport?.fingerprint === rec.manifest.fingerprint) &&
               localEntry.ticks.length === rec.manifest.totalTicks
           );
           if (localMatchesCloud && localEntry) {
@@ -1306,7 +1331,7 @@ export default function App() {
                       duplicate: data.validation.duplicatesRemoved ?? 0,
                     },
                     validationWarnings: data.validation.validationWarnings || [],
-                    fingerprint: data.validation.fingerprint || 'LIVE',
+                    fingerprint: data.validation.fingerprint || computeTicksFingerprint(ticksArr),
                     validatedAtUtc: data.validation.validatedAtUtc || new Date().toISOString(),
                   }
                 : undefined,
@@ -1355,7 +1380,13 @@ export default function App() {
           const finalDs: DatasetInfo = {
             ...updatedDataset,
             storageScope: resolvedScope,
-            ...(cloudRes.manifest ? { cloudChunkCount: cloudRes.manifest.chunkCount } : {}),
+            ...(cloudRes.manifest
+              ? {
+                  cloudChunkCount: cloudRes.manifest.chunkCount,
+                  cloudSyncedAt: cloudRes.manifest.dataset.cloudSyncedAt,
+                  cloudFingerprint: cloudRes.manifest.fingerprint,
+                }
+              : {}),
           };
           const entry: UserDatasetEntry = {
             symbol,
@@ -1642,6 +1673,7 @@ export default function App() {
             ? {
                 cloudChunkCount: cloudRes.manifest.chunkCount,
                 cloudSyncedAt: cloudRes.manifest.dataset.cloudSyncedAt,
+                cloudFingerprint: cloudRes.manifest.fingerprint,
               }
             : {}),
         };
@@ -1874,6 +1906,13 @@ export default function App() {
         )}
 
         <main className="flex-1 overflow-y-auto">
+          <Suspense
+            fallback={
+              <div className="p-8 text-center text-xs font-mono opacity-70">
+                Loading workspace module...
+              </div>
+            }
+          >
           {activeSection === 'dashboard' && (
             <DashboardView
               recentResults={recentResults}
@@ -2110,6 +2149,7 @@ export default function App() {
           {activeSection === 'roadmap' && isAdmin && (
             <RoadmapView adminUid={firebaseUser.uid} />
           )}
+          </Suspense>
         </main>
       </div>
     </div>

@@ -4,65 +4,55 @@
 **Independent Supervisor:** ChatGPT (Mode A: Manual Review Package / Mode B: OpenAI API Adapter)  
 **Quantitative Authority:** Agent 6 — Quantitative Researcher  
 **Runtime Environment:** Hosted Cloud Web Container (Linux) + Firebase Auth & Cloud Firestore (`hardy-handbook-tmn89`)  
-**Last Updated:** 2026-12-03 (Batch 7 — Authoritative Private Cloud Datasets, IndexedDB Hardening, CI Emulator Suite & Navigation Continuity)  
+**Last Updated:** 2026-12-04 (Batch 8 — Final Data Integrity, SHA-256 Fingerprints, Cloud Data-Layer Emulator Suite & CI/Bundle Maintenance)  
 
 ---
 
-## A. VERIFIED WORKING NOW (HOSTED CLOUD & LOCAL EMULATOR)
+## A. VERIFIED WORKING NOW (LOCAL UNIT/INTEGRATION & FIRESTORE EMULATOR)
 
-These capabilities are verified by deterministic TypeScript unit/integration tests (`npm test`) and real Firestore Emulator rule verification (`npm run test:emulator`):
+These capabilities are verified by deterministic TypeScript unit/integration tests (`npm test`), real Firebase Firestore Emulator tests (`npm run test:emulator`), and production Vite compilation (`npm run build`):
 
-1. **Firebase Auth, Workspace Isolation & Security Rules (`firestore.rules`, `src/firebase.ts`, `firestore.emulator.test.ts`)**
-   - Real `firestore.rules` deployed to database `ai-studio-mevoquantlab-df76e57b-e622-4745-8014-b40e6f078851`, linted cleanly (`npx eslint firestore.rules`), and tested against the real Firebase Firestore Emulator (`@firebase/rules-unit-testing@^6.0.0`, **9/9 integration tests passed**).
-   - Verified enforcement: unauthenticated access denied; unverified emails and spoofed admin claims (`email_verified: false`) rejected; self-assigned admin role escalation and client timestamp forgery blocked; Master-Gated private workspaces (`/users/{uid}/strategies`, `/users/{uid}/projects`, `/users/{uid}/backtests`, `/users/{uid}/optimisations`) strictly isolated per owner; private user datasets (`/users/{uid}/datasets/{symbol}` + `/chunks/{chunkId}`) strictly owner-isolated with **verified admin access explicitly denied**; ordinary traders can read only `published == true` archives and are blocked from draft archives, `admin_config`, `supervisor_logs`, and all archive mutations.
-   - Index-free workspace queries (`where('ownerId', '==', uid)` + deterministic in-memory descending sort) prevent silent missing-composite-index failures.
-   - Authoritative personal dataset persistence in private Cloud Firestore (`/users/{uid}/datasets/{symbol}` + `/chunks/{chunkId}`) with daily columnar chunking, checkpointed resume (`uploadComplete`), cross-device auto-restoration on sign-in, safe full chunk + manifest deletion, and hardened IndexedDB local caching (`tx.oncomplete` strict resolution, `tx.onabort` / `QuotaExceededError` / corrupt record detection).
-   - Workspace project configuration (`UserProjectConfigRecord` at `users/{uid}/projects/default`), backtest/strategy/optimisation histories, duplicate-free `?section=...` browser Back/Forward continuity (`syncBrowserSectionHistory` + `popstate` + `replaceState` admin redirect gating), and post-auth `testFirestoreConnection()` health checks restore automatically on sign-in and surface non-silent `storageNotice` alerts on failure.
-   - `AuthGate` surfaces exact `window.location.hostname` troubleshooting instructions for `auth/unauthorized-domain` and provides a direct sign-out/account-switch escape button when an unverified Google account is active.
+1. **Private Cloud Dataset Integrity & Real Data-Layer Emulator Coverage (`src/firebase.ts`, `src/engine/contentHash.ts`, `src/firebase.emulator.test.ts`)**
+   - **Stale Optional Chunk Field Removal:** `saveUserCloudDataset()` (and `saveAdminMarketArchiveBatch()`) explicitly pass `deleteField()` for omitted optional fields (`l`, `quoteProvenance`) during `batch.update()`, preventing old last-price arrays from lingering when a chunk with trade-derived `l` prices is replaced by a Bid/Ask-only dataset.
+   - **Replacement Manifest State & Safe Resume:** Before modifying chunks for a new upload or replacing an existing completed dataset, `saveUserCloudDataset()` transitions the manifest to `uploadComplete: false` with the new SHA-256 fingerprint and `plannedChunks` count, checkpoints progress honestly on interruptions, and flips `uploadComplete: true` only after every planned chunk is verified and committed.
+   - **Non-Silent Chunk Discovery & Post-Commit Stale Cleanup:** Existing chunk enumeration (`getDocs` on `/users/{uid}/datasets/{symbol}/chunks`) no longer swallows failures into `null`. Discovery errors abort immediately before any manifest or chunk mutations and return an explicit error while keeping existing cloud data intact; orphaned stale chunks are removed only after replacement chunks commit and verify.
+   - **Deterministic SHA-256 Content Fingerprints:** `computeTicksFingerprint()` and `computeCloudChunksSha256()` compute synchronous FIPS 180-4 SHA-256 digests (`64`-hex chars) across normalized tick content rather than symbol/count/endpoints, verified in `src/engine/contentHash.test.ts` to distinguish datasets with identical symbols, counts, and endpoints when internal prices or volumes differ.
+   - **Real Data-Layer Emulator Integration Tests (`src/firebase.emulator.test.ts`):** Invokes the actual production `saveUserCloudDataset()`, `loadUserCloudDatasets()`, `fetchUserCloudDatasetTicksWindow()`, and `deleteUserCloudDataset()` implementations directly against the Firebase Firestore Emulator (`7/7` tests passed), covering multi-chunk batch uploads, exact tick reconstruction, batch interruption & resume, replacement transition & recovery, discovery-failure preservation, stale chunk cleanup, `l` field deletion regression, full manifest + chunk deletion, and cross-user + admin privacy denial.
 
-2. **Historical Market Data Provenance, Archive Management & Export Workflows (`src/engine/marketData.ts`, `src/engine/archiveManagement.ts`, `src/components/AdminArchiveView.tsx`, `src/components/MarketDataView.tsx`)**
-   - Strict `TickQuoteProvenance` preserved from ingestion through Firestore columnar chunking, retrieval, UI badges, and CSV/JSON exports (`quote_provenance` / `quoteProvenance`):
-     - `authentic_bid_ask` — Authentic L1 Bid/Ask broker CSVs & Dukascopy `.bi5` archives.
-     - `executed_trade_estimated_spread` — Binance Vision `aggTrades` (preserves optional `last` prices `l` and warns explicitly that Bid/Ask quotes carry an estimated spread).
-     - `ohlc_derived_estimated` — Binance Spot live OHLC-synthesized ticks (never mislabeled as authentic broker quotes).
-     - `synthetic_simulator` — Built-in sandbox presets (`presets.ts`).
-   - Explicit warning surfaced whenever an uploaded CSV has `Ask == Bid` across all accepted ticks (zero-spread feed).
-   - Monotonic deduplication across chunks, `missingChunks` tracking in `fetchMarketArchiveTicksWindow`, `750 KB` byte-budgeted chunk splitting under Firestore's 1 MiB document ceiling, daily chunk-ID partitioning, `BATCH_SIZE = 10` writes with transient retry backoff, and per-batch manifest checkpointing.
-   - Server-side chunk validation enforced both on Express (`POST /api/admin/archive/validate-csv` and `POST /api/admin/archive/import-batch` via `validateArchiveChunkRecord`) and in `firestore.rules` (array lengths matching `count`, positive Bid, `Ask >= Bid`, `t[0] >= fromUtc`, `t[last] <= toUtc`, `t[last] >= t[0]`, valid `quoteProvenance`).
-   - `AdminArchiveView` provides search & asset/visibility/provenance filters, selectable bulk CSV provenance + surfaced server validation warnings, expandable per-archive Chunk & Coverage Gap inspection (`computeChunkCoverageGaps`), individual chunk deletion (`deleteAdminArchiveChunk`), and one-click importer extension pre-fill.
-   - `MarketDataView` provides dataset search & asset/provenance filters, explicit CSV validation warning notices, active-window Normalized Ticks CSV / OHLC Bars CSV / JSON exports, and direct **Backtest** / **Optimise** launch navigation.
+2. **Firebase Auth, Workspace Isolation & Security Rules (`firestore.rules`, `firestore.emulator.test.ts`)**
+   - `firestore.rules` linted cleanly (`npx eslint firestore.rules`, 0 errors) and verified against the Firebase Firestore Emulator (`9/9` security rule tests passed).
+   - Verified enforcement: unauthenticated access denied; unverified emails and spoofed admin claims (`email_verified: false`) rejected; self-assigned admin role escalation and client timestamp forgery blocked; Master-Gated private workspaces (`/users/{uid}/strategies`, `/users/{uid}/projects`, `/users/{uid}/backtests`, `/users/{uid}/optimisations`) strictly isolated per owner; private user datasets (`/users/{uid}/datasets/{symbol}` + `/chunks/{chunkId}`) strictly owner-isolated with **verified admin access explicitly denied**; ordinary traders read only `published == true` shared archives.
 
-3. **Deterministic Strategy Backtesting, Agent 6 Statistics, Monte Carlo & Walk-Forward (`src/engine/*`)**
-   - Pine Script v5 subset verification (`auditPineCompatibility()`), MQL5 EA input parsing (`mql5Parser.ts`), realistic FX/Metals/Crypto/Index contract & rollover/stop-out simulation, equal-spaced Sharpe/Sortino/CAGR-Calmar/HAC t-stats, CSCV PBO, Bailey & López de Prado DSR, causal expanding regimes, 7-mode Monte Carlo, chronological Walk-Forward + untouched holdout, MT5 HTML reconciled deal parsing, and SHA-256-bound Mode A Supervisor verification.
+3. **IndexedDB Local Cache, Bundle Splitting & CI Maintenance (`src/utils/userDatasetStore.ts`, `src/App.tsx`, `vite.config.ts`, `.github/workflows/ci.yml`)**
+   - Hardened per-`uid` IndexedDB cache (`tx.oncomplete`, `tx.onabort`, `QuotaExceededError`, corrupt record handling) tested with `fake-indexeddb` / mock transaction suites (`userDatasetStore.test.ts`).
+   - Lazy-loaded all 9 workspace sections (`React.lazy` + `Suspense`) in `src/App.tsx` and configured Rolldown `output.codeSplitting` vendor groups in `vite.config.ts`, reducing the initial entry chunk from `1,762.09 kB` to `180.85 kB` and bringing every emitted JS chunk below `500 kB` (`firebase-firestore` `495.80 kB`) without raising `chunkSizeWarningLimit`.
+   - Upgraded `.github/workflows/ci.yml` to maintained Node 24-compatible action majors (`actions/checkout@v7`, `actions/setup-node@v7`, `oven-sh/setup-bun@v2`, `actions/setup-java@v6`) running both `firestore.emulator.test.ts` and `src/firebase.emulator.test.ts` sequentially via `npm run test:emulator`.
 
-4. **Server Security & Payload Guards (`server.ts`)**
-   - Admin-gated Express archive endpoints verify Firebase Auth ID tokens (`verifyIdToken` for `blacquebeat@gmail.com` with `email_verified: true`) plus route-level rate limiting and `<= 5 MB` upload limits (`<= 3.5 MB` newline-safe client slicing for bulk CSV validation).
+4. **Quantitative Engines & Server Security (`src/engine/*`, `server.ts`, `src/engine/serverIntegration.test.ts`)**
+   - Verified deterministic Pine Script v5 subset (`ta.supertrend`, `ta.stoch`, `ta.dmi`, `ta.ema`, `ta.sma`, `ta.bb`, `ta.macd`), MQL5 parser, contract/rollover simulation, Agent 6 statistics, Monte Carlo, Walk-Forward, Mode A Supervisor SHA-256 package binding, and Express API RBAC / payload validation.
 
 ---
 
-## B. HOSTED CONFIGURATION REQUIREMENTS & HONEST LIMITATIONS
+## B. REMAINING RISKS & MANUAL HOSTED ACCEPTANCE REQUIREMENTS
 
-1. **Hosted Google Sign-In (`Authorized Domains`)**
-   - Client popup authentication (`signInWithPopup`) requires both `ais-dev-qfx4adije6kvwtdehvy4dg-560806435055.europe-west2.run.app` and `ais-pre-qfx4adije6kvwtdehvy4dg-560806435055.europe-west2.run.app` to be registered under **Firebase Console -> Authentication -> Settings -> Authorized domains**.
-   - Interactive Google OAuth consent cannot be automated in headless browser checks without an authenticated Google account session; live popup sign-in and cross-browser persistence in the hosted `.run.app` origins require interactive verification by the admin and an ordinary user.
-
-2. **Firebase Admin SDK / Service Account Scope & Storage Quota**
-   - Current backend endpoints use `firebase-admin/auth` solely for `verifyIdToken` verification, which operates against Firebase public JWKS certificates with `FIREBASE_PROJECT_ID` (`hardy-handbook-tmn89`) and does **not** require a private service-account JSON key file.
-   - If future background server jobs need `firebase-admin/firestore` direct database writes, a service-account credential (`GOOGLE_APPLICATION_CREDENTIALS`) with IAM `roles/datastore.user` will be required.
-   - Cloud storage capacity for `market_archive_chunks` depends on the Firebase project billing plan (Spark free tier enforces 1 GiB storage / 20k writes/day; Blaze pay-as-you-go removes Spark storage caps).
-
-3. **Prepared Disconnected External Integrations**
-   - **Windows MetaTrader 5 Local Agent (`GET /api/mt5/status`, `POST /api/mt5/execute`)**: Remains `not_performed` / `NOT CONNECTED` on Linux cloud until paired with an outbound Windows 10 agent (`mevo-mt5-agent.mjs` + `MT5_AGENT_PAIRING_SECRET`).
-   - **OpenAI Mode B (`OPENAI_API_KEY`) & Gemini Combination Director (`GEMINI_API_KEY`)**: Server-side optional features; Mode A supervision and Genetic/Grid/Monte Carlo sweeps operate without keys.
+1. **Hosted Firebase Authentication & Cross-Device Restoration (NOT YET TESTED LIVE):**
+   - Live hosted `signInWithPopup` Google authentication, Firebase Console **Authorized domains** enforcement, and interactive multi-browser / cross-device dataset restoration against the deployed Firebase project (`hardy-handbook-tmn89`, database `ai-studio-mevoquantlab-df76e57b-e622-4745-8014-b40e6f078851`) have **not** been tested interactively in this automated environment.
+   - **Required Manual Acceptance:** Register both hosted `.run.app` origins under Firebase Console -> Authentication -> Settings -> Authorized domains, then manually sign in as `blacquebeat@gmail.com` (admin) and a second verified non-admin Google account to verify live OAuth popup login, cross-device private dataset sync, and admin access isolation.
+2. **Firestore Quota & Local `.data/` Persistence Risks:**
+   - Spark free-tier limits (1 GiB storage / 20k daily writes) remain an operational ceiling for multi-year tick archives or frequent bulk user uploads until upgraded to Blaze.
+   - When unauthenticated/fallback routes write to `.data/*.json`, container restarts without a persistent volume mount will reset local fallback files.
+3. **Disconnected External Integrations:**
+   - Windows MT5 Local Agent (`mevo-mt5-agent.mjs` + `MT5_AGENT_PAIRING_SECRET`), OpenAI Supervisor Mode B (`OPENAI_API_KEY`), and Gemini Combination Director (`GEMINI_API_KEY`) require user credentials / Windows host pairing to operate live.
+4. **GitHub Repository Sync Limitation in Container:**
+   - This AI Studio execution workspace does not include a `.git` repository directory, so committing and pushing Batch 8 changes directly to `https://github.com/kolelas/Mevo-EA-Test-Bench` must be performed from the synced git checkout / export pipeline.
 
 ---
 
-## C. AUTOMATED VERIFICATION SUMMARY
+## C. AUTOMATED VERIFICATION SUMMARY (VERIFIED THIS SESSION)
 
 - `npm run lint` (`tsc --noEmit`) — **0 errors**
 - `npx eslint firestore.rules` — **0 warnings / 0 errors**
-- `npm test` — **82/82 unit & HTTP integration tests passed** (`engine.test.ts`, `quantFoundation.test.ts`, `qaHardening.test.ts`, `archiveAndTickEngine.test.ts`, `navigation.test.ts`, `userDatasetStore.test.ts`, `firestore.rules.test.ts`, `serverIntegration.test.ts`)
-- `npm run test:emulator` — **9/9 real Firebase Firestore Emulator rule tests passed** (`firestore.emulator.test.ts`, also configured with Java 21 in `.github/workflows/ci.yml`)
-- `npm run build` (`vite build`) — **clean production bundle**
-- Headless Playwright verification (`playwright-cli`) against running `http://localhost:3000` — verified clean desktop (`1440x900`) & mobile (`390x844`) rendering, AuthGate UI, admin route URL/redirect gating, and zero console/runtime errors.
-
+- `npm test` — **85/85 unit, SHA-256 fingerprint, IndexedDB, rules-text, and HTTP integration tests passed** (`engine.test.ts`, `quantFoundation.test.ts`, `qaHardening.test.ts`, `archiveAndTickEngine.test.ts`, `contentHash.test.ts`, `navigation.test.ts`, `userDatasetStore.test.ts`, `firestore.rules.test.ts`, `serverIntegration.test.ts`)
+- `npm run test:emulator` — **16/16 real Firebase Firestore Emulator tests passed** (`9/9` in `firestore.emulator.test.ts` + `7/7` actual `src/firebase.ts` cloud data-layer tests in `src/firebase.emulator.test.ts`)
+- `npm run build` (`vite build`) — **clean production build in <1s; all chunks < 500 kB (zero size warnings)**
+- Headless Playwright verification (`playwright-cli`) against `http://localhost:3000` — verified clean rendering, lazy-chunk loading, AuthGate state, and zero console/network errors.

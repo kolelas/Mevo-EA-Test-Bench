@@ -9,6 +9,7 @@ import {
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocFromServer,
@@ -20,6 +21,7 @@ import {
   updateDoc,
   where,
   writeBatch,
+  type Firestore,
   type Timestamp,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
@@ -48,6 +50,7 @@ import {
   validateArchiveChunkRecord,
 } from './engine/tickArchive';
 import { removeChunkFromIndex } from './engine/archiveManagement';
+import { computeCloudChunksSha256 } from './engine/contentHash';
 import type { MvpRequirement } from './engine/presets';
 
 export const ADMIN_EMAIL = 'blacquebeat@gmail.com';
@@ -470,7 +473,7 @@ export async function saveAdminMarketArchiveBatch(params: {
               b: chunk.b,
               a: chunk.a,
               v: chunk.v,
-              ...optionalLast,
+              l: Array.isArray(chunk.l) ? chunk.l : deleteField(),
               updatedBy: uid,
               updatedAt: serverTimestamp(),
             });
@@ -971,13 +974,30 @@ export interface UserCloudDatasetRecord {
   updatedAtMs: number;
 }
 
+export type UserCloudUploadPhase =
+  | 'discover_chunks'
+  | 'prepare_manifest'
+  | 'commit_batch'
+  | 'delete_stale'
+  | 'finalize_manifest';
+
+export interface UserCloudDatasetDeps {
+  firestoreDb?: Firestore;
+  batchSize?: number;
+  beforePhase?: (
+    phase: UserCloudUploadPhase,
+    info?: { batchIndex?: number; totalBatches?: number }
+  ) => void | Promise<void>;
+}
+
 export async function saveUserCloudDataset(params: {
   uid: string;
   dataset: DatasetInfo;
   ticks: TickRecord[];
   onProgress?: (committedChunks: number, plannedChunks: number) => void;
-}): Promise<SaveUserCloudDatasetResult> {
-  const { uid, dataset, ticks, onProgress } = params;
+} & UserCloudDatasetDeps): Promise<SaveUserCloudDatasetResult> {
+  const { uid, dataset, ticks, onProgress, firestoreDb, batchSize, beforePhase } = params;
+  const targetDb = firestoreDb ?? db;
   const symbol = sanitizeUserDatasetSymbol(dataset.symbol);
   if (!uid || !ticks || ticks.length === 0) {
     return {
@@ -1021,35 +1041,49 @@ export async function saveUserCloudDataset(params: {
     }
   }
 
-  const fingerprint = (
-    dataset.dataQualityReport?.fingerprint ||
-    `${symbol}:${ticks.length}:${chunks[0].fromUtc}:${chunks[chunks.length - 1].toUtc}`
-  ).slice(0, 128);
-  const manifestRef = doc(db, 'users', uid, 'datasets', symbol);
+  const fingerprint = computeCloudChunksSha256({
+    symbol,
+    quoteProvenance: dataset.quoteProvenance || chunks[0]?.quoteProvenance,
+    chunks,
+  });
+  const manifestRef = doc(targetDb, 'users', uid, 'datasets', symbol);
   const chunksPath = `users/${uid}/datasets/${symbol}/chunks`;
-  const cleanDataset = {
+  const cleanDataset: DatasetInfo = {
     ...compactDatasetInfoForCloudManifest(dataset, symbol),
     cloudChunkCount: chunks.length,
     cloudSyncedAt: new Date().toISOString(),
+    cloudFingerprint: fingerprint,
   };
 
   let existingManifest: UserDatasetCloudManifest | null = null;
   let manifestExists = false;
   const existingChunkIds = new Set<string>();
+  const existingChunksMeta = new Map<
+    string,
+    { count: number; fromUtc: number; toUtc: number; hasLast: boolean }
+  >();
 
   try {
     const [manifestSnap, chunksSnap] = await Promise.all([
-      getDoc(manifestRef),
-      getDocs(query(collection(db, chunksPath), where('ownerId', '==', uid))).catch(() => null),
+      runWithRetry(() => getDoc(manifestRef)),
+      runWithRetry(async () => {
+        await beforePhase?.('discover_chunks');
+        return getDocs(query(collection(targetDb, chunksPath), where('ownerId', '==', uid)));
+      }),
     ]);
     if (manifestSnap.exists()) {
       manifestExists = true;
       existingManifest = manifestSnap.data() as UserDatasetCloudManifest;
     }
-    if (chunksSnap) {
-      for (const d of chunksSnap.docs) {
-        existingChunkIds.add(d.id);
-      }
+    for (const d of chunksSnap.docs) {
+      existingChunkIds.add(d.id);
+      const data = d.data() as Partial<UserDatasetChunkRecord>;
+      existingChunksMeta.set(d.id, {
+        count: typeof data.count === 'number' ? data.count : -1,
+        fromUtc: typeof data.fromUtc === 'number' ? data.fromUtc : -1,
+        toUtc: typeof data.toUtc === 'number' ? data.toUtc : -1,
+        hasLast: Array.isArray(data.l),
+      });
     }
   } catch (err) {
     return {
@@ -1061,20 +1095,27 @@ export async function saveUserCloudDataset(params: {
     };
   }
 
-  const isResumeSameUpload = Boolean(
-    existingManifest &&
-      existingManifest.fingerprint === fingerprint &&
-      existingManifest.uploadComplete === false &&
-      existingManifest.plannedChunks === chunks.length
-  );
+  const targetIdSet = new Set(chunks.map((c) => c.chunkId));
+  const staleIds = Array.from(existingChunkIds).filter((id) => !targetIdSet.has(id));
+  const allExistingMatchTarget = chunks.every((c) => {
+    const meta = existingChunksMeta.get(c.chunkId);
+    return (
+      Boolean(meta) &&
+      meta!.count === c.count &&
+      meta!.fromUtc === c.fromUtc &&
+      meta!.toUtc === c.toUtc &&
+      meta!.hasLast === Array.isArray(c.l)
+    );
+  });
 
-  // If the exact same complete dataset fingerprint is already committed in Firestore, refresh metadata only
+  // If the exact same complete dataset fingerprint is already committed in Firestore with no stale/mismatched chunks, refresh metadata only
   if (
     existingManifest &&
     existingManifest.fingerprint === fingerprint &&
     existingManifest.uploadComplete === true &&
     existingManifest.chunkCount === chunks.length &&
-    chunks.every((c) => existingChunkIds.has(c.chunkId))
+    staleIds.length === 0 &&
+    allExistingMatchTarget
   ) {
     const manifestPayload: UserDatasetCloudManifest = stripUndefinedForFirestore({
       ownerId: uid,
@@ -1124,11 +1165,17 @@ export async function saveUserCloudDataset(params: {
     }
   }
 
+  const isResumeSameUpload = Boolean(
+    existingManifest &&
+      existingManifest.fingerprint === fingerprint &&
+      existingManifest.uploadComplete === false &&
+      existingManifest.plannedChunks === chunks.length
+  );
+
   const committedIndexMap = new Map(
-    (isResumeSameUpload ? existingManifest?.chunkIndex || [] : []).map((entry) => [
-      entry.chunkId,
-      entry,
-    ])
+    (isResumeSameUpload ? existingManifest?.chunkIndex || [] : [])
+      .filter((entry) => targetIdSet.has(entry.chunkId) && existingChunkIds.has(entry.chunkId))
+      .map((entry) => [entry.chunkId, entry])
   );
 
   const commitManifestCheckpoint = async (uploadComplete: boolean): Promise<UserDatasetCloudManifest> => {
@@ -1139,6 +1186,7 @@ export async function saveUserCloudDataset(params: {
       dataset: {
         ...cleanDataset,
         cloudChunkCount: merged.chunkCount,
+        isIncomplete: Boolean(cleanDataset.isIncomplete || !uploadComplete),
       },
       chunkCount: merged.chunkCount,
       totalTicks: merged.totalTicks,
@@ -1180,22 +1228,43 @@ export async function saveUserCloudDataset(params: {
     return payload;
   };
 
+  let manifestPrepared = isResumeSameUpload;
+
   try {
-    if (!manifestExists) {
+    // Before modifying chunks for a new dataset OR replacing an existing completed/different dataset,
+    // explicitly mark uploadComplete: false with the new fingerprint and planned chunk count.
+    if (!manifestExists || !isResumeSameUpload) {
+      await beforePhase?.('prepare_manifest');
       await commitManifestCheckpoint(false);
+      manifestPrepared = true;
     }
 
     const chunksToWrite = isResumeSameUpload
-      ? chunks.filter((c) => !existingChunkIds.has(c.chunkId))
+      ? chunks.filter((c) => {
+          if (!committedIndexMap.has(c.chunkId)) return true;
+          const meta = existingChunksMeta.get(c.chunkId);
+          return !(
+            meta &&
+            meta.count === c.count &&
+            meta.fromUtc === c.fromUtc &&
+            meta.toUtc === c.toUtc &&
+            meta.hasLast === Array.isArray(c.l)
+          );
+        })
       : chunks;
 
-    const BATCH_SIZE = 10;
-    for (let i = 0; i < chunksToWrite.length; i += BATCH_SIZE) {
-      const slice = chunksToWrite.slice(i, i + BATCH_SIZE);
+    const effectiveBatchSize = Math.max(1, Math.min(100, Math.floor(batchSize ?? 10)));
+    const totalBatches = Math.ceil(chunksToWrite.length / effectiveBatchSize);
+
+    for (let i = 0; i < chunksToWrite.length; i += effectiveBatchSize) {
+      const batchIndex = Math.floor(i / effectiveBatchSize);
+      const slice = chunksToWrite.slice(i, i + effectiveBatchSize);
+      await beforePhase?.('commit_batch', { batchIndex, totalBatches });
+
       await runWithRetry(async () => {
-        const batch = writeBatch(db);
+        const batch = writeBatch(targetDb);
         for (const ch of slice) {
-          const chunkRef = doc(db, 'users', uid, 'datasets', symbol, 'chunks', ch.chunkId);
+          const chunkRef = doc(targetDb, 'users', uid, 'datasets', symbol, 'chunks', ch.chunkId);
           const boundedSource = ch.source.slice(0, 120);
           const cleanFlags = (ch.flags || 'BID_ASK').slice(0, 40);
           const optionalLast = Array.isArray(ch.l) ? { l: ch.l } : {};
@@ -1219,7 +1288,7 @@ export async function saveUserCloudDataset(params: {
           if (existingChunkIds.has(ch.chunkId)) {
             batch.update(chunkRef, {
               source: docBody.source,
-              ...(docBody.quoteProvenance ? { quoteProvenance: docBody.quoteProvenance } : {}),
+              quoteProvenance: docBody.quoteProvenance ?? deleteField(),
               flags: docBody.flags,
               fromUtc: docBody.fromUtc,
               toUtc: docBody.toUtc,
@@ -1228,7 +1297,7 @@ export async function saveUserCloudDataset(params: {
               b: docBody.b,
               a: docBody.a,
               v: docBody.v,
-              ...(docBody.l ? { l: docBody.l } : {}),
+              l: Array.isArray(docBody.l) ? docBody.l : deleteField(),
               updatedAt: serverTimestamp(),
             });
           } else {
@@ -1252,25 +1321,36 @@ export async function saveUserCloudDataset(params: {
         });
       }
 
-      const isFinalBatch = i + BATCH_SIZE >= chunksToWrite.length;
+      const isFinalBatch = i + effectiveBatchSize >= chunksToWrite.length;
       if (!isFinalBatch) {
         await commitManifestCheckpoint(false);
       }
       onProgress?.(committedIndexMap.size, chunks.length);
     }
 
-    // Remove stale orphaned chunk documents if symbol was replaced with different date partitions
-    const targetIdSet = new Set(chunks.map((c) => c.chunkId));
-    const staleIds = Array.from(existingChunkIds).filter((id) => !targetIdSet.has(id));
-    for (let i = 0; i < staleIds.length; i += 100) {
-      const batch = writeBatch(db);
-      for (const staleId of staleIds.slice(i, i + 100)) {
-        committedIndexMap.delete(staleId);
-        batch.delete(doc(db, 'users', uid, 'datasets', symbol, 'chunks', staleId));
-      }
-      await batch.commit();
+    const allPlannedCommitted =
+      committedIndexMap.size === chunks.length &&
+      chunks.every((c) => committedIndexMap.has(c.chunkId) && existingChunkIds.has(c.chunkId));
+    if (!allPlannedCommitted) {
+      throw new Error(
+        `Incomplete chunk commit verification for ${symbol}: ${committedIndexMap.size}/${chunks.length} chunks committed.`
+      );
     }
 
+    // Remove stale orphaned chunk documents ONLY after the replacement dataset has been committed and verified
+    if (staleIds.length > 0) {
+      await beforePhase?.('delete_stale');
+      for (let i = 0; i < staleIds.length; i += 100) {
+        const batch = writeBatch(targetDb);
+        for (const staleId of staleIds.slice(i, i + 100)) {
+          committedIndexMap.delete(staleId);
+          batch.delete(doc(targetDb, 'users', uid, 'datasets', symbol, 'chunks', staleId));
+        }
+        await runWithRetry(() => batch.commit());
+      }
+    }
+
+    await beforePhase?.('finalize_manifest');
     const finalManifest = await commitManifestCheckpoint(true);
     onProgress?.(chunks.length, chunks.length);
     return {
@@ -1280,8 +1360,8 @@ export async function saveUserCloudDataset(params: {
       plannedChunks: chunks.length,
     };
   } catch (err) {
-    // Attempt best-effort manifest checkpoint so interrupted state is visibly recorded
-    if (manifestExists) {
+    // Record honest incomplete checkpoint when manifest was created or transitioned for this upload
+    if (manifestPrepared && manifestExists) {
       await commitManifestCheckpoint(false).catch(() => {});
     }
     return {
@@ -1294,10 +1374,14 @@ export async function saveUserCloudDataset(params: {
   }
 }
 
-export async function loadUserCloudDatasets(uid: string): Promise<UserCloudDatasetRecord[]> {
+export async function loadUserCloudDatasets(
+  uid: string,
+  options?: { firestoreDb?: Firestore }
+): Promise<UserCloudDatasetRecord[]> {
+  const targetDb = options?.firestoreDb ?? db;
   const path = `users/${uid}/datasets`;
   try {
-    const q = query(collection(db, path), where('ownerId', '==', uid));
+    const q = query(collection(targetDb, path), where('ownerId', '==', uid));
     const snap = await getDocs(q);
     return snap.docs
       .map((d) => {
@@ -1309,6 +1393,7 @@ export async function loadUserCloudDatasets(uid: string): Promise<UserCloudDatas
           storageScope: 'cloud_persisted',
           cloudChunkCount: data.chunkCount,
           cloudSyncedAt: updatedAtMs > 0 ? new Date(updatedAtMs).toISOString() : data.dataset?.cloudSyncedAt,
+          cloudFingerprint: data.fingerprint,
           isIncomplete: Boolean(data.dataset?.isIncomplete || !data.uploadComplete),
         };
         return {
@@ -1329,13 +1414,15 @@ export async function fetchUserCloudDatasetTicksWindow(params: {
   dateFromUtc?: number;
   dateToUtc?: number;
   onProgress?: (loadedChunks: number, totalChunks: number) => void;
+  firestoreDb?: Firestore;
 }): Promise<{
   ticks: TickRecord[];
   missingChunks: string[];
   requestedChunks: number;
   uploadComplete: boolean;
 }> {
-  const { uid, manifest, dateFromUtc, dateToUtc, onProgress } = params;
+  const { uid, manifest, dateFromUtc, dateToUtc, onProgress, firestoreDb } = params;
+  const targetDb = firestoreDb ?? db;
   const targets =
     typeof dateFromUtc === 'number' && typeof dateToUtc === 'number'
       ? selectChunksForRange(manifest.chunkIndex || [], dateFromUtc, dateToUtc)
@@ -1363,7 +1450,7 @@ export async function fetchUserCloudDatasetTicksWindow(params: {
       group.map(async (entry) => {
         const chunkPath = `${basePath}/${entry.chunkId}`;
         try {
-          const snap = await getDoc(doc(db, 'users', uid, 'datasets', manifest.symbol, 'chunks', entry.chunkId));
+          const snap = await getDoc(doc(targetDb, 'users', uid, 'datasets', manifest.symbol, 'chunks', entry.chunkId));
           if (!snap.exists()) {
             missingChunks.push(entry.chunkId);
             return [] as TickRecord[];
@@ -1415,21 +1502,23 @@ export async function fetchUserCloudDatasetTicksWindow(params: {
 
 export async function deleteUserCloudDataset(
   uid: string,
-  rawSymbol: string
+  rawSymbol: string,
+  options?: { firestoreDb?: Firestore }
 ): Promise<{ ok: boolean; deletedChunks: number; error?: string }> {
+  const targetDb = options?.firestoreDb ?? db;
   const symbol = sanitizeUserDatasetSymbol(rawSymbol);
   const chunksPath = `users/${uid}/datasets/${symbol}/chunks`;
   try {
-    const snap = await getDocs(query(collection(db, chunksPath), where('ownerId', '==', uid)));
+    const snap = await getDocs(query(collection(targetDb, chunksPath), where('ownerId', '==', uid)));
     const docs = snap.docs;
     for (let i = 0; i < docs.length; i += 100) {
-      const batch = writeBatch(db);
+      const batch = writeBatch(targetDb);
       for (const d of docs.slice(i, i + 100)) {
         batch.delete(d.ref);
       }
       await batch.commit();
     }
-    await deleteDoc(doc(db, 'users', uid, 'datasets', symbol));
+    await deleteDoc(doc(targetDb, 'users', uid, 'datasets', symbol));
     return { ok: true, deletedChunks: docs.length };
   } catch (err) {
     return {

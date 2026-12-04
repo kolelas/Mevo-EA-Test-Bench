@@ -59,6 +59,13 @@
 - [x] **CI Firestore Emulator Workflow (`package.json`, `bun.lock`, `.github/workflows/ci.yml`)**: Pinned `firebase-tools@^15.38.1` in `devDependencies`/`bun.lock` and added Temurin Java `21` + `npm run test:emulator` to CI.
 - [x] **Navigation & Cross-Screen Continuity (`src/engine/navigation.ts`, `src/App.tsx`, `src/components/MarketDataView.tsx`)**: Added deterministic `pushState`/`replaceState` history sync preventing duplicate entries, enforcing admin gating on `popstate`, restoring strategy context when loading dashboard ledger results, adding date-window validation/Apply/Reset Bounds controls, displaying `cloud_persisted` / `browser_cached` / `session_only` / `shared_archive` / `synthetic_preset` badges, and ensuring explicit provenance & estimated/synthetic flags in all exports.
 
+### Batch 8 — Final Data Integrity, SHA-256 Content Hashing, Cloud Data-Layer Emulator Suite & Bundle/CI Maintenance
+- [x] **Stale Optional Chunk Field Removal (`src/firebase.ts`)**: Used `deleteField()` on `batch.update()` for omitted optional fields (`l`, `quoteProvenance`) in `saveUserCloudDataset()` and `saveAdminMarketArchiveBatch()`, preventing legacy last-price data from surviving chunk replacements.
+- [x] **Replacement Manifest State & Non-Silent Discovery (`src/firebase.ts`)**: Removed silent `.catch(() => null)` chunk discovery fallback; discovery errors now abort before mutations while preserving existing data. Replacement uploads transition the manifest to `uploadComplete: false` with the new SHA-256 fingerprint and `plannedChunks` before writing chunks, delete orphaned stale chunks only after replacement commits verify, and restore `uploadComplete: true` strictly at final completion.
+- [x] **Deterministic SHA-256 Dataset Fingerprinting (`src/engine/contentHash.ts`, `src/engine/marketData.ts`, `src/engine/contentHash.test.ts`, `src/App.tsx`)**: Replaced 16-hex hashing with deterministic 64-hex FIPS 180-4 SHA-256 fingerprints across normalized ticks and columnar cloud chunks, verified to differentiate datasets with identical symbols, counts, and endpoint timestamps when internal prices differ.
+- [x] **Real Cloud Persistence Emulator Suite (`src/firebase.emulator.test.ts`, `package.json`)**: Added DI-backed integration tests invoking `saveUserCloudDataset()`, `loadUserCloudDatasets()`, `fetchUserCloudDatasetTicksWindow()`, and `deleteUserCloudDataset()` directly against the Firestore Emulator (`7/7` passed alongside `9/9` rule tests in `firestore.emulator.test.ts`).
+- [x] **Bundle Splitting & CI Action Upgrades (`src/App.tsx`, `vite.config.ts`, `.github/workflows/ci.yml`)**: Lazy-loaded all 9 workspace section views, added Rolldown vendor `codeSplitting` groups (all chunks `< 500 kB`, entry `180.85 kB`), and upgraded `.github/workflows/ci.yml` actions to `checkout@v7`, `setup-node@v7`, `setup-bun@v2`, and `setup-java@v6`.
+
 ---
 
 ## 3. External Connections Awaiting User Configuration / Hardware Pairing
@@ -76,8 +83,10 @@ These modules have complete server/client contracts and UI status badges, and cl
 
 ## 4. Remaining Verification Items Before Declaring Production Complete
 
-1. **Interactive Hosted Google Sign-In Acceptance Test**: Sign in manually via Google popup on both the `ais-dev-...` and `ais-pre-...` URLs as `blacquebeat@gmail.com` (admin) and a standard verified Google account (ordinary trader) to confirm Firebase Console Authorized Domains and live cross-session restoration in the hosted environment.
-2. **Deployed Container `.data/` Durability Verification**: Verify whether the deployed Cloud Run container mounts persistent disk storage across container restarts/redeploys for local fallback JSON logs.
-3. **External Hardware & Key Acceptance Tests**: Execute one end-to-end live paired Windows 10 `terminal64.exe` backtest via `mevo-mt5-agent.mjs` and verify Mode B OpenAI / Gemini API calls once user credentials are provisioned.
+1. **Interactive Hosted Google Sign-In & Cross-Device Restoration Acceptance Test (Unverified Live):** Sign in manually via Google popup on both the `ais-dev-...` and `ais-pre-...` URLs as `blacquebeat@gmail.com` (admin) and a standard verified Google account (ordinary trader) to confirm Firebase Console Authorized Domains, live private dataset restoration across browsers/devices, and live admin exclusion.
+2. **Deployed Container `.data/` Durability Verification:** Verify whether the deployed Cloud Run container mounts persistent disk storage across container restarts/redeploys for local fallback JSON logs.
+3. **External Hardware & Key Acceptance Tests:** Execute one end-to-end live paired Windows 10 `terminal64.exe` backtest via `mevo-mt5-agent.mjs` and verify Mode B OpenAI / Gemini API calls once user credentials are provisioned.
+4. **GitHub Push Sync:** Because this container environment lacks a `.git` repository directory, commit and push the Batch 8 workspace changes to `https://github.com/kolelas/Mevo-EA-Test-Bench` via your synced local/exported repo.
+
 
 

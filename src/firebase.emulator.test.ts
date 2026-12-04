@@ -1,0 +1,695 @@
+import test, { after, before, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  assertFails,
+  assertSucceeds,
+  initializeTestEnvironment,
+  type RulesTestEnvironment,
+} from '@firebase/rules-unit-testing';
+import {
+  collection,
+  doc,
+  getDoc,
+  getDocs,
+  query,
+  serverTimestamp,
+  setDoc,
+  setLogLevel,
+  where,
+  type Firestore,
+} from 'firebase/firestore';
+import {
+  deleteUserCloudDataset,
+  fetchUserCloudDatasetTicksWindow,
+  loadUserCloudDatasets,
+  saveUserCloudDataset,
+  type UserCloudUploadPhase,
+} from './firebase';
+import type { DatasetInfo, TickQuoteProvenance, TickRecord } from './types/quant';
+
+const PROJECT_ID = 'demo-mevo-quant-lab';
+const ADMIN_UID = 'admin_uid_dl';
+const ADMIN_EMAIL = 'blacquebeat@gmail.com';
+const TRADER1_UID = 'trader_uid_dl_1';
+const TRADER2_UID = 'trader_uid_dl_2';
+
+let testEnv: RulesTestEnvironment;
+
+function parseEmulatorHostPort(): { host: string; port: number } {
+  const raw = process.env.FIRESTORE_EMULATOR_HOST || '127.0.0.1:8088';
+  const [host, portStr] = raw.split(':');
+  return { host: host || '127.0.0.1', port: Number(portStr) || 8088 };
+}
+
+function traderDb(uid: string, email = `${uid}@example.com`): Firestore {
+  return testEnv
+    .authenticatedContext(uid, { email, email_verified: true })
+    .firestore() as unknown as Firestore;
+}
+
+function adminDb(): Firestore {
+  return testEnv
+    .authenticatedContext(ADMIN_UID, { email: ADMIN_EMAIL, email_verified: true })
+    .firestore() as unknown as Firestore;
+}
+
+async function seedUserProfile(db: Firestore, uid: string, email: string, role: 'user' | 'admin' = 'user') {
+  await assertSucceeds(
+    setDoc(doc(db, 'users', uid), {
+      uid,
+      email,
+      displayName: uid,
+      role,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+}
+
+function makeDatasetInfo(symbol: string, quoteProvenance: TickQuoteProvenance, tickCount: number): DatasetInfo {
+  return {
+    symbol,
+    name: `${symbol} Integration Test Feed`,
+    assetClass: symbol === 'BTCUSDT' ? 'Crypto' : 'Forex',
+    provenanceType: 'uploaded',
+    quoteProvenance,
+    storageScope: 'cloud_persisted',
+    isSynthetic: false,
+    isIncomplete: false,
+    provider: 'Broker Integration CSV',
+    licenseNote: 'Integration test ticks',
+    tickCount,
+    dateFrom: '2026-01-01',
+    dateTo: '2026-01-31',
+    qualityScore: 100,
+    gapsDetected: 0,
+    duplicatesRemoved: 0,
+    avgSpreadPips: 1.0,
+    pipSize: symbol === 'BTCUSDT' ? 1 : 0.0001,
+    contractSize: symbol === 'BTCUSDT' ? 1 : 100_000,
+    basePrice: symbol === 'BTCUSDT' ? 95000 : 1.1,
+    volatility: 0.7,
+    instrumentSpec: {
+      contractSize: symbol === 'BTCUSDT' ? 1 : 100_000,
+      tickSize: symbol === 'BTCUSDT' ? 0.01 : 0.00001,
+      tickValue: 1,
+      pipSize: symbol === 'BTCUSDT' ? 1 : 0.0001,
+      marginLeverage: symbol === 'BTCUSDT' ? 10 : 100,
+      stopOutLevelPct: 50,
+      swapLongPerLot: -3.5,
+      swapShortPerLot: -1.5,
+      accountCurrency: 'USD',
+    },
+  };
+}
+
+function makeDailyTicks(params: {
+  symbol: string;
+  startYear: number;
+  startMonthZero: number;
+  startDay: number;
+  days: number;
+  ticksPerDay?: number;
+  baseBid?: number;
+  priceShift?: number;
+  quoteProvenance?: TickQuoteProvenance;
+  includeLast?: boolean;
+}): TickRecord[] {
+  const {
+    symbol,
+    startYear,
+    startMonthZero,
+    startDay,
+    days,
+    ticksPerDay = 2,
+    baseBid = 1.1,
+    priceShift = 0,
+    quoteProvenance = 'authentic_bid_ask',
+    includeLast = false,
+  } = params;
+
+  const ticks: TickRecord[] = [];
+  for (let d = 0; d < days; d++) {
+    for (let k = 0; k < ticksPerDay; k++) {
+      const ts = Date.UTC(startYear, startMonthZero, startDay + d, 10, k, 0);
+      const bid = Number((baseBid + d * 0.001 + k * 0.0002 + priceShift).toFixed(5));
+      const ask = Number((bid + 0.0002).toFixed(5));
+      ticks.push({
+        timestampUtc: ts,
+        symbol,
+        bid,
+        ask,
+        ...(includeLast ? { last: Number(((bid + ask) / 2).toFixed(5)) } : {}),
+        volume: Number((1.2 + d * 0.1 + k * 0.3).toFixed(2)),
+        flags: includeLast ? 'TRADE' : 'BID_ASK',
+        quoteProvenance,
+        source: 'Broker Integration CSV',
+        qualityStatus: 'valid',
+      });
+    }
+  }
+  return ticks;
+}
+
+before(async () => {
+  setLogLevel('error');
+  const rules = fs.readFileSync(path.resolve('firestore.rules'), 'utf-8');
+  const { host, port } = parseEmulatorHostPort();
+  testEnv = await initializeTestEnvironment({
+    projectId: PROJECT_ID,
+    firestore: { host, port, rules },
+  });
+});
+
+beforeEach(async () => {
+  await testEnv.clearFirestore();
+  await seedUserProfile(traderDb(TRADER1_UID, 't1@example.com'), TRADER1_UID, 't1@example.com', 'user');
+  await seedUserProfile(traderDb(TRADER2_UID, 't2@example.com'), TRADER2_UID, 't2@example.com', 'user');
+  await seedUserProfile(adminDb(), ADMIN_UID, ADMIN_EMAIL, 'admin');
+});
+
+after(async () => {
+  if (testEnv) {
+    await testEnv.cleanup();
+  }
+});
+
+test('Cloud Data Layer: multi-chunk upload & exact reconstruction via loadUserCloudDatasets and fetchUserCloudDatasetTicksWindow', async () => {
+  const db = traderDb(TRADER1_UID, 't1@example.com');
+  const ticks = makeDailyTicks({
+    symbol: 'EURUSD',
+    startYear: 2026,
+    startMonthZero: 0,
+    startDay: 1,
+    days: 12,
+    ticksPerDay: 2,
+    quoteProvenance: 'executed_trade_estimated_spread',
+    includeLast: true,
+  });
+  const ds = makeDatasetInfo('EURUSD', 'executed_trade_estimated_spread', ticks.length);
+  const progressLog: [number, number][] = [];
+
+  const saveRes = await saveUserCloudDataset({
+    uid: TRADER1_UID,
+    dataset: ds,
+    ticks,
+    batchSize: 5,
+    firestoreDb: db,
+    onProgress: (committed, planned) => progressLog.push([committed, planned]),
+  });
+
+  assert.equal(saveRes.ok, true, saveRes.error);
+  assert.equal(saveRes.committedChunks, 12);
+  assert.equal(saveRes.plannedChunks, 12);
+  assert.equal(saveRes.manifest?.uploadComplete, true);
+  assert.equal(saveRes.manifest?.chunkCount, 12);
+  assert.match(saveRes.manifest?.fingerprint ?? '', /^[0-9a-f]{64}$/);
+  assert.ok(progressLog.length >= 3);
+  assert.deepEqual(progressLog[progressLog.length - 1], [12, 12]);
+
+  const loaded = await loadUserCloudDatasets(TRADER1_UID, { firestoreDb: db });
+  assert.equal(loaded.length, 1);
+  assert.equal(loaded[0].manifest.uploadComplete, true);
+  assert.equal(loaded[0].manifest.chunkCount, 12);
+  assert.equal(loaded[0].dataset.isIncomplete, false);
+  assert.equal(loaded[0].dataset.cloudFingerprint, saveRes.manifest?.fingerprint);
+
+  const restored = await fetchUserCloudDatasetTicksWindow({
+    uid: TRADER1_UID,
+    manifest: loaded[0].manifest,
+    firestoreDb: db,
+  });
+  assert.equal(restored.uploadComplete, true);
+  assert.deepEqual(restored.missingChunks, []);
+  assert.equal(restored.requestedChunks, 12);
+  assert.equal(restored.ticks.length, ticks.length);
+
+  for (let i = 0; i < ticks.length; i++) {
+    assert.equal(restored.ticks[i].timestampUtc, ticks[i].timestampUtc);
+    assert.equal(restored.ticks[i].bid, ticks[i].bid);
+    assert.equal(restored.ticks[i].ask, ticks[i].ask);
+    assert.equal(restored.ticks[i].last, ticks[i].last);
+    assert.equal(restored.ticks[i].volume, ticks[i].volume);
+    assert.equal(restored.ticks[i].quoteProvenance, 'executed_trade_estimated_spread');
+  }
+
+  // Sub-window query fetches only overlapping days
+  const windowFrom = Date.UTC(2026, 0, 5, 0, 0, 0);
+  const windowTo = Date.UTC(2026, 0, 7, 23, 59, 59);
+  const sliced = await fetchUserCloudDatasetTicksWindow({
+    uid: TRADER1_UID,
+    manifest: loaded[0].manifest,
+    dateFromUtc: windowFrom,
+    dateToUtc: windowTo,
+    firestoreDb: db,
+  });
+  assert.equal(sliced.requestedChunks, 3);
+  assert.equal(sliced.ticks.length, 6);
+});
+
+test('Cloud Data Layer: interrupted multi-batch upload honestly records incomplete state and cleanly resumes', async () => {
+  const db = traderDb(TRADER1_UID, 't1@example.com');
+  const ticks = makeDailyTicks({
+    symbol: 'EURUSD',
+    startYear: 2026,
+    startMonthZero: 1,
+    startDay: 1,
+    days: 12,
+  });
+  const ds = makeDatasetInfo('EURUSD', 'authentic_bid_ask', ticks.length);
+
+  // Interrupt right before batch #2 (chunks 11..12) after batches 0 and 1 (10 chunks) commit
+  const failedSave = await saveUserCloudDataset({
+    uid: TRADER1_UID,
+    dataset: ds,
+    ticks,
+    batchSize: 5,
+    firestoreDb: db,
+    beforePhase: (phase, info) => {
+      if (phase === 'commit_batch' && info?.batchIndex === 2) {
+        throw new Error('Simulated network drop on final batch');
+      }
+    },
+  });
+
+  assert.equal(failedSave.ok, false);
+  assert.equal(failedSave.committedChunks, 10);
+  assert.equal(failedSave.plannedChunks, 12);
+  assert.match(failedSave.error ?? '', /Simulated network drop/);
+
+  const incompleteLoaded = await loadUserCloudDatasets(TRADER1_UID, { firestoreDb: db });
+  assert.equal(incompleteLoaded.length, 1);
+  assert.equal(incompleteLoaded[0].manifest.uploadComplete, false);
+  assert.equal(incompleteLoaded[0].manifest.committedChunks, 10);
+  assert.equal(incompleteLoaded[0].manifest.plannedChunks, 12);
+  assert.equal(incompleteLoaded[0].dataset.isIncomplete, true);
+
+  // Resume same dataset: must NOT run prepare_manifest reset and must only upload remaining 1 batch
+  const observedPhases: { phase: UserCloudUploadPhase; batchIndex?: number }[] = [];
+  const resumed = await saveUserCloudDataset({
+    uid: TRADER1_UID,
+    dataset: ds,
+    ticks,
+    batchSize: 5,
+    firestoreDb: db,
+    beforePhase: (phase, info) => {
+      observedPhases.push({ phase, batchIndex: info?.batchIndex });
+    },
+  });
+
+  assert.equal(resumed.ok, true, resumed.error);
+  assert.equal(resumed.committedChunks, 12);
+  assert.equal(resumed.manifest?.uploadComplete, true);
+  assert.equal(
+    observedPhases.some((p) => p.phase === 'prepare_manifest'),
+    false,
+    'Resuming interrupted upload must not wipe checkpoint manifest'
+  );
+  assert.equal(
+    observedPhases.filter((p) => p.phase === 'commit_batch').length,
+    1,
+    'Only the remaining 2 chunks in 1 batch should be written on resume'
+  );
+
+  const finalLoaded = await loadUserCloudDatasets(TRADER1_UID, { firestoreDb: db });
+  const restored = await fetchUserCloudDatasetTicksWindow({
+    uid: TRADER1_UID,
+    manifest: finalLoaded[0].manifest,
+    firestoreDb: db,
+  });
+  assert.equal(restored.ticks.length, ticks.length);
+  assert.deepEqual(restored.missingChunks, []);
+});
+
+test('Cloud Data Layer: dataset replacement marks uploadComplete: false before chunk writes, recovers from interruption, and replaces internal prices', async () => {
+  const db = traderDb(TRADER1_UID, 't1@example.com');
+  const ticksA = makeDailyTicks({
+    symbol: 'EURUSD',
+    startYear: 2026,
+    startMonthZero: 2,
+    startDay: 1,
+    days: 3,
+    baseBid: 1.08,
+  });
+  const ticksB = makeDailyTicks({
+    symbol: 'EURUSD',
+    startYear: 2026,
+    startMonthZero: 2,
+    startDay: 1,
+    days: 3,
+    baseBid: 1.08,
+    priceShift: 0.015,
+  });
+  // Make endpoints match on day 1 & day 3 while internal tick prices differ? Here full shift differs all, which is fine too;
+  // also verify endpoint-equal/internal-different replacement!
+  ticksB[0].bid = ticksA[0].bid;
+  ticksB[0].ask = ticksA[0].ask;
+  ticksB[ticksB.length - 1].bid = ticksA[ticksA.length - 1].bid;
+  ticksB[ticksB.length - 1].ask = ticksA[ticksA.length - 1].ask;
+
+  const saveA = await saveUserCloudDataset({
+    uid: TRADER1_UID,
+    dataset: makeDatasetInfo('EURUSD', 'authentic_bid_ask', ticksA.length),
+    ticks: ticksA,
+    firestoreDb: db,
+  });
+  assert.equal(saveA.ok, true);
+  const fpA = saveA.manifest!.fingerprint;
+
+  // Observe manifest in Firestore BEFORE first chunk batch writes, and abort at batch #1
+  type ManifestSnapshot = { uploadComplete: boolean; fingerprint: string; plannedChunks: number };
+  let manifestDuringBatch0: ManifestSnapshot | undefined;
+  const failedReplace = await saveUserCloudDataset({
+    uid: TRADER1_UID,
+    dataset: makeDatasetInfo('EURUSD', 'authentic_bid_ask', ticksB.length),
+    ticks: ticksB,
+    batchSize: 1,
+    firestoreDb: db,
+    beforePhase: async (phase, info) => {
+      if (phase === 'commit_batch' && info?.batchIndex === 0) {
+        const snap = await getDoc(doc(db, 'users', TRADER1_UID, 'datasets', 'EURUSD'));
+        const data = snap.data() as ManifestSnapshot;
+        manifestDuringBatch0 = {
+          uploadComplete: data.uploadComplete,
+          fingerprint: data.fingerprint,
+          plannedChunks: data.plannedChunks,
+        };
+      }
+      if (phase === 'commit_batch' && info?.batchIndex === 1) {
+        throw new Error('Replacement interrupted after chunk 1');
+      }
+    },
+  });
+
+  assert.equal(failedReplace.ok, false);
+  const observedMid = manifestDuringBatch0 as ManifestSnapshot | undefined;
+  assert.ok(observedMid);
+  assert.equal(observedMid.uploadComplete, false);
+  assert.notEqual(observedMid.fingerprint, fpA);
+  assert.equal(observedMid.plannedChunks, 3);
+
+  const midState = await loadUserCloudDatasets(TRADER1_UID, { firestoreDb: db });
+  assert.equal(midState[0].manifest.uploadComplete, false);
+  assert.equal(midState[0].manifest.committedChunks, 1);
+  assert.equal(midState[0].manifest.plannedChunks, 3);
+  assert.equal(midState[0].dataset.isIncomplete, true);
+
+  // Resume replacement and verify all internal B ticks are reconstructed
+  const finishReplace = await saveUserCloudDataset({
+    uid: TRADER1_UID,
+    dataset: makeDatasetInfo('EURUSD', 'authentic_bid_ask', ticksB.length),
+    ticks: ticksB,
+    batchSize: 1,
+    firestoreDb: db,
+  });
+  assert.equal(finishReplace.ok, true, finishReplace.error);
+  assert.equal(finishReplace.manifest?.uploadComplete, true);
+  assert.notEqual(finishReplace.manifest?.fingerprint, fpA);
+
+  const finalLoaded = await loadUserCloudDatasets(TRADER1_UID, { firestoreDb: db });
+  const restored = await fetchUserCloudDatasetTicksWindow({
+    uid: TRADER1_UID,
+    manifest: finalLoaded[0].manifest,
+    firestoreDb: db,
+  });
+  assert.equal(restored.ticks.length, ticksB.length);
+  assert.equal(restored.ticks[2].bid, ticksB[2].bid);
+  assert.notEqual(restored.ticks[2].bid, ticksA[2].bid);
+});
+
+test('Cloud Data Layer: chunk discovery failure aborts safely, preserves existing data, and allows retry', async () => {
+  const db = traderDb(TRADER1_UID, 't1@example.com');
+  const ticksA = makeDailyTicks({
+    symbol: 'EURUSD',
+    startYear: 2026,
+    startMonthZero: 3,
+    startDay: 1,
+    days: 2,
+    baseBid: 1.07,
+  });
+  const ticksB = makeDailyTicks({
+    symbol: 'EURUSD',
+    startYear: 2026,
+    startMonthZero: 3,
+    startDay: 5,
+    days: 2,
+    baseBid: 1.09,
+  });
+
+  const saveA = await saveUserCloudDataset({
+    uid: TRADER1_UID,
+    dataset: makeDatasetInfo('EURUSD', 'authentic_bid_ask', ticksA.length),
+    ticks: ticksA,
+    firestoreDb: db,
+  });
+  assert.equal(saveA.ok, true);
+
+  const discoveryFail = await saveUserCloudDataset({
+    uid: TRADER1_UID,
+    dataset: makeDatasetInfo('EURUSD', 'authentic_bid_ask', ticksB.length),
+    ticks: ticksB,
+    firestoreDb: db,
+    beforePhase: (phase) => {
+      if (phase === 'discover_chunks') {
+        throw new Error('permission-denied during chunk discovery');
+      }
+    },
+  });
+
+  assert.equal(discoveryFail.ok, false);
+  assert.equal(discoveryFail.committedChunks, 0);
+  assert.match(discoveryFail.error ?? '', /permission-denied during chunk discovery/);
+
+  // Existing completed Dataset A must remain completely intact
+  const loadedAfterFail = await loadUserCloudDatasets(TRADER1_UID, { firestoreDb: db });
+  assert.equal(loadedAfterFail.length, 1);
+  assert.equal(loadedAfterFail[0].manifest.uploadComplete, true);
+  assert.equal(loadedAfterFail[0].manifest.fingerprint, saveA.manifest!.fingerprint);
+
+  const restoredA = await fetchUserCloudDatasetTicksWindow({
+    uid: TRADER1_UID,
+    manifest: loadedAfterFail[0].manifest,
+    firestoreDb: db,
+  });
+  assert.equal(restoredA.ticks.length, ticksA.length);
+  assert.equal(restoredA.ticks[0].bid, ticksA[0].bid);
+
+  // Subsequent safe retry succeeds cleanly
+  const retryOk = await saveUserCloudDataset({
+    uid: TRADER1_UID,
+    dataset: makeDatasetInfo('EURUSD', 'authentic_bid_ask', ticksB.length),
+    ticks: ticksB,
+    firestoreDb: db,
+  });
+  assert.equal(retryOk.ok, true);
+  assert.equal(retryOk.manifest?.uploadComplete, true);
+});
+
+test('Cloud Data Layer: stale chunks are removed only after replacement commit and deletion failure does not claim completion', async () => {
+  const db = traderDb(TRADER1_UID, 't1@example.com');
+  const ticksOld = makeDailyTicks({
+    symbol: 'EURUSD',
+    startYear: 2026,
+    startMonthZero: 4,
+    startDay: 1,
+    days: 3,
+  });
+  const ticksNew = makeDailyTicks({
+    symbol: 'EURUSD',
+    startYear: 2026,
+    startMonthZero: 4,
+    startDay: 10,
+    days: 1,
+  });
+
+  const saveOld = await saveUserCloudDataset({
+    uid: TRADER1_UID,
+    dataset: makeDatasetInfo('EURUSD', 'authentic_bid_ask', ticksOld.length),
+    ticks: ticksOld,
+    firestoreDb: db,
+  });
+  assert.equal(saveOld.ok, true);
+
+  // Simulate transient error during stale chunk cleanup
+  const failCleanup = await saveUserCloudDataset({
+    uid: TRADER1_UID,
+    dataset: makeDatasetInfo('EURUSD', 'authentic_bid_ask', ticksNew.length),
+    ticks: ticksNew,
+    firestoreDb: db,
+    beforePhase: (phase) => {
+      if (phase === 'delete_stale') {
+        throw new Error('Stale cleanup interrupted');
+      }
+    },
+  });
+  assert.equal(failCleanup.ok, false);
+
+  const midLoaded = await loadUserCloudDatasets(TRADER1_UID, { firestoreDb: db });
+  assert.equal(midLoaded[0].manifest.uploadComplete, false);
+
+  // Retry succeeds and deletes all 3 old chunks, keeping only 2026_05_10_p000
+  const cleanRetry = await saveUserCloudDataset({
+    uid: TRADER1_UID,
+    dataset: makeDatasetInfo('EURUSD', 'authentic_bid_ask', ticksNew.length),
+    ticks: ticksNew,
+    firestoreDb: db,
+  });
+  assert.equal(cleanRetry.ok, true, cleanRetry.error);
+  assert.equal(cleanRetry.manifest?.uploadComplete, true);
+  assert.equal(cleanRetry.manifest?.chunkCount, 1);
+
+  const chunksSnap = await getDocs(
+    query(
+      collection(db, 'users', TRADER1_UID, 'datasets', 'EURUSD', 'chunks'),
+      where('ownerId', '==', TRADER1_UID)
+    )
+  );
+  assert.deepEqual(
+    chunksSnap.docs.map((d) => d.id),
+    ['2026_05_10_p000']
+  );
+});
+
+test('Regression: replacing a chunk containing optional last-price (l) data with one lacking last prices deletes old l field in Firestore', async () => {
+  const db = traderDb(TRADER1_UID, 't1@example.com');
+  const ticksWithLast = makeDailyTicks({
+    symbol: 'BTCUSDT',
+    startYear: 2026,
+    startMonthZero: 5,
+    startDay: 1,
+    days: 1,
+    ticksPerDay: 3,
+    baseBid: 95000,
+    quoteProvenance: 'executed_trade_estimated_spread',
+    includeLast: true,
+  });
+
+  const upWithLast = await saveUserCloudDataset({
+    uid: TRADER1_UID,
+    dataset: makeDatasetInfo('BTCUSDT', 'executed_trade_estimated_spread', ticksWithLast.length),
+    ticks: ticksWithLast,
+    firestoreDb: db,
+  });
+  assert.equal(upWithLast.ok, true);
+
+  const chunkRef = doc(db, 'users', TRADER1_UID, 'datasets', 'BTCUSDT', 'chunks', '2026_06_01_p000');
+  const snapWithLast = await getDoc(chunkRef);
+  assert.equal(snapWithLast.exists(), true);
+  assert.equal(Array.isArray(snapWithLast.data()?.l), true);
+  assert.equal((snapWithLast.data()?.l as number[]).length, 3);
+
+  // Replace the exact same day's chunk with Bid/Ask ticks that have NO last price
+  const ticksWithoutLast = makeDailyTicks({
+    symbol: 'BTCUSDT',
+    startYear: 2026,
+    startMonthZero: 5,
+    startDay: 1,
+    days: 1,
+    ticksPerDay: 3,
+    baseBid: 96000,
+    quoteProvenance: 'authentic_bid_ask',
+    includeLast: false,
+  });
+
+  const upWithoutLast = await saveUserCloudDataset({
+    uid: TRADER1_UID,
+    dataset: makeDatasetInfo('BTCUSDT', 'authentic_bid_ask', ticksWithoutLast.length),
+    ticks: ticksWithoutLast,
+    firestoreDb: db,
+  });
+  assert.equal(upWithoutLast.ok, true, upWithoutLast.error);
+
+  const snapAfterReplace = await getDoc(chunkRef);
+  assert.equal(snapAfterReplace.exists(), true);
+  assert.equal(
+    'l' in (snapAfterReplace.data() || {}),
+    false,
+    'Old last-price field "l" must be explicitly deleted when replacing chunk without last prices'
+  );
+
+  const loaded = await loadUserCloudDatasets(TRADER1_UID, { firestoreDb: db });
+  const restored = await fetchUserCloudDatasetTicksWindow({
+    uid: TRADER1_UID,
+    manifest: loaded[0].manifest,
+    firestoreDb: db,
+  });
+  assert.equal(restored.ticks.length, 3);
+  for (const t of restored.ticks) {
+    assert.equal(t.last, undefined);
+    assert.equal(t.quoteProvenance, 'authentic_bid_ask');
+  }
+  assert.equal(restored.ticks[0].bid, ticksWithoutLast[0].bid);
+});
+
+test('Cloud Data Layer: deleteUserCloudDataset deletes the manifest and every chunk, and private datasets block other accounts & admins', async () => {
+  const t1Db = traderDb(TRADER1_UID, 't1@example.com');
+  const t2Db = traderDb(TRADER2_UID, 't2@example.com');
+  const admDb = adminDb();
+
+  const ticks = makeDailyTicks({
+    symbol: 'XAUUSD',
+    startYear: 2026,
+    startMonthZero: 6,
+    startDay: 1,
+    days: 3,
+    baseBid: 2650,
+  });
+  const saveRes = await saveUserCloudDataset({
+    uid: TRADER1_UID,
+    dataset: makeDatasetInfo('XAUUSD', 'authentic_bid_ask', ticks.length),
+    ticks,
+    firestoreDb: t1Db,
+  });
+  assert.equal(saveRes.ok, true);
+  const manifest = saveRes.manifest!;
+
+  // Other user & Admin CANNOT read, fetch, overwrite, or delete Trader 1's private dataset via real functions
+  for (const foreignDb of [t2Db, admDb]) {
+    await assert.rejects(
+      () => loadUserCloudDatasets(TRADER1_UID, { firestoreDb: foreignDb }),
+      /false for 'list'|permission-denied/i
+    );
+    await assert.rejects(
+      () =>
+        fetchUserCloudDatasetTicksWindow({
+          uid: TRADER1_UID,
+          manifest,
+          firestoreDb: foreignDb,
+        }),
+      /false for 'get'|permission-denied/i
+    );
+    const foreignWrite = await saveUserCloudDataset({
+      uid: TRADER1_UID,
+      dataset: makeDatasetInfo('XAUUSD', 'authentic_bid_ask', ticks.length),
+      ticks,
+      firestoreDb: foreignDb,
+    });
+    assert.equal(foreignWrite.ok, false);
+
+    const foreignDelete = await deleteUserCloudDataset(TRADER1_UID, 'XAUUSD', {
+      firestoreDb: foreignDb,
+    });
+    assert.equal(foreignDelete.ok, false);
+  }
+
+  // Owner deletion removes manifest and all 3 chunks cleanly
+  const delRes = await deleteUserCloudDataset(TRADER1_UID, 'XAUUSD', { firestoreDb: t1Db });
+  assert.equal(delRes.ok, true, delRes.error);
+  assert.equal(delRes.deletedChunks, 3);
+
+  const afterLoad = await loadUserCloudDatasets(TRADER1_UID, { firestoreDb: t1Db });
+  assert.equal(afterLoad.length, 0);
+
+  const manifestSnap = await getDoc(doc(t1Db, 'users', TRADER1_UID, 'datasets', 'XAUUSD'));
+  assert.equal(manifestSnap.exists(), false);
+
+  const chunksSnap = await getDocs(
+    query(
+      collection(t1Db, 'users', TRADER1_UID, 'datasets', 'XAUUSD', 'chunks'),
+      where('ownerId', '==', TRADER1_UID)
+    )
+  );
+  assert.equal(chunksSnap.size, 0);
+});

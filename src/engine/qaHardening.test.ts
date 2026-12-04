@@ -102,7 +102,7 @@ test('Data Integrity: headerless ISO-8601 CSV preserves row 0, rejects corrupt q
   assert.equal(dirtyRes.ticks[1].timestampUtc, 1788220860 * 1000);
   assert.equal(dirtyRes.ticks[1].last, 1.0852);
   assert.equal(dirtyRes.ticks[1].volume, 1.0);
-  assert.match(dirtyRes.fingerprint, /^[0-9a-f]{16}$/);
+  assert.match(dirtyRes.fingerprint, /^[0-9a-f]{64}$/);
 
   const summaryA = buildDataQualitySummary(dirtyRes);
   // Equivalent ordered valid ticks yield identical deterministic fingerprint

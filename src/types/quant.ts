@@ -493,6 +493,7 @@ export interface DatasetInfo {
   storageScope?: DatasetStorageScope;
   cloudChunkCount?: number;
   cloudSyncedAt?: string;
+  cloudFingerprint?: string;
   isSynthetic: boolean;
   isIncomplete: boolean;
   provider: string;
