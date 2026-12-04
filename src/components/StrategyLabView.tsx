@@ -14,6 +14,7 @@ import { PRESET_STRATEGIES } from '../engine/presets';
 import { generateMt5TesterIni, parseMql5Source } from '../engine/mt5Bridge';
 import { parsePineScript } from '../engine/pineRuntime';
 import { generateMt5SetFile } from '../engine/strategyImport';
+import { downloadTextFile } from '../engine/reportExports';
 
 interface StrategyLabViewProps {
   activeStrategy: StrategyDefinition;
@@ -44,25 +45,32 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
   onImportMt5Report,
 }) => {
   const [codeDraft, setCodeDraft] = useState<string>(activeStrategy.code);
+  const [paramsDraft, setParamsDraft] = useState(activeStrategy.params);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [labFeedback, setLabFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [mt5ReportMsg, setMt5ReportMsg] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const reportInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     setCodeDraft(activeStrategy.code);
+    setParamsDraft(activeStrategy.params);
+    setConfirmDelete(false);
     setMt5ReportMsg(null);
-  }, [activeStrategy.id, activeStrategy.code]);
+  }, [activeStrategy.id, activeStrategy.code, activeStrategy.params]);
+
+  const isDirty = codeDraft !== activeStrategy.code;
 
   const buildUpdatedStrategyFromDraft = (): StrategyDefinition => {
     if (activeStrategy.engine === 'pine') {
       const parsed = parsePineScript(codeDraft);
       const mergedParams = parsed.params.map((np) => {
-        const old = activeStrategy.params.find((op) => op.key === np.key && op.type === np.type);
+        const old = paramsDraft.find((op) => op.key === np.key && op.type === np.type);
         return old ? { ...np, value: old.value } : np;
       });
       return {
         ...activeStrategy,
-        name: parsed.name,
+        name: parsed.name || activeStrategy.name,
         version: parsed.version,
         code: codeDraft,
         params: mergedParams,
@@ -73,12 +81,12 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
 
     const parsed = parseMql5Source(codeDraft, activeStrategy.name);
     const mergedParams = parsed.params.map((np) => {
-      const old = activeStrategy.params.find((op) => op.key === np.key && op.type === np.type);
+      const old = paramsDraft.find((op) => op.key === np.key && op.type === np.type);
       return old ? { ...np, value: old.value } : np;
     });
     return {
       ...activeStrategy,
-      name: parsed.name,
+      name: parsed.name || activeStrategy.name,
       version: parsed.version,
       code: codeDraft,
       params: mergedParams,
@@ -89,8 +97,22 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
   };
 
   const handleCompileAndSave = () => {
+    if (!codeDraft.trim()) {
+      setLabFeedback({
+        ok: false,
+        text: 'Cannot save an empty strategy script. Enter valid MQL5 or Pine Script source code.',
+      });
+      return;
+    }
     const updated = buildUpdatedStrategyFromDraft();
     onUpdateStrategy(updated);
+    const errCount = updated.diagnostics.filter((d) => d.severity === 'error').length;
+    setLabFeedback({
+      ok: updated.compiledValid,
+      text: updated.compiledValid
+        ? `Compiled & saved "${updated.name}" (${updated.params.length} inputs extracted).`
+        : `Saved "${updated.name}" with ${errCount} compile error${errCount === 1 ? '' : 's'} — review diagnostics below before backtesting.`,
+    });
   };
 
   const handleCreateNew = (engine: 'pine' | 'mt5') => {
@@ -141,21 +163,52 @@ void OnTick() { }`;
     };
     onReplaceWithNewStrategy(created);
     setCodeDraft(defaultCode);
+    setParamsDraft(created.params);
+    setLabFeedback({
+      ok: true,
+      text: `Created new ${engine === 'pine' ? 'Pine Script' : 'MQL5 EA'} strategy "${created.name}".`,
+    });
   };
 
   const handleUploadScript = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const text = await file.text();
-    onImportStrategyFile(file.name, text);
-    setCodeDraft(text);
-    setMt5ReportMsg(null);
+    if (file.size === 0) {
+      setLabFeedback({ ok: false, text: `${file.name}: Imported file is empty.` });
+      e.target.value = '';
+      return;
+    }
+    try {
+      const text = await file.text();
+      if (!text.trim()) {
+        setLabFeedback({ ok: false, text: `${file.name}: Strategy file contains no source code.` });
+        e.target.value = '';
+        return;
+      }
+      const imported = onImportStrategyFile(file.name, text);
+      setCodeDraft(imported.code);
+      setParamsDraft(imported.params);
+      setMt5ReportMsg(null);
+      setLabFeedback({
+        ok: imported.compiledValid,
+        text: imported.compiledValid
+          ? `Imported & saved "${imported.name}" (${imported.params.length} inputs).`
+          : `Imported "${imported.name}" with compile diagnostics — inspect errors below.`,
+      });
+    } catch {
+      setLabFeedback({ ok: false, text: `Failed to read strategy file ${file.name}.` });
+    }
     e.target.value = '';
   };
 
   const handleUploadMt5Report = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (file.size === 0) {
+      setMt5ReportMsg(`${file.name}: File is empty.`);
+      e.target.value = '';
+      return;
+    }
     const html = await file.text();
     try {
       if (onImportMt5Report) {
@@ -187,28 +240,21 @@ void OnTick() { }`;
           strategyId: activeStrategy.id,
           strategyName: activeStrategy.name,
           engine: 'mt5',
-          params: Object.fromEntries(activeStrategy.params.map((p) => [p.key, p.value])),
+          params: Object.fromEntries(paramsDraft.map((p) => [p.key, p.value])),
         })
       : null;
 
   const handleDownloadSet = () => {
-    const setText = generateMt5SetFile(activeStrategy, {
+    const draftStrat = { ...activeStrategy, params: paramsDraft };
+    const setText = generateMt5SetFile(draftStrat, {
       ...config,
       strategyId: activeStrategy.id,
       strategyName: activeStrategy.name,
       engine: activeStrategy.engine,
-      params: Object.fromEntries(activeStrategy.params.map((p) => [p.key, p.value])),
+      params: Object.fromEntries(paramsDraft.map((p) => [p.key, p.value])),
     });
     const safeName = activeStrategy.name.replace(/[^a-zA-Z0-9_-]+/g, '_');
-    const blob = new Blob([setText], { type: 'text/plain' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${safeName}_${config.symbol}.set`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    downloadTextFile(setText, `${safeName}_${config.symbol}.set`, 'text/plain');
   };
 
   return (
@@ -288,15 +334,41 @@ void OnTick() { }`;
                 ))}
               </select>
               {onDeleteSavedStrategy && savedStrategies.some((s) => s.id === activeStrategy.id) && (
-                <button
-                  type="button"
-                  title="Delete active strategy from saved library"
-                  aria-label="Delete active strategy from saved library"
-                  onClick={() => onDeleteSavedStrategy(activeStrategy.id)}
-                  className="p-2 text-slate-500 hover:text-rose-600 hover:bg-rose-50 border border-slate-200 rounded-full cursor-pointer"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
+                confirmDelete ? (
+                  <div className="inline-flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onDeleteSavedStrategy(activeStrategy.id);
+                        setConfirmDelete(false);
+                        setLabFeedback({
+                          ok: true,
+                          text: `Removed "${activeStrategy.name}" from Saved Library.`,
+                        });
+                      }}
+                      className="px-2.5 py-1.5 text-[11px] font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-full cursor-pointer"
+                    >
+                      Confirm Delete
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDelete(false)}
+                      className="px-2 py-1.5 text-[11px] text-slate-600 hover:text-slate-900 rounded-full cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    title="Delete active strategy from saved library"
+                    aria-label="Delete active strategy from saved library"
+                    onClick={() => setConfirmDelete(true)}
+                    className="p-2 text-slate-500 hover:text-rose-600 hover:bg-rose-50 border border-slate-200 rounded-full cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )
               )}
             </div>
           )}
@@ -314,14 +386,22 @@ void OnTick() { }`;
           <button
             type="button"
             onClick={handleCompileAndSave}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-full whitespace-nowrap shrink-0 cursor-pointer"
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-full whitespace-nowrap shrink-0 cursor-pointer border ${
+              isDirty
+                ? 'text-amber-900 bg-amber-100 hover:bg-amber-200 border-amber-300'
+                : 'text-slate-800 bg-slate-100 hover:bg-slate-200 border-slate-300'
+            }`}
           >
             <FileCode2 className="w-3.5 h-3.5" />
-            <span>Validate &amp; Save</span>
+            <span>{isDirty ? 'Save Unsaved Changes' : 'Validate & Save'}</span>
           </button>
           <button
             type="button"
             onClick={() => {
+              if (!codeDraft.trim()) {
+                setLabFeedback({ ok: false, text: 'Source code is empty.' });
+                return;
+              }
               const updated = buildUpdatedStrategyFromDraft();
               onUpdateStrategy(updated);
               onLoadAndRunInWorkspace(updated);
@@ -333,6 +413,24 @@ void OnTick() { }`;
           </button>
         </div>
       </div>
+
+      {labFeedback && (
+        <div
+          role="status"
+          className={`rounded-xl px-4 py-2.5 text-xs border flex items-center gap-2 ${
+            labFeedback.ok
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+              : 'bg-rose-50 border-rose-200 text-rose-900'
+          }`}
+        >
+          {labFeedback.ok ? (
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+          ) : (
+            <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+          )}
+          <span>{labFeedback.text}</span>
+        </div>
+      )}
 
       {/* Main Split: Dark Spotlight Source Editor (like Panel 3 Dark Card) + White Inputs Bento */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
@@ -346,6 +444,11 @@ void OnTick() { }`;
                   ? `Pine Script ${activeStrategy.version}`
                   : `MQL5 Expert Advisor v${activeStrategy.version}`}
               </span>
+              {isDirty && (
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-400/20 text-amber-200 border border-amber-400/30">
+                  Unsaved Edits
+                </span>
+              )}
             </div>
             <div className="text-[11px] font-mono text-slate-400 tabular-nums">
               {codeDraft.split('\n').length} lines
@@ -403,13 +506,13 @@ void OnTick() { }`;
               </p>
             </div>
 
-            {activeStrategy.params.length === 0 ? (
+            {paramsDraft.length === 0 ? (
               <p className="text-xs text-slate-500">
                 No input parameters declared. Add input declarations and click Validate &amp; Save.
               </p>
             ) : (
               <div className="space-y-3 max-h-96 overflow-y-auto pr-1">
-                {activeStrategy.params.map((p) => (
+                {paramsDraft.map((p) => (
                   <div key={p.key} className="flex items-center justify-between gap-3">
                     <label
                       htmlFor={`lab-param-${p.key}`}
@@ -424,9 +527,10 @@ void OnTick() { }`;
                         type="checkbox"
                         checked={Boolean(p.value)}
                         onChange={(e) => {
-                          const updatedParams = activeStrategy.params.map((item) =>
+                          const updatedParams = paramsDraft.map((item) =>
                             item.key === p.key ? { ...item, value: e.target.checked } : item
                           );
+                          setParamsDraft(updatedParams);
                           onUpdateStrategy({ ...activeStrategy, params: updatedParams });
                         }}
                         className="h-4 w-4 accent-sky-600 rounded"
@@ -437,10 +541,13 @@ void OnTick() { }`;
                         type="text"
                         value={String(p.value)}
                         onChange={(e) => {
-                          const updatedParams = activeStrategy.params.map((item) =>
+                          const updatedParams = paramsDraft.map((item) =>
                             item.key === p.key ? { ...item, value: e.target.value } : item
                           );
-                          onUpdateStrategy({ ...activeStrategy, params: updatedParams });
+                          setParamsDraft(updatedParams);
+                        }}
+                        onBlur={() => {
+                          onUpdateStrategy({ ...activeStrategy, params: paramsDraft });
                         }}
                         className="w-28 bg-slate-50 border border-slate-300 rounded-md px-2.5 py-1 text-xs font-mono text-slate-900"
                       />
@@ -455,10 +562,13 @@ void OnTick() { }`;
                         onChange={(e) => {
                           const num = parseFloat(e.target.value);
                           if (!Number.isFinite(num)) return;
-                          const updatedParams = activeStrategy.params.map((item) =>
+                          const updatedParams = paramsDraft.map((item) =>
                             item.key === p.key ? { ...item, value: num } : item
                           );
-                          onUpdateStrategy({ ...activeStrategy, params: updatedParams });
+                          setParamsDraft(updatedParams);
+                        }}
+                        onBlur={() => {
+                          onUpdateStrategy({ ...activeStrategy, params: paramsDraft });
                         }}
                         className="w-24 bg-slate-50 border border-slate-300 rounded-md px-2.5 py-1 text-xs font-mono tabular-nums text-right text-slate-900"
                       />

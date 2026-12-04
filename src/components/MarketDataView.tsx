@@ -31,6 +31,7 @@ import {
   filterTicksByDateWindow,
   validateDateWindow,
 } from '../engine/archiveManagement';
+import { downloadTextFile } from '../engine/reportExports';
 import type { IntegrationSystemStatus } from '../engine/providerContracts';
 
 function describeQuoteProvenance(qp: TickQuoteProvenance): { label: string; style: string } {
@@ -148,13 +149,11 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
   cloudUserManifests = {},
   onSelectSymbol,
   onUpdateDateWindow,
-  onSyncLiveMarket,
   onHydrateArchiveWindow,
   onLoadCustomTicks,
   onDeleteDatasetOverride,
   onOpenSection,
 }) => {
-  const [syncing, setSyncing] = useState(false);
   const [hydratingArchive, setHydratingArchive] = useState(false);
   const [deletingSymbol, setDeletingSymbol] = useState<string | null>(null);
   const [windowFrom, setWindowFrom] = useState(activeDateFrom);
@@ -214,14 +213,6 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
   );
   const displayTicks = windowedTicks.length > 0 ? windowedTicks : [];
 
-  const handleLiveSync = async () => {
-    setSyncing(true);
-    setStatusMessage(null);
-    const res = await onSyncLiveMarket(selectedSymbol);
-    setStatusMessage({ text: res.message, ok: res.ok });
-    setSyncing(false);
-  };
-
   const handleApplyWindow = () => {
     if (!windowValidation.valid) {
       setStatusMessage({
@@ -268,41 +259,48 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
   const handleCsvUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const rawTarget = customUploadSymbol.trim() || selectedSymbol;
-    const targetSymbol = sanitizeUserDatasetSymbol(rawTarget);
-    const text = await file.text();
-    const summary = parseCsvTicks(text, targetSymbol, `CSV: ${file.name}`);
-    const warningSuffix =
-      summary.validationWarnings.length > 0
-        ? ` Warnings: ${summary.validationWarnings.slice(0, 3).join(' ')}`
-        : '';
-
-    if (summary.ticks.length === 0) {
+    if (file.size === 0) {
       setStatusMessage({
         ok: false,
-        text: `No valid tick rows parsed from ${file.name} for ${targetSymbol} (${summary.recordsReceived} rows inspected, ${summary.recordsRejected} rejected). Expected CSV columns: timestamp,bid,ask,last,volume.${warningSuffix}`,
+        text: `${file.name}: CSV file is empty.`,
       });
-    } else {
-      onLoadCustomTicks(targetSymbol, summary, `Uploaded CSV: ${file.name}`);
-      setCustomUploadSymbol('');
+      e.target.value = '';
+      return;
+    }
+    const rawTarget = customUploadSymbol.trim() || selectedSymbol;
+    const targetSymbol = sanitizeUserDatasetSymbol(rawTarget);
+    try {
+      const text = await file.text();
+      const summary = parseCsvTicks(text, targetSymbol, `CSV: ${file.name}`);
+      const warningSuffix =
+        summary.validationWarnings.length > 0
+          ? ` Warnings: ${summary.validationWarnings.slice(0, 3).join(' ')}`
+          : '';
+
+      if (summary.ticks.length === 0) {
+        setStatusMessage({
+          ok: false,
+          text: `No valid tick rows parsed from ${file.name} for ${targetSymbol} (${summary.recordsReceived} rows inspected, ${summary.recordsRejected} rejected). Expected CSV columns: timestamp,bid,ask,last,volume.${warningSuffix}`,
+        });
+      } else {
+        onLoadCustomTicks(targetSymbol, summary, `Uploaded CSV: ${file.name}`);
+        setCustomUploadSymbol('');
+        setStatusMessage({
+          ok: true,
+          text: `Ingested ${summary.recordsAccepted}/${summary.recordsReceived} rows into ${targetSymbol} (${summary.recordsRejected} rejected, ${summary.recordsNormalized} normalized, ${summary.gapsDetected} gaps; fingerprint ${summary.fingerprint}). Cloud/browser persistence runs in the background.${warningSuffix}`,
+        });
+      }
+    } catch {
       setStatusMessage({
-        ok: true,
-        text: `Ingested ${summary.recordsAccepted}/${summary.recordsReceived} rows into ${targetSymbol} (${summary.recordsRejected} rejected, ${summary.recordsNormalized} normalized, ${summary.gapsDetected} gaps; fingerprint ${summary.fingerprint}). Cloud/browser persistence runs in the background.${warningSuffix}`,
+        ok: false,
+        text: `Unable to read file ${file.name}.`,
       });
     }
     e.target.value = '';
   };
 
   const triggerDownload = (content: string, mime: string, filename: string) => {
-    const blob = new Blob([content], { type: mime });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    downloadTextFile(content, filename, mime);
   };
 
   const handleExportNormalizedCsv = () => {
@@ -427,12 +425,17 @@ export const MarketDataView: React.FC<MarketDataViewProps> = ({
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <button
             type="button"
-            onClick={handleLiveSync}
-            disabled={syncing}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-cyan-100 bg-white/10 hover:bg-white/15 border border-cyan-400/30 disabled:opacity-50 rounded-full whitespace-nowrap cursor-pointer"
+            onClick={() => {
+              setStatusMessage({
+                ok: false,
+                text: 'Live market feeds are disconnected in this workflow. Select a Synthetic Sandbox preset or upload a historical Broker Tick CSV.',
+              });
+            }}
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-slate-300 bg-white/5 border border-white/15 rounded-full whitespace-nowrap cursor-pointer"
+            title="Live external market feeds remain disconnected; use synthetic presets or uploaded CSVs"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
-            <span>{syncing ? 'Syncing Public Feed...' : `Sync Live History (${selectedSymbol})`}</span>
+            <RefreshCw className="w-3.5 h-3.5 opacity-60" />
+            <span>Live Feeds Disconnected</span>
           </button>
 
           <input

@@ -585,6 +585,21 @@ export interface OptimisationSearchSummary {
   foundProfitable: boolean;
   pboEstimatePct?: number | null;
   elapsedMs: number;
+  // Traceability metadata linking optimisation results to exact inputs & dataset provenance
+  strategyId?: string;
+  strategyName?: string;
+  symbol?: string;
+  timeframe?: Timeframe;
+  dateFrom?: string;
+  dateTo?: string;
+  initialCapital?: number;
+  modellingMode?: ModellingMode;
+  provider?: string;
+  provenanceType?: DatasetProvenanceType;
+  quoteProvenance?: TickQuoteProvenance;
+  isSyntheticData?: boolean;
+  datasetFingerprint?: string;
+  createdAt?: string;
 }
 
 export interface GeminiAxisDirective {

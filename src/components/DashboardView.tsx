@@ -20,6 +20,7 @@ import {
 import { PRESET_STRATEGIES } from '../engine/presets';
 import { generateMt5SetFile } from '../engine/strategyImport';
 import { getModellingLabel, resolveModellingMode } from '../engine/mt5Bridge';
+import { doesOptimisationMatchContext, downloadTextFile } from '../engine/reportExports';
 
 interface DashboardViewProps {
   recentResults: BacktestResult[];
@@ -36,6 +37,7 @@ interface DashboardViewProps {
   onImportStrategyFile: (fileName: string, code: string) => void;
   onLoadTemplate: (templateId: string) => void;
   onQuickLaunchActiveEa: () => void;
+  onSelectDatasetForMarketData?: (symbol: string) => void;
 }
 
 type BarChartTab = 'monthly' | 'batches' | 'sessions';
@@ -69,54 +71,63 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onImportStrategyFile,
   onLoadTemplate,
   onQuickLaunchActiveEa,
+  onSelectDatasetForMarketData,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [barTab, setBarTab] = useState<BarChartTab>('monthly');
   const [splineMode, setSplineMode] = useState<SplineMode>('equity');
 
   const latest = activeResult || recentResults[0] || null;
-  const bestOptRun = optimisationSummary?.top10ByProfitToDrawdown[0] || null;
+  const matchingOptimisation = useMemo(
+    () =>
+      doesOptimisationMatchContext(optimisationSummary, activeStrategy.id)
+        ? optimisationSummary
+        : null,
+    [optimisationSummary, activeStrategy.id]
+  );
+  const bestOptRun = !latest ? matchingOptimisation?.top10ByProfitToDrawdown[0] || null : null;
   const totalTicks = datasets.reduce((sum, d) => sum + d.tickCount, 0);
   const avgQuality =
     datasets.reduce((sum, d) => sum + d.qualityScore, 0) / Math.max(1, datasets.length);
 
-  // Core EA telemetry derived from real results (zero fabricated numbers)
-  const initialCap = config.initialCapital;
-  const netProfit = bestOptRun
-    ? bestOptRun.netProfit
-    : latest
-      ? latest.analytics.netProfit
+  // Core EA telemetry derived strictly from persisted/user-executed records
+  const initialCap =
+    latest?.config.initialCapital ??
+    matchingOptimisation?.initialCapital ??
+    config.initialCapital;
+  const netProfit = latest
+    ? latest.analytics.netProfit
+    : bestOptRun
+      ? bestOptRun.netProfit
       : 0;
   const finalBalance = initialCap + netProfit;
-  const winRate = bestOptRun ? bestOptRun.winRate : latest ? latest.analytics.winRate : 0;
-  const profitFactor = bestOptRun
-    ? bestOptRun.profitFactor
-    : latest
-      ? latest.analytics.profitFactor
+  const winRate = latest ? latest.analytics.winRate : bestOptRun ? bestOptRun.winRate : 0;
+  const profitFactor = latest
+    ? latest.analytics.profitFactor
+    : bestOptRun
+      ? bestOptRun.profitFactor
       : 0;
-  const maxDdPct = bestOptRun
-    ? bestOptRun.maxDrawdownPct
-    : latest
-      ? latest.analytics.maxDrawdownPct
+  const maxDdPct = latest
+    ? latest.analytics.maxDrawdownPct
+    : bestOptRun
+      ? bestOptRun.maxDrawdownPct
       : 0;
-  const totalTrades = bestOptRun
-    ? bestOptRun.totalTrades
-    : latest
-      ? latest.analytics.totalTrades
+  const totalTrades = latest
+    ? latest.analytics.totalTrades
+    : bestOptRun
+      ? bestOptRun.totalTrades
       : 0;
-  const sharpe = bestOptRun
-    ? bestOptRun.sharpeRatio
-    : latest
-      ? latest.analytics.sharpeRatio
+  const sharpe = latest
+    ? latest.analytics.sharpeRatio
+    : bestOptRun
+      ? bestOptRun.sharpeRatio
       : 0;
-  const recoveryFactor = bestOptRun
-    ? bestOptRun.recoveryFactor
-    : latest
-      ? latest.analytics.maxDrawdown > 0
-        ? latest.analytics.netProfit / latest.analytics.maxDrawdown
-        : latest.analytics.netProfit > 0
-          ? 10
-          : 0
+  const recoveryFactor = latest
+    ? latest.analytics.maxDrawdown > 0
+      ? latest.analytics.netProfit / latest.analytics.maxDrawdown
+      : 0
+    : bestOptRun
+      ? bestOptRun.recoveryFactor
       : 0;
 
   // Sparkline points for top-left Hero Equity Card
@@ -216,15 +227,21 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     };
   }, [latest]);
 
-  // Execution cost & gross profit breakdown
+  // Execution cost & gross profit breakdown from recorded analytics/trades
   const costBreakdown = useMemo(() => {
     const trades = latest?.trades || [];
-    const grossWin = trades.filter((t) => t.netPnl > 0).reduce((s, t) => s + t.netPnl, 0);
-    const grossLoss = Math.abs(
-      trades.filter((t) => t.netPnl < 0).reduce((s, t) => s + t.netPnl, 0)
-    );
-    const commission = trades.reduce((s, t) => s + (t.commission || 0), 0);
-    const estSpreadCost = trades.length * config.spreadPips * config.lotSize * 1.2;
+    const grossWin = latest
+      ? latest.analytics.grossProfit
+      : trades.filter((t) => t.netPnl > 0).reduce((s, t) => s + t.netPnl, 0);
+    const grossLoss = latest
+      ? latest.analytics.grossLoss
+      : Math.abs(trades.filter((t) => t.netPnl < 0).reduce((s, t) => s + t.netPnl, 0));
+    const commission = latest
+      ? latest.analytics.totalCommission
+      : trades.reduce((s, t) => s + (t.commission || 0), 0);
+    const estSpreadCost = latest
+      ? latest.analytics.totalSpreadCost
+      : trades.reduce((s, t) => s + (t.spreadCost || 0), 0);
     const totalVolume = grossWin + grossLoss + commission + estSpreadCost;
     return {
       grossWin,
@@ -233,7 +250,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       estSpreadCost,
       totalVolume,
     };
-  }, [latest, config.spreadPips, config.lotSize]);
+  }, [latest]);
 
   // 5-Axis Radar polygon points
   const radarAxes = useMemo(() => {
@@ -310,15 +327,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const handleDownloadSet = () => {
     const content = generateMt5SetFile(activeStrategy, config, activeResult);
     const safeName = activeStrategy.name.replace(/[^a-zA-Z0-9_-]+/g, '_');
-    const blob = new Blob([content], { type: 'text/plain' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${safeName}_${config.symbol}.set`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    downloadTextFile(content, `${safeName}_${config.symbol}.set`, 'text/plain');
   };
 
   const wf = latest?.analytics.walkForward;
@@ -438,7 +447,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   {netProfit >= 0 ? '+' : '-'}${Math.abs(netProfit).toFixed(2)}
                 </div>
                 <div className="text-[11px] text-slate-400">
-                  {bestOptRun ? 'Best Swept Net Return' : 'Net Simulated Profit'} · {config.symbol} {config.timeframe}
+                  {latest
+                    ? `Net Simulated Profit · ${latest.config.symbol} ${latest.config.timeframe}`
+                    : bestOptRun
+                      ? `Best Swept Pass #${bestOptRun.passNumber} · ${matchingOptimisation?.symbol ?? config.symbol}`
+                      : `No persisted backtest yet · ${config.symbol} ${config.timeframe}`}
                 </div>
               </div>
 
@@ -1235,7 +1248,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   </thead>
                   <tbody className="divide-y divide-white/5 font-mono tabular-nums">
                     {optimisationSummary.top10ByProfitToDrawdown.map((run, idx) => (
-                      <tr key={run.id} className="hover:bg-white/[0.03]">
+                      <tr
+                        key={run.id}
+                        onClick={() => onOpenSection('optimisation')}
+                        className="hover:bg-white/[0.05] cursor-pointer"
+                        title="Open Optimisation Lab to inspect or apply this parameter set"
+                      >
                         <td className="py-2 px-4 font-semibold text-slate-200">#{idx + 1}</td>
                         <td className="py-2 px-3 text-slate-400">#{run.passNumber}</td>
                         <td className="py-2 px-3 text-right font-semibold text-cyan-300">
@@ -1343,9 +1361,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
             <div className="space-y-2.5">
               {datasets.map((ds) => (
-                <div
+                <button
                   key={ds.symbol}
-                  className="flex items-center justify-between text-xs border-b border-white/5 pb-2 last:border-b-0 last:pb-0"
+                  type="button"
+                  onClick={() => {
+                    if (onSelectDatasetForMarketData) {
+                      onSelectDatasetForMarketData(ds.symbol);
+                    } else {
+                      onOpenSection('market-data');
+                    }
+                  }}
+                  className="w-full text-left flex items-center justify-between text-xs border-b border-white/5 pb-2 last:border-b-0 last:pb-0 hover:bg-white/[0.04] rounded px-1.5 py-1 transition-colors cursor-pointer"
                 >
                   <div>
                     <div className="font-mono font-medium text-slate-200">{ds.symbol}</div>
@@ -1359,7 +1385,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     </div>
                     <div className="text-[11px] text-slate-500">{ds.avgSpreadPips}p spread</div>
                   </div>
-                </div>
+                </button>
               ))}
             </div>
           </div>

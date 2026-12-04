@@ -1968,6 +1968,20 @@ export function runOptimisationSearch(
     foundProfitable,
     pboEstimatePct,
     elapsedMs: Math.max(1, Math.round(t1 - t0)),
+    strategyId: strategy.id,
+    strategyName: strategy.name,
+    symbol: cleanConfig.symbol,
+    timeframe: cleanConfig.timeframe,
+    dateFrom: cleanConfig.dateFrom,
+    dateTo: cleanConfig.dateTo,
+    initialCapital: cleanConfig.initialCapital,
+    modellingMode: resolveModellingMode(cleanConfig),
+    provider: dataset.provider,
+    provenanceType: dataset.provenanceType,
+    quoteProvenance: dataset.quoteProvenance,
+    isSyntheticData: dataset.isSynthetic,
+    datasetFingerprint: dataset.dataQualityReport?.fingerprint ?? dataset.cloudFingerprint,
+    createdAt: new Date().toISOString(),
   };
 }
 
@@ -2342,6 +2356,20 @@ export async function runOptimisationSearchAsync(
     foundProfitable,
     pboEstimatePct,
     elapsedMs: Math.max(1, Math.round(t1 - t0)),
+    strategyId: strategy.id,
+    strategyName: strategy.name,
+    symbol: cleanConfig.symbol,
+    timeframe: cleanConfig.timeframe,
+    dateFrom: cleanConfig.dateFrom,
+    dateTo: cleanConfig.dateTo,
+    initialCapital: cleanConfig.initialCapital,
+    modellingMode: resolveModellingMode(cleanConfig),
+    provider: dataset.provider,
+    provenanceType: dataset.provenanceType,
+    quoteProvenance: dataset.quoteProvenance,
+    isSyntheticData: dataset.isSynthetic,
+    datasetFingerprint: dataset.dataQualityReport?.fingerprint ?? dataset.cloudFingerprint,
+    createdAt: new Date().toISOString(),
   };
 }
 
@@ -2409,7 +2437,32 @@ export function exportReportCsv(result: BacktestResult): string {
     'Net PnL',
     'Return %',
     'Exit Reason',
+    'Spread Cost',
+    'Swap Cost',
+    'Strategy',
+    'Symbol',
+    'Timeframe',
+    'Date From',
+    'Date To',
+    'Provider',
+    'Provenance',
+    'Synthetic Data',
+    'Dataset Fingerprint',
   ].join(',');
+
+  const fmtNum = (val: number | null | undefined, dec: number): string =>
+    typeof val === 'number' && Number.isFinite(val) ? val.toFixed(dec) : '0.00';
+
+  const priceDec =
+    result.config.symbol.includes('JPY') || result.config.symbol.includes('XAU')
+      ? 3
+      : result.config.symbol.endsWith('USDT')
+        ? 2
+        : 5;
+
+  const provLabel =
+    result.dataQuality.summary?.quoteProvenance ?? result.provenanceType ?? 'unknown';
+  const fingerprint = result.dataQuality.summary?.fingerprint ?? '';
 
   const rows = result.trades.map((t) => {
     const entryIso =
@@ -2421,17 +2474,28 @@ export function exportReportCsv(result: BacktestResult): string {
       escapeCsvCell(t.direction.toUpperCase()),
       escapeCsvCell(entryIso),
       escapeCsvCell(exitIso),
-      t.entryPrice.toFixed(5),
-      t.exitPrice.toFixed(5),
-      t.volume.toFixed(2),
-      t.sl !== null ? t.sl.toFixed(5) : '',
-      t.tp !== null ? t.tp.toFixed(5) : '',
-      t.grossPnl.toFixed(2),
-      t.commission.toFixed(2),
-      t.slippageCost.toFixed(2),
-      t.netPnl.toFixed(2),
-      t.returnPct.toFixed(2),
+      fmtNum(t.entryPrice, priceDec),
+      fmtNum(t.exitPrice, priceDec),
+      fmtNum(t.volume, 2),
+      t.sl !== null && Number.isFinite(t.sl) ? t.sl.toFixed(priceDec) : '',
+      t.tp !== null && Number.isFinite(t.tp) ? t.tp.toFixed(priceDec) : '',
+      fmtNum(t.grossPnl, 2),
+      fmtNum(t.commission, 2),
+      fmtNum(t.slippageCost, 2),
+      fmtNum(t.netPnl, 2),
+      fmtNum(t.returnPct, 2),
       escapeCsvCell(t.exitReason),
+      fmtNum(t.spreadCost, 2),
+      fmtNum(t.swapCost ?? 0, 2),
+      escapeCsvCell(result.config.strategyName),
+      escapeCsvCell(result.config.symbol),
+      escapeCsvCell(result.config.timeframe),
+      escapeCsvCell(result.config.dateFrom),
+      escapeCsvCell(result.config.dateTo),
+      escapeCsvCell(result.dataQuality.provider || result.config.provider),
+      escapeCsvCell(provLabel),
+      result.isSyntheticData ? 'true' : 'false',
+      escapeCsvCell(fingerprint),
     ].join(',');
   });
 

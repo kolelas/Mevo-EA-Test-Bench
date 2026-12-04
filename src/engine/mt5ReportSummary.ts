@@ -451,7 +451,7 @@ export function buildFullMt5ReportFromBacktest(
     equityDdRelPct: a.maxDrawdownPct,
     equityDdRelAbs: a.maxDrawdown,
     profitFactor: a.profitFactor,
-    recoveryFactor: a.maxDrawdown > 0 ? a.netProfit / a.maxDrawdown : a.netProfit > 0 ? 5 : 0,
+    recoveryFactor: a.maxDrawdown > 0 ? a.netProfit / a.maxDrawdown : 0,
     ahpr,
     ahprPct: (ahpr - 1) * 100,
     ghpr,

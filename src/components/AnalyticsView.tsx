@@ -17,12 +17,12 @@ import {
   WalkForwardReport,
 } from '../types/quant';
 import { exportReportCsv, exportReportHtml } from '../engine/backtestEngine';
+import { downloadTextFile, exportReportJson } from '../engine/reportExports';
 import { axesConfigToOptimisationAxes, buildGenericAxesConfig } from '../engine/genericOptimiser';
 import { getModellingLabel, resolveModellingMode } from '../engine/mt5Bridge';
 import {
   buildFullMt5ReportFromBacktest,
   buildNonTechnicalSummary,
-  EXACT_MT5_UPLOADED_REPORT,
   FullMt5ReportModel,
 } from '../engine/mt5ReportSummary';
 import { PRESET_DATASETS } from '../engine/presets';
@@ -35,82 +35,71 @@ import { Mt5FullReportView } from './Mt5FullReportView';
 
 interface AnalyticsViewProps {
   result: BacktestResult | null;
+  recentResults?: BacktestResult[];
   strategy?: StrategyDefinition;
   dataset?: DatasetInfo;
   activeTicks?: TickRecord[];
-  preferBenchmarkReport?: boolean;
+  onSelectResult?: (result: BacktestResult) => void;
   onImportMt5Report?: (html: string) => Promise<{ ok: boolean; message: string }>;
   onGoToWorkspace: () => void;
 }
 
 type AudienceMode = 'simple' | 'technical';
-type ReportSource = 'uploaded_mt5' | 'active_backtest';
 
 export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   result,
+  recentResults = [],
   strategy,
   dataset,
   activeTicks,
-  preferBenchmarkReport = true,
+  onSelectResult,
   onImportMt5Report,
   onGoToWorkspace,
 }) => {
   const [audienceMode, setAudienceMode] = useState<AudienceMode>('simple');
-  const [reportSource, setReportSource] = useState<ReportSource>(
-    preferBenchmarkReport || !result ? 'uploaded_mt5' : 'active_backtest'
-  );
   const [wfMode, setWfMode] = useState<'rolling' | 'anchored'>('rolling');
   const [wfReport, setWfReport] = useState<WalkForwardReport | null>(null);
   const [importStatus, setImportStatus] = useState<{ ok: boolean; text: string } | null>(null);
   const mt5ReportInputRef = useRef<HTMLInputElement>(null);
 
-  useEffect(() => {
-    setWfReport(null);
-  }, [result?.id, strategy?.id]);
+  const selectedResult = result || recentResults[0] || null;
 
   useEffect(() => {
-    if (!preferBenchmarkReport && result) {
-      setReportSource('active_backtest');
-    } else if (preferBenchmarkReport) {
-      setReportSource('uploaded_mt5');
-    }
-  }, [preferBenchmarkReport, result?.id]);
+    setWfReport(null);
+  }, [selectedResult?.id, strategy?.id]);
 
   const handleMt5ReportUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || !onImportMt5Report) return;
+    if (file.size === 0) {
+      setImportStatus({ ok: false, text: `${file.name}: File is empty.` });
+      e.target.value = '';
+      return;
+    }
     const html = await file.text();
     const res = await onImportMt5Report(html);
     setImportStatus({ ok: res.ok, text: `${file.name}: ${res.message}` });
-    if (res.ok) {
-      setReportSource('active_backtest');
-    }
     e.target.value = '';
   };
 
-  const effectiveSource: ReportSource =
-    reportSource === 'active_backtest' && result ? 'active_backtest' : 'uploaded_mt5';
-
-  const activeReport: FullMt5ReportModel = useMemo(() => {
-    if (effectiveSource === 'active_backtest' && result) {
-      return buildFullMt5ReportFromBacktest(result);
-    }
-    return EXACT_MT5_UPLOADED_REPORT;
-  }, [effectiveSource, result]);
+  const activeReport: FullMt5ReportModel | null = useMemo(() => {
+    if (!selectedResult) return null;
+    return buildFullMt5ReportFromBacktest(selectedResult);
+  }, [selectedResult]);
 
   const handleRunWalkForward = (modeOverride?: 'rolling' | 'anchored') => {
-    if (!result || !strategy || !activeTicks || activeTicks.length < 120) return;
+    if (!selectedResult || !strategy || !activeTicks || activeTicks.length < 120) return;
     const targetMode = modeOverride ?? wfMode;
     const targetDs =
       dataset ||
-      PRESET_DATASETS.find((d) => d.symbol === result.config.symbol) ||
+      PRESET_DATASETS.find((d) => d.symbol === selectedResult.config.symbol) ||
       PRESET_DATASETS[0];
     const axes = axesConfigToOptimisationAxes(buildGenericAxesConfig(strategy, 'standard')).slice(0, 4);
     const report = runWalkForwardValidation(
       strategy,
       targetDs,
       activeTicks,
-      result.config,
+      selectedResult.config,
       axes,
       {
         mode: targetMode,
@@ -123,30 +112,80 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   };
 
   const simpleSummary = useMemo(
-    () => buildNonTechnicalSummary(activeReport),
+    () => (activeReport ? buildNonTechnicalSummary(activeReport) : null),
     [activeReport]
   );
 
   const causalTradeRegimes = useMemo(() => {
-    if (!result || result.bars.length === 0 || result.trades.length === 0) return undefined;
-    const { barRegimes } = classifyBarRegimes(result.bars);
-    return result.trades.map(
+    if (!selectedResult || selectedResult.bars.length === 0 || selectedResult.trades.length === 0)
+      return undefined;
+    const { barRegimes } = classifyBarRegimes(selectedResult.bars);
+    return selectedResult.trades.map(
       (t) => barRegimes[Math.max(0, Math.min(barRegimes.length - 1, t.entryBarIndex))] || 'ranging_low_vol'
     );
-  }, [result]);
+  }, [selectedResult]);
 
-  const triggerDownload = (content: string, filename: string, mime: string) => {
-    const blob = new Blob([content], { type: mime });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = filename;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
-  };
+  if (!selectedResult || !activeReport || !simpleSummary) {
+    return (
+      <div className="p-4 sm:p-6 space-y-5 text-slate-900">
+        <div className="card-white-bento rounded-2xl p-8 text-center space-y-4">
+          <div className="mx-auto w-12 h-12 rounded-2xl bg-slate-100 border border-slate-200 flex items-center justify-center text-slate-600">
+            <FileBarChart2 className="w-6 h-6" />
+          </div>
+          <div className="space-y-1.5 max-w-lg mx-auto">
+            <h2 className="text-lg font-bold text-slate-900">
+              No Completed Backtest or MT5 Report Available
+            </h2>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Analytics displays metrics strictly from real completed backtests or uploaded MetaTrader 5 HTML reports. Run a backtest in Workspace or import an MT5 report to inspect performance and Monte Carlo statistics.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-2.5">
+            <button
+              type="button"
+              onClick={onGoToWorkspace}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0F233C] hover:bg-sky-700 rounded-full cursor-pointer"
+            >
+              <span>Open Backtest Workspace</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+            {onImportMt5Report && (
+              <>
+                <input
+                  ref={mt5ReportInputRef}
+                  type="file"
+                  accept=".htm,.html"
+                  onChange={handleMt5ReportUpload}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => mt5ReportInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-full cursor-pointer"
+                >
+                  <Upload className="w-3.5 h-3.5 text-sky-600" />
+                  <span>Import MT5 Report (.html)</span>
+                </button>
+              </>
+            )}
+          </div>
+          {importStatus && (
+            <div
+              className={`max-w-lg mx-auto rounded-xl px-4 py-2.5 text-xs border flex items-center gap-2 ${
+                importStatus.ok
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                  : 'bg-amber-50 border-amber-200 text-amber-900'
+              }`}
+            >
+              <span>{importStatus.text}</span>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
 
+  const resultForDisplay = selectedResult;
   const weekdayMaxAbs = Math.max(
     1,
     ...activeReport.byWeekday
@@ -156,7 +195,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
 
   return (
     <div className="p-4 sm:p-6 space-y-5 text-slate-900">
-      {/* Header with Audience Toggle (Simple vs Technical) & Report Source Switcher */}
+      {/* Header with Audience Toggle (Simple vs Technical) & Completed Run Selector */}
       <div className="card-white-bento rounded-2xl p-4 flex flex-col xl:flex-row xl:items-center justify-between gap-4">
         <div className="space-y-1">
           <h2 className="text-lg font-bold text-slate-900">
@@ -165,33 +204,17 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               : `Technical MT5 Performance Report — ${activeReport.sourceLabel}`}
           </h2>
           <div className="text-xs text-slate-600 flex flex-wrap items-center gap-2">
-            {effectiveSource === 'active_backtest' && result ? (
-              <>
-                <span>{result.engineVersion}</span>
-                <span aria-hidden="true">·</span>
-                <span className="font-mono font-medium text-slate-800">
-                  {result.config.symbol} {result.config.timeframe}
-                </span>
-                <span aria-hidden="true">·</span>
-                <span>Modelling: {getModellingLabel(resolveModellingMode(result.config))}</span>
-              </>
-            ) : (
-              <>
-                <span>History Quality {activeReport.historyQualityPct}%</span>
-                <span aria-hidden="true">·</span>
-                <span className="font-mono tabular-nums">
-                  {activeReport.bars.toLocaleString()} bars
-                </span>
-                <span aria-hidden="true">·</span>
-                <span className="font-mono tabular-nums">
-                  {activeReport.ticks.toLocaleString()} ticks
-                </span>
-                <span aria-hidden="true">·</span>
-                <span className="font-mono tabular-nums">
-                  {activeReport.totalTrades} trades ({activeReport.totalDeals} deals)
-                </span>
-              </>
-            )}
+            <span>{resultForDisplay.engineVersion}</span>
+            <span aria-hidden="true">·</span>
+            <span className="font-mono font-medium text-slate-800">
+              {resultForDisplay.config.symbol} {resultForDisplay.config.timeframe}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>{resultForDisplay.config.dateFrom} → {resultForDisplay.config.dateTo}</span>
+            <span aria-hidden="true">·</span>
+            <span>Modelling: {getModellingLabel(resolveModellingMode(resultForDisplay.config))}</span>
+            <span aria-hidden="true">·</span>
+            <span className="font-mono">{resultForDisplay.dataQuality.provider}</span>
           </div>
         </div>
 
@@ -226,41 +249,33 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             </button>
           </div>
 
-          {/* Report Source Selector */}
-          <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 border border-slate-200 rounded-2xl sm:rounded-full text-xs max-w-full">
+          {/* Persisted Record Switcher */}
+          {recentResults.length > 0 && onSelectResult ? (
+            <select
+              aria-label="Select persisted backtest record"
+              value={resultForDisplay.id}
+              onChange={(e) => {
+                const chosen = recentResults.find((r) => r.id === e.target.value);
+                if (chosen) onSelectResult(chosen);
+              }}
+              className="bg-white border border-slate-300 rounded-full px-3 py-1.5 text-xs text-slate-800 max-w-xs truncate cursor-pointer"
+            >
+              {recentResults.map((r) => (
+                <option key={r.id} value={r.id}>
+                  {r.config.strategyName} · {r.config.symbol} {r.config.timeframe} (
+                  {r.analytics.netProfit >= 0 ? '+' : '-'}${Math.abs(r.analytics.netProfit).toFixed(2)})
+                </option>
+              ))}
+            </select>
+          ) : (
             <button
               type="button"
-              onClick={() => setReportSource('uploaded_mt5')}
-              className={`px-3 py-1.5 rounded-full transition-colors whitespace-nowrap cursor-pointer ${
-                effectiveSource === 'uploaded_mt5'
-                  ? 'bg-white text-emerald-700 font-semibold shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
+              onClick={onGoToWorkspace}
+              className="px-3 py-1.5 text-xs text-slate-600 hover:text-slate-900 bg-slate-100 border border-slate-200 rounded-full whitespace-nowrap cursor-pointer"
             >
-              Uploaded MT5 Report (+$6,081.63)
+              Run New Test
             </button>
-            {result ? (
-              <button
-                type="button"
-                onClick={() => setReportSource('active_backtest')}
-                className={`px-3 py-1.5 rounded-full transition-colors whitespace-nowrap cursor-pointer ${
-                  effectiveSource === 'active_backtest'
-                    ? 'bg-white text-sky-700 font-semibold shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                Active Simulation
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={onGoToWorkspace}
-                className="px-3 py-1.5 text-slate-600 hover:text-slate-900 whitespace-nowrap cursor-pointer"
-              >
-                Run New Test
-              </button>
-            )}
-          </div>
+          )}
 
           {onImportMt5Report && (
             <>
@@ -282,75 +297,87 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             </>
           )}
 
-          {effectiveSource === 'active_backtest' && result && (
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => {
-                  const c = result.config;
-                  const fallbackStrat: StrategyDefinition = strategy || {
-                    id: c.strategyId,
-                    name: c.strategyName,
-                    engine: c.engine,
-                    version: '1.0',
-                    description: '',
-                    code: '',
-                    params: Object.entries(c.params).map(([key, value]) => ({
-                      key,
-                      label: key,
-                      type:
-                        typeof value === 'boolean'
-                          ? 'bool'
-                          : typeof value === 'string'
-                            ? 'string'
-                            : Number.isInteger(value)
-                              ? 'int'
-                              : 'float',
-                      defaultValue: value,
-                      value,
-                    })),
-                    compiledValid: true,
-                    diagnostics: [],
-                  };
-                  const setContent = generateMt5SetFile(fallbackStrat, c, result);
-                  const safeName = c.strategyName.replace(/[^a-zA-Z0-9_-]+/g, '_');
-                  triggerDownload(setContent, `${safeName}_${c.symbol}.set`, 'text/plain');
-                }}
-                className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-full whitespace-nowrap cursor-pointer"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>.set</span>
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  triggerDownload(
-                    exportReportCsv(result),
-                    `${result.config.symbol}_analytics.csv`,
-                    'text/csv'
-                  )
-                }
-                className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-full whitespace-nowrap cursor-pointer"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>CSV</span>
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  triggerDownload(
-                    exportReportHtml(result),
-                    `${result.config.symbol}_report.html`,
-                    'text/html'
-                  )
-                }
-                className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-white bg-[#0F233C] hover:bg-sky-700 rounded-full whitespace-nowrap cursor-pointer"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>HTML</span>
-              </button>
-            </div>
-          )}
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                const c = resultForDisplay.config;
+                const fallbackStrat: StrategyDefinition = strategy || {
+                  id: c.strategyId,
+                  name: c.strategyName,
+                  engine: c.engine,
+                  version: '1.0',
+                  description: '',
+                  code: '',
+                  params: Object.entries(c.params).map(([key, value]) => ({
+                    key,
+                    label: key,
+                    type:
+                      typeof value === 'boolean'
+                        ? 'bool'
+                        : typeof value === 'string'
+                          ? 'string'
+                          : Number.isInteger(value)
+                            ? 'int'
+                            : 'float',
+                    defaultValue: value,
+                    value,
+                  })),
+                  compiledValid: true,
+                  diagnostics: [],
+                };
+                const setContent = generateMt5SetFile(fallbackStrat, c, resultForDisplay);
+                const safeName = c.strategyName.replace(/[^a-zA-Z0-9_-]+/g, '_');
+                downloadTextFile(setContent, `${safeName}_${c.symbol}.set`, 'text/plain');
+              }}
+              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-full whitespace-nowrap cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>.set</span>
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                downloadTextFile(
+                  exportReportCsv(resultForDisplay),
+                  `${resultForDisplay.config.symbol}_${resultForDisplay.config.timeframe}_analytics.csv`,
+                  'text/csv;charset=utf-8'
+                )
+              }
+              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-full whitespace-nowrap cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>CSV</span>
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                downloadTextFile(
+                  exportReportJson(resultForDisplay),
+                  `${resultForDisplay.config.symbol}_${resultForDisplay.config.timeframe}_analytics.json`,
+                  'application/json'
+                )
+              }
+              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-sky-700 bg-sky-50 border border-sky-200 hover:bg-sky-100 rounded-full whitespace-nowrap cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>JSON</span>
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                downloadTextFile(
+                  exportReportHtml(resultForDisplay),
+                  `${resultForDisplay.config.symbol}_report.html`,
+                  'text/html'
+                )
+              }
+              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-white bg-[#0F233C] hover:bg-sky-700 rounded-full whitespace-nowrap cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>HTML</span>
+            </button>
+          </div>
         </div>
       </div>
 
@@ -564,25 +591,24 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
         <div className="space-y-5">
           <Mt5FullReportView report={activeReport} />
 
-          {effectiveSource === 'active_backtest' && result && (
-            <>
+          <>
               <section className="card-white-bento rounded-2xl p-5 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="text-sm font-bold text-slate-900">
                     Cumulative Profit Curve &amp; Trade Events
                   </h3>
                   <span className="text-xs text-slate-600 font-mono tabular-nums">
-                    Starting Capital: ${result.config.initialCapital.toLocaleString()} ·{' '}
-                    {result.trades.length} Closed Trades
+                    Starting Capital: ${resultForDisplay.config.initialCapital.toLocaleString()} ·{' '}
+                    {resultForDisplay.trades.length} Closed Trades
                   </span>
                 </div>
                 <D3EquityChart
-                  points={result.equityCurve}
-                  trades={result.trades}
-                  initialCapital={result.config.initialCapital}
+                  points={resultForDisplay.equityCurve}
+                  trades={resultForDisplay.trades}
+                  initialCapital={resultForDisplay.config.initialCapital}
                   pipSize={
                     dataset?.pipSize ??
-                    PRESET_DATASETS.find((d) => d.symbol === result.config.symbol)?.pipSize ??
+                    PRESET_DATASETS.find((d) => d.symbol === resultForDisplay.config.symbol)?.pipSize ??
                     0.0001
                   }
                   height={330}
@@ -591,7 +617,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               </section>
 
               {/* Agent 6 Statistical Audit */}
-              {result.analytics.advancedStats && (
+              {resultForDisplay.analytics.advancedStats && (
                 <section className="card-white-bento rounded-2xl p-5 space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
@@ -604,14 +630,14 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                     </div>
                     <span
                       className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border ${
-                        result.analytics.advancedStats.sampleSizeAdequacy === 'adequate'
+                        resultForDisplay.analytics.advancedStats.sampleSizeAdequacy === 'adequate'
                           ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                          : result.analytics.advancedStats.sampleSizeAdequacy === 'marginal'
+                          : resultForDisplay.analytics.advancedStats.sampleSizeAdequacy === 'marginal'
                             ? 'bg-amber-50 border-amber-200 text-amber-800'
                             : 'bg-rose-50 border-rose-200 text-rose-800'
                       }`}
                     >
-                      Sample Adequacy: {result.analytics.advancedStats.sampleSizeAdequacy.toUpperCase()} ({result.analytics.totalTrades} trades)
+                      Sample Adequacy: {resultForDisplay.analytics.advancedStats.sampleSizeAdequacy.toUpperCase()} ({resultForDisplay.analytics.totalTrades} trades)
                     </span>
                   </div>
 
@@ -619,74 +645,74 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                     {[
                       {
                         label: 'Bar Sharpe / Sortino',
-                        val: `${result.analytics.advancedStats.sharpeBarAnnualized.toFixed(2)} / ${result.analytics.advancedStats.sortinoBarAnnualized.toFixed(2)}`,
+                        val: `${resultForDisplay.analytics.advancedStats.sharpeBarAnnualized.toFixed(2)} / ${resultForDisplay.analytics.advancedStats.sortinoBarAnnualized.toFixed(2)}`,
                       },
                       {
                         label: 'Deflated Sharpe (DSR)',
-                        val: `${(result.analytics.advancedStats.deflatedSharpeRatio * 100).toFixed(1)}%`,
+                        val: `${(resultForDisplay.analytics.advancedStats.deflatedSharpeRatio * 100).toFixed(1)}%`,
                       },
                       {
                         label: 'Calmar / Ulcer Idx',
-                        val: `${result.analytics.advancedStats.calmarRatio.toFixed(2)} / ${result.analytics.advancedStats.ulcerIndex.toFixed(2)}`,
+                        val: `${resultForDisplay.analytics.advancedStats.calmarRatio.toFixed(2)} / ${resultForDisplay.analytics.advancedStats.ulcerIndex.toFixed(2)}`,
                       },
                       {
                         label: 'Skew / Excess Kurt',
-                        val: `${result.analytics.advancedStats.skewness.toFixed(2)} / ${result.analytics.advancedStats.excessKurtosis.toFixed(2)}`,
+                        val: `${resultForDisplay.analytics.advancedStats.skewness.toFixed(2)} / ${resultForDisplay.analytics.advancedStats.excessKurtosis.toFixed(2)}`,
                       },
                       {
                         label: 't-Stat / p-Value',
-                        val: `${result.analytics.advancedStats.tStatistic.toFixed(2)} / ${result.analytics.advancedStats.pValueApprox.toFixed(3)}`,
+                        val: `${resultForDisplay.analytics.advancedStats.tStatistic.toFixed(2)} / ${resultForDisplay.analytics.advancedStats.pValueApprox.toFixed(3)}`,
                       },
                       {
                         label: 'Bayesian Win 95% CI',
-                        val: `${result.analytics.advancedStats.bayesianWinRateCi95[0].toFixed(1)}–${result.analytics.advancedStats.bayesianWinRateCi95[1].toFixed(1)}%`,
+                        val: `${resultForDisplay.analytics.advancedStats.bayesianWinRateCi95[0].toFixed(1)}–${resultForDisplay.analytics.advancedStats.bayesianWinRateCi95[1].toFixed(1)}%`,
                       },
                       {
                         label: 'Avg MAE / MFE ($)',
-                        val: `-$${result.analytics.advancedStats.avgMaeUsd.toFixed(2)} / +$${result.analytics.advancedStats.avgMfeUsd.toFixed(2)}`,
+                        val: `-$${resultForDisplay.analytics.advancedStats.avgMaeUsd.toFixed(2)} / +$${resultForDisplay.analytics.advancedStats.avgMfeUsd.toFixed(2)}`,
                       },
                       {
                         label: 'Lag-1 Autocorr',
-                        val: result.analytics.advancedStats.tradeAutocorrelationLag1.toFixed(3),
+                        val: resultForDisplay.analytics.advancedStats.tradeAutocorrelationLag1.toFixed(3),
                       },
                       {
                         label: 'Excl. Top Outlier Net',
-                        val: `$${result.analytics.advancedStats.outlierRemovedNetProfit.toFixed(2)}`,
+                        val: `$${resultForDisplay.analytics.advancedStats.outlierRemovedNetProfit.toFixed(2)}`,
                       },
                       {
                         label: 'Equity Fit R²',
-                        val: result.analytics.advancedStats.returnConsistencyR2.toFixed(3),
+                        val: resultForDisplay.analytics.advancedStats.returnConsistencyR2.toFixed(3),
                       },
                       {
                         label: 'Total Swaps ($)',
-                        val: `$${result.analytics.totalSwapCost.toFixed(2)}`,
+                        val: `$${resultForDisplay.analytics.totalSwapCost.toFixed(2)}`,
                       },
                       {
                         label: 'Stop-Out Events',
-                        val: String(result.analytics.gridExposure?.stopOutEvents ?? 0),
+                        val: String(resultForDisplay.analytics.gridExposure?.stopOutEvents ?? 0),
                       },
                       {
                         label: 'HAC t-Stat / p-Val',
                         val:
-                          result.analytics.advancedStats.hacTStatistic !== undefined
-                            ? `${result.analytics.advancedStats.hacTStatistic.toFixed(2)} / ${(result.analytics.advancedStats.hacPValueApprox ?? 1).toFixed(3)}`
+                          resultForDisplay.analytics.advancedStats.hacTStatistic !== undefined
+                            ? `${resultForDisplay.analytics.advancedStats.hacTStatistic.toFixed(2)} / ${(resultForDisplay.analytics.advancedStats.hacPValueApprox ?? 1).toFixed(3)}`
                             : 'N/A',
                       },
                       {
                         label: 'DSR Variance Source',
-                        val: `${result.analytics.advancedStats.dsrTrialVarianceSource || 'single_run'} (${(result.analytics.advancedStats.dsrTrialVarianceUsed ?? 0).toFixed(4)})`,
+                        val: `${resultForDisplay.analytics.advancedStats.dsrTrialVarianceSource || 'single_run'} (${(resultForDisplay.analytics.advancedStats.dsrTrialVarianceUsed ?? 0).toFixed(4)})`,
                       },
                       {
                         label: 'Bar Step / Missing Gaps',
-                        val: result.analytics.advancedStats.timestampSpacing
-                          ? `${Math.round(result.analytics.advancedStats.timestampSpacing.medianStepMs / 60_000)}m / ${result.analytics.advancedStats.timestampSpacing.missingBarIntervals}`
+                        val: resultForDisplay.analytics.advancedStats.timestampSpacing
+                          ? `${Math.round(resultForDisplay.analytics.advancedStats.timestampSpacing.medianStepMs / 60_000)}m / ${resultForDisplay.analytics.advancedStats.timestampSpacing.missingBarIntervals}`
                           : 'N/A',
                       },
                       {
                         label: 'CSCV PBO',
                         val:
-                          result.analytics.advancedStats.pboEstimatePct !== null
-                            ? `${result.analytics.advancedStats.pboEstimatePct.toFixed(1)}%`
+                          resultForDisplay.analytics.advancedStats.pboEstimatePct !== null
+                            ? `${resultForDisplay.analytics.advancedStats.pboEstimatePct.toFixed(1)}%`
                             : 'Run Sweep',
                       },
                     ].map((item) => (
@@ -699,38 +725,38 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                     ))}
                   </div>
 
-                  {result.analytics.metricValidity &&
-                    result.analytics.metricValidity.undefinedReasons.length > 0 && (
+                  {resultForDisplay.analytics.metricValidity &&
+                    resultForDisplay.analytics.metricValidity.undefinedReasons.length > 0 && (
                       <div className="text-[11px] bg-amber-50 border border-amber-200 rounded-xl p-3 text-amber-900">
                         <div className="font-bold mb-1">Bounded / Undefined Metric Disclosures</div>
                         <ul className="list-disc list-inside space-y-0.5">
-                          {result.analytics.metricValidity.undefinedReasons.map((r, i) => (
+                          {resultForDisplay.analytics.metricValidity.undefinedReasons.map((r, i) => (
                             <li key={i}>{r}</li>
                           ))}
                         </ul>
                       </div>
                     )}
 
-                  {result.dataQuality.summary && (
+                  {resultForDisplay.dataQuality.summary && (
                     <div className="text-[11px] bg-slate-50 border border-slate-200 rounded-xl p-3.5 text-slate-700 space-y-1.5">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="font-bold text-slate-800">
                           Simulation Input Data Quality Audit
                         </span>
                         <span className="font-mono text-slate-500">
-                          Fingerprint: {result.dataQuality.summary.fingerprint}
+                          Fingerprint: {resultForDisplay.dataQuality.summary.fingerprint}
                         </span>
                       </div>
                       <div className="font-mono tabular-nums text-slate-600">
-                        Received {result.dataQuality.summary.recordsReceived.toLocaleString()} · Accepted{' '}
-                        {result.dataQuality.summary.recordsAccepted.toLocaleString()} · Rejected{' '}
-                        {result.dataQuality.summary.recordsRejected.toLocaleString()} · Normalized{' '}
-                        {result.dataQuality.summary.recordsNormalized.toLocaleString()} · Gaps{' '}
-                        {result.dataQuality.gapsDetected}
+                        Received {resultForDisplay.dataQuality.summary.recordsReceived.toLocaleString()} · Accepted{' '}
+                        {resultForDisplay.dataQuality.summary.recordsAccepted.toLocaleString()} · Rejected{' '}
+                        {resultForDisplay.dataQuality.summary.recordsRejected.toLocaleString()} · Normalized{' '}
+                        {resultForDisplay.dataQuality.summary.recordsNormalized.toLocaleString()} · Gaps{' '}
+                        {resultForDisplay.dataQuality.gapsDetected}
                       </div>
-                      {result.dataQuality.summary.validationWarnings.length > 0 && (
+                      {resultForDisplay.dataQuality.summary.validationWarnings.length > 0 && (
                         <ul className="list-disc list-inside text-slate-600 space-y-0.5">
-                          {result.dataQuality.summary.validationWarnings.map((w, idx) => (
+                          {resultForDisplay.dataQuality.summary.validationWarnings.map((w, idx) => (
                             <li key={idx}>{w}</li>
                           ))}
                         </ul>
@@ -738,14 +764,14 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                     </div>
                   )}
 
-                  {result.analytics.advancedStats.descriptiveVsValidatedNotes && (
+                  {resultForDisplay.analytics.advancedStats.descriptiveVsValidatedNotes && (
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-[11px] bg-slate-50 border border-slate-200 rounded-xl p-3.5 text-slate-600">
                       <div>
                         <div className="font-bold text-slate-800 mb-1">
                           Descriptive Historical Diagnostics (Full-Window)
                         </div>
                         <ul className="list-disc list-inside space-y-0.5">
-                          {result.analytics.advancedStats.descriptiveVsValidatedNotes.descriptive.map((n, i) => (
+                          {resultForDisplay.analytics.advancedStats.descriptiveVsValidatedNotes.descriptive.map((n, i) => (
                             <li key={i}>{n}</li>
                           ))}
                         </ul>
@@ -755,7 +781,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                           Validated / Multiple-Testing Adjustments
                         </div>
                         <ul className="list-disc list-inside space-y-0.5">
-                          {result.analytics.advancedStats.descriptiveVsValidatedNotes.validated.map((n, i) => (
+                          {resultForDisplay.analytics.advancedStats.descriptiveVsValidatedNotes.validated.map((n, i) => (
                             <li key={i}>{n}</li>
                           ))}
                         </ul>
@@ -766,7 +792,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               )}
 
               {/* Objective Market Regime Breakdown */}
-              {result.analytics.regimeAnalysis && (
+              {resultForDisplay.analytics.regimeAnalysis && (
                 <section className="card-white-bento rounded-2xl p-5 space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
@@ -774,18 +800,18 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                         Historical Market Regime Classification (Descriptive)
                       </h3>
                       <p className="text-xs text-slate-500">
-                        {result.analytics.regimeAnalysis.disclaimer}
+                        {resultForDisplay.analytics.regimeAnalysis.disclaimer}
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2 text-xs font-mono tabular-nums">
                       <span className="px-2.5 py-1 rounded-full bg-slate-100 border border-slate-200 text-slate-800">
-                        Hurst H: {result.analytics.regimeAnalysis.hurstExponent.toFixed(2)}
+                        Hurst H: {resultForDisplay.analytics.regimeAnalysis.hurstExponent.toFixed(2)}
                       </span>
                       <span className="px-2.5 py-1 rounded-full bg-slate-100 border border-slate-200 text-slate-800">
-                        Avg ADX: {result.analytics.regimeAnalysis.avgAdx.toFixed(1)}
+                        Avg ADX: {resultForDisplay.analytics.regimeAnalysis.avgAdx.toFixed(1)}
                       </span>
                       <span className="px-2.5 py-1 rounded-full bg-slate-100 border border-slate-200 text-slate-800">
-                        Vol Cluster: {result.analytics.regimeAnalysis.volatilityClusteringScore.toFixed(2)}
+                        Vol Cluster: {resultForDisplay.analytics.regimeAnalysis.volatilityClusteringScore.toFixed(2)}
                       </span>
                     </div>
                   </div>
@@ -803,7 +829,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-200 font-mono tabular-nums">
-                        {result.analytics.regimeAnalysis.breakdowns.map((row) => (
+                        {resultForDisplay.analytics.regimeAnalysis.breakdowns.map((row) => (
                           <tr key={row.regime}>
                             <td className="py-2 px-3 font-sans font-semibold text-slate-800">
                               {row.label}
@@ -880,21 +906,21 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                     <div className="flex items-center justify-between p-3.5 bg-slate-50 border border-slate-200 rounded-xl">
                       <span className="text-slate-600">Baseline IS Split (70%)</span>
                       <span className="font-mono tabular-nums font-semibold text-slate-900">
-                        ${result.analytics.walkForward.inSampleNetProfit.toFixed(2)} ·{' '}
-                        {result.analytics.walkForward.inSampleSharpe.toFixed(2)} SR
+                        ${resultForDisplay.analytics.walkForward.inSampleNetProfit.toFixed(2)} ·{' '}
+                        {resultForDisplay.analytics.walkForward.inSampleSharpe.toFixed(2)} SR
                       </span>
                     </div>
                     <div className="flex items-center justify-between p-3.5 bg-slate-50 border border-slate-200 rounded-xl">
                       <span className="text-slate-600">Baseline OOS Split (30%)</span>
                       <span className="font-mono tabular-nums font-semibold text-slate-900">
-                        ${result.analytics.walkForward.outOfSampleNetProfit.toFixed(2)} ·{' '}
-                        {result.analytics.walkForward.outOfSampleSharpe.toFixed(2)} SR
+                        ${resultForDisplay.analytics.walkForward.outOfSampleNetProfit.toFixed(2)} ·{' '}
+                        {resultForDisplay.analytics.walkForward.outOfSampleSharpe.toFixed(2)} SR
                       </span>
                     </div>
                     <div className="flex items-center justify-between p-3.5 bg-slate-50 border border-slate-200 rounded-xl">
                       <span className="text-slate-600">Look-Ahead Risk</span>
                       <span className="font-bold text-sky-700">
-                        {result.analytics.walkForward.repaintingRisk.toUpperCase()}
+                        {resultForDisplay.analytics.walkForward.repaintingRisk.toUpperCase()}
                       </span>
                     </div>
                   </div>
@@ -981,14 +1007,13 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               </section>
 
               <MonteCarloPanel
-                trades={result.trades}
-                initialCapital={result.config.initialCapital}
+                trades={resultForDisplay.trades}
+                initialCapital={resultForDisplay.config.initialCapital}
                 tradeRegimes={causalTradeRegimes}
-                title={`Monte Carlo Stress & Probability Simulation — ${result.config.strategyName}`}
-                subtitle={`Simulating ${result.trades.length} closed trades across ${result.config.symbol} ${result.config.timeframe} with 7 resampling/stress modes.`}
+                title={`Monte Carlo Stress & Probability Simulation — ${resultForDisplay.config.strategyName}`}
+                subtitle={`Simulating ${resultForDisplay.trades.length} closed trades across ${resultForDisplay.config.symbol} ${resultForDisplay.config.timeframe} with 7 resampling/stress modes.`}
               />
-            </>
-          )}
+          </>
         </div>
       )}
     </div>

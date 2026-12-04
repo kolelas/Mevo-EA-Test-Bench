@@ -4,7 +4,7 @@
 **Independent Supervisor:** ChatGPT (Mode A: Manual Review Package / Mode B: OpenAI API Adapter)  
 **Quantitative Authority:** Agent 6 — Quantitative Researcher  
 **Runtime Environment:** Hosted Cloud Web Container (Linux) + Firebase Auth & Cloud Firestore (`hardy-handbook-tmn89`)  
-**Last Updated:** 2026-12-04 (Batch 8 — Final Data Integrity, SHA-256 Fingerprints, Cloud Data-Layer Emulator Suite & CI/Bundle Maintenance)  
+**Last Updated:** 2026-12-04 (Batch 9 — Application Workflow Completion, Traceability, Validation & End-to-End Behavioral Verification)  
 
 ---
 
@@ -28,8 +28,9 @@ These capabilities are verified by deterministic TypeScript unit/integration tes
    - Lazy-loaded all 9 workspace sections (`React.lazy` + `Suspense`) in `src/App.tsx` and configured Rolldown `output.codeSplitting` vendor groups in `vite.config.ts`, reducing the initial entry chunk from `1,762.09 kB` to `180.85 kB` and bringing every emitted JS chunk below `500 kB` (`firebase-firestore` `495.80 kB`) without raising `chunkSizeWarningLimit`.
    - Upgraded `.github/workflows/ci.yml` to maintained Node 24-compatible action majors (`actions/checkout@v7`, `actions/setup-node@v7`, `oven-sh/setup-bun@v2`, `actions/setup-java@v6`) running both `firestore.emulator.test.ts` and `src/firebase.emulator.test.ts` sequentially via `npm run test:emulator`.
 
-4. **Quantitative Engines & Server Security (`src/engine/*`, `server.ts`, `src/engine/serverIntegration.test.ts`)**
-   - Verified deterministic Pine Script v5 subset (`ta.supertrend`, `ta.stoch`, `ta.dmi`, `ta.ema`, `ta.sma`, `ta.bb`, `ta.macd`), MQL5 parser, contract/rollover simulation, Agent 6 statistics, Monte Carlo, Walk-Forward, Mode A Supervisor SHA-256 package binding, and Express API RBAC / payload validation.
+4. **Connected Application Workflows (Batch 9 — `src/App.tsx`, `src/engine/reportExports.ts`, `src/components/*`, `src/engine/workflows.test.ts`)**
+   - **Implemented & Automated-Tested (`workflows.test.ts`):** Honest empty states and persisted-record scoping across Dashboard & Analytics (removed unpersisted auto-seed, removed hardcoded `+$6,081.63` report and hardcoded `5`/`10` recoveryFactor fallbacks), saved-strategy + preset selectors in Workspace, `validateBacktestInputs` enforcement blocking empty non-synthetic runs, full traceability metadata in `OptimisationSearchSummary` and CSV/JSON exports with formula-injection protection, dirty-edit / confirmed-delete rollback in Strategy Lab, live-feed disconnection in `MarketDataView`, and full user-state reset on sign-out.
+   - **Quantitative Engines & Server Security (`src/engine/*`, `server.ts`, `src/engine/serverIntegration.test.ts`):** Verified deterministic Pine Script v5 subset (`ta.supertrend`, `ta.stoch`, `ta.dmi`, `ta.ema`, `ta.sma`, `ta.bb`, `ta.macd`), MQL5 parser, contract/rollover simulation, Agent 6 statistics, Monte Carlo, Walk-Forward, Mode A Supervisor SHA-256 package binding, and Express API RBAC / payload validation.
 
 ---
 
@@ -42,17 +43,17 @@ These capabilities are verified by deterministic TypeScript unit/integration tes
    - Spark free-tier limits (1 GiB storage / 20k daily writes) remain an operational ceiling for multi-year tick archives or frequent bulk user uploads until upgraded to Blaze.
    - When unauthenticated/fallback routes write to `.data/*.json`, container restarts without a persistent volume mount will reset local fallback files.
 3. **Disconnected External Integrations:**
-   - Windows MT5 Local Agent (`mevo-mt5-agent.mjs` + `MT5_AGENT_PAIRING_SECRET`), OpenAI Supervisor Mode B (`OPENAI_API_KEY`), and Gemini Combination Director (`GEMINI_API_KEY`) require user credentials / Windows host pairing to operate live.
+   - Windows MT5 Local Agent (`mevo-mt5-agent.mjs` + `MT5_AGENT_PAIRING_SECRET`), OpenAI Supervisor Mode B (`OPENAI_API_KEY`), Gemini Combination Director (`GEMINI_API_KEY`), and live market data feeds remain disconnected until user credentials / hardware pairing are supplied.
 4. **GitHub Repository Sync Limitation in Container:**
-   - This AI Studio execution workspace does not include a `.git` repository directory, so committing and pushing Batch 8 changes directly to `https://github.com/kolelas/Mevo-EA-Test-Bench` must be performed from the synced git checkout / export pipeline.
+   - This AI Studio execution workspace does not include a `.git` repository directory, so committing and pushing Batch 9 changes directly to `https://github.com/kolelas/Mevo-EA-Test-Bench` must be performed from the synced git checkout / export pipeline.
 
 ---
 
-## C. AUTOMATED VERIFICATION SUMMARY (VERIFIED THIS SESSION)
+## C. AUTOMATED & BROWSER VERIFICATION SUMMARY (VERIFIED THIS SESSION)
 
 - `npm run lint` (`tsc --noEmit`) — **0 errors**
 - `npx eslint firestore.rules` — **0 warnings / 0 errors**
-- `npm test` — **85/85 unit, SHA-256 fingerprint, IndexedDB, rules-text, and HTTP integration tests passed** (`engine.test.ts`, `quantFoundation.test.ts`, `qaHardening.test.ts`, `archiveAndTickEngine.test.ts`, `contentHash.test.ts`, `navigation.test.ts`, `userDatasetStore.test.ts`, `firestore.rules.test.ts`, `serverIntegration.test.ts`)
+- `npm test` — **90/90 unit, behavioral workflow, SHA-256 fingerprint, IndexedDB, rules-text, and HTTP integration tests passed** (`engine.test.ts`, `quantFoundation.test.ts`, `qaHardening.test.ts`, `archiveAndTickEngine.test.ts`, `contentHash.test.ts`, `navigation.test.ts`, `workflows.test.ts`, `userDatasetStore.test.ts`, `firestore.rules.test.ts`, `serverIntegration.test.ts`)
 - `npm run test:emulator` — **16/16 real Firebase Firestore Emulator tests passed** (`9/9` in `firestore.emulator.test.ts` + `7/7` actual `src/firebase.ts` cloud data-layer tests in `src/firebase.emulator.test.ts`)
-- `npm run build` (`vite build`) — **clean production build in <1s; all chunks < 500 kB (zero size warnings)**
-- Headless Playwright verification (`playwright-cli`) against `http://localhost:3000` — verified clean rendering, lazy-chunk loading, AuthGate state, and zero console/network errors.
+- `compile_applet` & `lint_applet` — **clean production build & lint pass**
+- Headless Chromium verification (`playwright-cli`) against `http://localhost:3000` (desktop `1440x900` & mobile `390x844`) — verified clean rendering, AuthGate responsiveness, and **0 console errors / 0 warnings** (post-auth screens await manual Google Sign-In).

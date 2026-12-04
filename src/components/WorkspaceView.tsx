@@ -19,9 +19,16 @@ import {
   StrategyDefinition,
   StrategyParamValue,
   Timeframe,
+  TickRecord,
   TradeRecord,
 } from '../types/quant';
 import { exportReportCsv, exportReportHtml } from '../engine/backtestEngine';
+import {
+  downloadTextFile,
+  exportReportJson,
+  validateBacktestInputs,
+} from '../engine/reportExports';
+import { PRESET_STRATEGIES } from '../engine/presets';
 import { fetchMt5TerminalStatus } from '../engine/mt5Adapter';
 import { MT5_NATIVE_NOT_CONNECTED_BANNER, Mt5PairingStatus } from '../engine/mt5BridgeContract';
 import {
@@ -35,7 +42,9 @@ import { EquityChart } from './EquityChart';
 
 interface WorkspaceViewProps {
   activeStrategy: StrategyDefinition;
+  savedStrategies?: StrategyDefinition[];
   datasets: DatasetInfo[];
+  activeTicks?: TickRecord[];
   config: BacktestConfig;
   result: BacktestResult | null;
   isRunning: boolean;
@@ -43,6 +52,8 @@ interface WorkspaceViewProps {
   onUpdateParam: (key: string, value: StrategyParamValue) => void;
   onResetParamsToDefaults: () => void;
   onImportStrategyFile: (fileName: string, code: string) => void;
+  onSelectSavedStrategy?: (strategyId: string) => void;
+  onLoadTemplate?: (templateId: string) => void;
   onImportMt5Report?: (html: string) => Promise<{ ok: boolean; message: string }>;
   onOpenOptimisation: () => void;
   onRunBacktest: () => void;
@@ -52,7 +63,9 @@ type BottomTab = 'trades' | 'equity' | 'stats' | 'logs';
 
 export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   activeStrategy,
+  savedStrategies = [],
   datasets,
+  activeTicks = [],
   config,
   result,
   isRunning,
@@ -60,6 +73,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   onUpdateParam,
   onResetParamsToDefaults,
   onImportStrategyFile,
+  onSelectSavedStrategy,
+  onLoadTemplate,
   onImportMt5Report,
   onOpenOptimisation,
   onRunBacktest,
@@ -82,6 +97,13 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
 
   const activeDataset =
     datasets.find((d) => d.symbol === config.symbol) || datasets[0];
+
+  const inputValidation = validateBacktestInputs(
+    activeStrategy,
+    activeDataset,
+    activeTicks,
+    config
+  );
 
   useEffect(() => {
     setReplayPlaying(false);
@@ -107,15 +129,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   }, [replayPlaying, replaySpeed, result]);
 
   const handleTriggerDownload = (content: string, filename: string, mime: string) => {
-    const blob = new Blob([content], { type: mime });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    downloadTextFile(content, filename, mime);
   };
 
   const decimals = activeDataset.pipSize < 0.001 ? 5 : 2;
@@ -287,13 +301,29 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                 handleTriggerDownload(
                   exportReportCsv(result),
                   `${config.symbol}_${config.timeframe}_trades.csv`,
-                  'text/csv'
+                  'text/csv;charset=utf-8'
                 )
               }
               className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-200 bg-white/10 hover:bg-white/20 disabled:opacity-40 rounded-full whitespace-nowrap cursor-pointer"
             >
               <Download className="w-3 h-3" />
               <span>CSV</span>
+            </button>
+            <button
+              type="button"
+              disabled={!result}
+              onClick={() =>
+                result &&
+                handleTriggerDownload(
+                  exportReportJson(result),
+                  `${config.symbol}_${config.timeframe}_report.json`,
+                  'application/json'
+                )
+              }
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-cyan-200 bg-white/10 hover:bg-white/20 disabled:opacity-40 rounded-full whitespace-nowrap cursor-pointer"
+            >
+              <Download className="w-3 h-3" />
+              <span>JSON</span>
             </button>
             <button
               type="button"
@@ -314,6 +344,16 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
           </div>
         </div>
       </div>
+
+      {!inputValidation.valid && inputValidation.error && (
+        <div
+          role="alert"
+          className="rounded-2xl border border-rose-300 bg-rose-50 px-4 py-3 text-xs text-rose-900 flex items-center gap-2.5"
+        >
+          <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+          <span>{inputValidation.error}</span>
+        </div>
+      )}
 
       {/* Explicit Non-Execution / Unsupported Construct / Provenance Banners */}
       {result && !result.executed && (
@@ -578,12 +618,12 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
             <button
               type="button"
               onClick={onRunBacktest}
-              disabled={isRunning}
-              aria-label="Re-run backtest with current settings"
-              className="text-xs font-semibold text-sky-700 hover:text-sky-900 inline-flex items-center gap-1 cursor-pointer"
+              disabled={isRunning || !inputValidation.valid}
+              aria-label="Run backtest with current settings"
+              className="text-xs font-semibold text-white bg-[#0F233C] hover:bg-sky-700 disabled:opacity-40 px-3 py-1 rounded-full inline-flex items-center gap-1 cursor-pointer"
             >
               <RotateCcw className="w-3 h-3" />
-              <span>Run</span>
+              <span>{isRunning ? 'Running...' : 'Run Backtest'}</span>
             </button>
           </div>
 
@@ -598,7 +638,17 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   onChange={async (e) => {
                     const file = e.target.files?.[0];
                     if (!file) return;
+                    if (file.size === 0) {
+                      setMt5ImportStatus({ ok: false, message: `${file.name}: File is empty.` });
+                      e.target.value = '';
+                      return;
+                    }
                     const text = await file.text();
+                    if (!text.trim()) {
+                      setMt5ImportStatus({ ok: false, message: `${file.name}: Strategy file is empty.` });
+                      e.target.value = '';
+                      return;
+                    }
                     onImportStrategyFile(file.name, text);
                     e.target.value = '';
                   }}
@@ -613,9 +663,54 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   <span>Import EA / Pine</span>
                 </button>
               </div>
-              <div className="w-full bg-[#0F233C] text-cyan-200 rounded-lg px-2.5 py-2 truncate font-medium">
-                [{activeStrategy.engine.toUpperCase()}] {activeStrategy.name}
-              </div>
+              {onSelectSavedStrategy || onLoadTemplate ? (
+                <select
+                  aria-label="Select active EA strategy"
+                  value={
+                    savedStrategies.some((s) => s.id === activeStrategy.id)
+                      ? `saved:${activeStrategy.id}`
+                      : PRESET_STRATEGIES.some((s) => s.id === activeStrategy.id)
+                        ? `preset:${activeStrategy.id}`
+                        : `active:${activeStrategy.id}`
+                  }
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    if (v.startsWith('saved:') && onSelectSavedStrategy) {
+                      onSelectSavedStrategy(v.slice(6));
+                    } else if (v.startsWith('preset:') && onLoadTemplate) {
+                      onLoadTemplate(v.slice(7));
+                    }
+                  }}
+                  className="w-full bg-[#0F233C] text-cyan-200 rounded-lg px-2.5 py-2 font-medium text-xs focus:outline-none cursor-pointer"
+                >
+                  {!savedStrategies.some((s) => s.id === activeStrategy.id) &&
+                    !PRESET_STRATEGIES.some((s) => s.id === activeStrategy.id) && (
+                      <option value={`active:${activeStrategy.id}`}>
+                        [{activeStrategy.engine.toUpperCase()}] {activeStrategy.name}
+                      </option>
+                    )}
+                  {savedStrategies.length > 0 && (
+                    <optgroup label="Saved Library">
+                      {savedStrategies.map((s) => (
+                        <option key={`saved-${s.id}`} value={`saved:${s.id}`}>
+                          [{s.engine.toUpperCase()}] {s.name}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  <optgroup label="Built-in Templates">
+                    {PRESET_STRATEGIES.map((tpl) => (
+                      <option key={`preset-${tpl.id}`} value={`preset:${tpl.id}`}>
+                        [{tpl.engine.toUpperCase()}] {tpl.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                </select>
+              ) : (
+                <div className="w-full bg-[#0F233C] text-cyan-200 rounded-lg px-2.5 py-2 truncate font-medium">
+                  [{activeStrategy.engine.toUpperCase()}] {activeStrategy.name}
+                </div>
+              )}
               {activeStrategy.engine === 'mt5' && (
                 <div className="mt-2 p-2.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2 text-[11px]">
                   <div className="flex items-center justify-between gap-2">
@@ -780,9 +875,17 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   min={100}
                   step={500}
                   value={config.initialCapital}
-                  onChange={(e) =>
-                    onUpdateConfig({ initialCapital: Math.max(100, Number(e.target.value) || 10000) })
-                  }
+                  onChange={(e) => {
+                    const v = parseFloat(e.target.value);
+                    if (Number.isFinite(v)) {
+                      onUpdateConfig({ initialCapital: v });
+                    }
+                  }}
+                  onBlur={() => {
+                    if (!Number.isFinite(config.initialCapital) || config.initialCapital < 100) {
+                      onUpdateConfig({ initialCapital: 10000 });
+                    }
+                  }}
                   className="w-full bg-slate-50 border border-slate-300 rounded-lg px-2 py-1.5 text-slate-900 font-mono tabular-nums"
                 />
               </div>
@@ -796,9 +899,17 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   min={0.01}
                   step={0.05}
                   value={config.lotSize}
-                  onChange={(e) =>
-                    onUpdateConfig({ lotSize: Math.max(0.01, Number(e.target.value) || 0.1) })
-                  }
+                  onChange={(e) => {
+                    const v = parseFloat(e.target.value);
+                    if (Number.isFinite(v)) {
+                      onUpdateConfig({ lotSize: v });
+                    }
+                  }}
+                  onBlur={() => {
+                    if (!Number.isFinite(config.lotSize) || config.lotSize <= 0) {
+                      onUpdateConfig({ lotSize: 0.1 });
+                    }
+                  }}
                   className="w-full bg-slate-50 border border-slate-300 rounded-lg px-2 py-1.5 text-slate-900 font-mono tabular-nums"
                 />
               </div>
@@ -815,9 +926,12 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   min={0}
                   step={0.1}
                   value={config.spreadPips}
-                  onChange={(e) =>
-                    onUpdateConfig({ spreadPips: Math.max(0, Number(e.target.value) || 0) })
-                  }
+                  onChange={(e) => {
+                    const v = parseFloat(e.target.value);
+                    if (Number.isFinite(v)) {
+                      onUpdateConfig({ spreadPips: Math.max(0, v) });
+                    }
+                  }}
                   className="w-full bg-slate-50 border border-slate-300 rounded-lg px-2 py-1.5 text-slate-900 font-mono tabular-nums"
                 />
               </div>
@@ -831,9 +945,12 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   min={0}
                   step={0.5}
                   value={config.commissionPerLot}
-                  onChange={(e) =>
-                    onUpdateConfig({ commissionPerLot: Math.max(0, Number(e.target.value) || 0) })
-                  }
+                  onChange={(e) => {
+                    const v = parseFloat(e.target.value);
+                    if (Number.isFinite(v)) {
+                      onUpdateConfig({ commissionPerLot: Math.max(0, v) });
+                    }
+                  }}
                   className="w-full bg-slate-50 border border-slate-300 rounded-lg px-2 py-1.5 text-slate-900 font-mono tabular-nums"
                 />
               </div>
@@ -847,9 +964,12 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   min={0}
                   step={0.1}
                   value={config.slippagePips}
-                  onChange={(e) =>
-                    onUpdateConfig({ slippagePips: Math.max(0, Number(e.target.value) || 0) })
-                  }
+                  onChange={(e) => {
+                    const v = parseFloat(e.target.value);
+                    if (Number.isFinite(v)) {
+                      onUpdateConfig({ slippagePips: Math.max(0, v) });
+                    }
+                  }}
                   className="w-full bg-slate-50 border border-slate-300 rounded-lg px-2 py-1.5 text-slate-900 font-mono tabular-nums"
                 />
               </div>

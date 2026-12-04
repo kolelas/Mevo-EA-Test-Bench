@@ -38,6 +38,10 @@ import {
 } from '../engine/backtestEngine';
 import { generateHistoricalTicks } from '../engine/marketData';
 import {
+  filterTicksByDateWindow,
+  validateDateWindow,
+} from '../engine/archiveManagement';
+import {
   MODELLING_OPTIONS,
   modellingToSimulationMode,
   OPTIMIZATION_ALGORITHM_OPTIONS,
@@ -56,6 +60,11 @@ import {
 import { applyGeminiDirectivesToAxes } from '../engine/geminiDirector';
 import { classifyBarRegimes } from '../engine/regimes';
 import { generateMt5SetFile } from '../engine/strategyImport';
+import {
+  downloadTextFile,
+  exportOptimisationCsv,
+  exportOptimisationJson,
+} from '../engine/reportExports';
 import { MonteCarloPanel } from './MonteCarloPanel';
 
 interface OptimisationViewProps {
@@ -133,6 +142,7 @@ export const OptimisationView: React.FC<OptimisationViewProps> = ({
   const [geminiPlan, setGeminiPlan] = useState<GeminiCombinationPlan | null>(null);
   const [isGeminiLoading, setIsGeminiLoading] = useState<boolean>(false);
   const [geminiError, setGeminiError] = useState<string | null>(null);
+  const [optError, setOptError] = useState<string | null>(null);
   const [mcTargetRun, setMcTargetRun] = useState<OptimisationRun | null>(null);
   const [mcTargetResult, setMcTargetResult] = useState<BacktestResult | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -235,10 +245,23 @@ export const OptimisationView: React.FC<OptimisationViewProps> = ({
     ticksOverride?: TickRecord[]
   ) => {
     const ds = dsOverride || datasets.find((d) => d.symbol === optSymbol) || datasets[0];
+    const rawTicks = ticksOverride || customTicksMap[ds.symbol];
+    const filteredTicks =
+      rawTicks && rawTicks.length > 0
+        ? filterTicksByDateWindow(rawTicks, optDateFrom, optDateTo)
+        : [];
     const ticks =
-      ticksOverride ||
-      customTicksMap[ds.symbol] ||
-      generateHistoricalTicks(ds, optDateFrom, optDateTo);
+      filteredTicks.length > 0
+        ? filteredTicks
+        : ds.isSynthetic
+          ? generateHistoricalTicks(ds, optDateFrom, optDateTo)
+          : [];
+    if (ticks.length === 0) {
+      setOptError(
+        `No real ticks available for ${ds.symbol} (${ds.provider}) inside ${optDateFrom} → ${optDateTo} to run Monte Carlo validation.`
+      );
+      return;
+    }
     const optSimMode = modellingToSimulationMode(optModelling);
     const res = runBacktest(strategy, ds, ticks, {
       ...config,
@@ -319,6 +342,20 @@ export const OptimisationView: React.FC<OptimisationViewProps> = ({
     algorithm?: OptimizationAlgorithm;
   }) => {
     if (isSearching) return;
+    setOptError(null);
+
+    if (!strategy.compiledValid) {
+      setOptError(
+        `Strategy "${strategy.name}" has unresolved compilation errors. Fix and save it in Strategy Lab before running optimisation.`
+      );
+      return;
+    }
+
+    const dateCheck = validateDateWindow(optDateFrom, optDateTo);
+    if (!dateCheck.valid) {
+      setOptError(dateCheck.error || 'Invalid optimisation date window.');
+      return;
+    }
 
     let activeAlgorithm = overridePlan?.algorithm ?? optAlgorithm;
     let workingAxes = overridePlan?.nextAxes ?? genericAxes;
@@ -333,17 +370,51 @@ export const OptimisationView: React.FC<OptimisationViewProps> = ({
       activeAlgorithm = 'gemini_ai';
     }
 
+    for (const ax of workingAxes) {
+      if (ax.enabled && (ax.type === 'int' || ax.type === 'float')) {
+        if (!Number.isFinite(ax.step) || ax.step <= 0) {
+          setOptError(`Parameter "${ax.label}" must have a positive step > 0.`);
+          return;
+        }
+        if (!Number.isFinite(ax.start) || !Number.isFinite(ax.end) || ax.end < ax.start) {
+          setOptError(`Parameter "${ax.label}" range End (${ax.end}) must be >= Start (${ax.start}).`);
+          return;
+        }
+      }
+    }
+
     const optAxesForSearch = axesConfigToOptimisationAxes(workingAxes);
+    if (activeAlgorithm !== 'disabled' && optAxesForSearch.length === 0) {
+      setOptError('Enable at least one parameter axis with valid range values before running optimisation.');
+      return;
+    }
+
     const ds = datasets.find((d) => d.symbol === optSymbol) || datasets[0];
-    let ticks = customTicksMap[ds.symbol];
-    if (onEnsureTicksForRange) {
+    const rawLocal = customTicksMap[ds.symbol];
+    let ticks =
+      rawLocal && rawLocal.length > 0
+        ? filterTicksByDateWindow(rawLocal, optDateFrom, optDateTo)
+        : [];
+    if (onEnsureTicksForRange && (!rawLocal || ticks.length === 0)) {
       const hydrated = await onEnsureTicksForRange(ds.symbol, optDateFrom, optDateTo).catch(
-        () => [] as TickRecord[]
+        (err) => {
+          setOptError(
+            `Unable to hydrate ticks for ${ds.symbol}: ${err instanceof Error ? err.message : 'fetch error'}`
+          );
+          return [] as TickRecord[];
+        }
       );
       if (hydrated.length > 0) ticks = hydrated;
     }
-    if (!ticks || ticks.length === 0) {
-      ticks = generateHistoricalTicks(ds, optDateFrom, optDateTo);
+    if (ticks.length === 0) {
+      if (ds.isSynthetic) {
+        ticks = generateHistoricalTicks(ds, optDateFrom, optDateTo);
+      } else {
+        setOptError(
+          `No real or uploaded ticks found for ${ds.symbol} (${ds.provider}) inside ${optDateFrom} → ${optDateTo}. Adjust the date range or upload CSV ticks in Market Data.`
+        );
+        return;
+      }
     }
 
     const controller = new AbortController();
@@ -422,7 +493,8 @@ export const OptimisationView: React.FC<OptimisationViewProps> = ({
       lastHandledTriggerRef.current = autoRunTrigger;
       void handleStartSearch();
     }
-  });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoRunTrigger, isSearching]);
 
   const handleCancelSearch = () => {
     abortRef.current?.abort();
@@ -1118,6 +1190,15 @@ export const OptimisationView: React.FC<OptimisationViewProps> = ({
                 <span className="text-emerald-700 font-semibold">
                   {summary.profitableCount.toLocaleString()}
                 </span>
+                {summary.symbol && (
+                  <>
+                    {' · '}
+                    <span className="text-slate-700">
+                      {summary.symbol} {summary.timeframe ?? ''} ({summary.dateFrom ?? optDateFrom} →{' '}
+                      {summary.dateTo ?? optDateTo} · {summary.provider ?? 'Dataset'})
+                    </span>
+                  </>
+                )}
                 {summary.pboEstimatePct !== null && summary.pboEstimatePct !== undefined && (
                   <>
                     {' · '}PBO Est:{' '}
@@ -1146,6 +1227,15 @@ export const OptimisationView: React.FC<OptimisationViewProps> = ({
                   </>
                 )}
               </p>
+            )}
+            {optError && (
+              <div
+                role="alert"
+                className="mt-2 rounded-lg bg-rose-50 border border-rose-200 px-3 py-2 text-xs text-rose-800 flex items-center gap-2"
+              >
+                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+                <span>{optError}</span>
+              </div>
             )}
           </div>
 
@@ -1186,62 +1276,64 @@ export const OptimisationView: React.FC<OptimisationViewProps> = ({
             </label>
 
             {summary && visibleRuns.length > 0 && (
-              <button
-                type="button"
-                onClick={() => {
-                  const escapeCsv = (val: unknown) => {
-                    const s = String(val ?? '');
-                    const safe = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
-                    return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
-                  };
-                  const headers = [
-                    'rank',
-                    'pass_number',
-                    'profit_to_dd',
-                    ...sweptParamColumns.map((c) => c.key),
-                    'trades',
-                    'win_rate_pct',
-                    'profit_factor',
-                    'dsr',
-                    'max_dd_usd',
-                    'max_dd_pct',
-                    'net_profit_usd',
-                  ];
-                  const csvRows = visibleRuns.map((r, i) =>
-                    [
-                      i + 1,
-                      r.passNumber,
-                      r.profitToDrawdownRatio.toFixed(3),
-                      ...sweptParamColumns.map((c) => r.params[c.key] ?? ''),
-                      r.totalTrades,
-                      r.winRate.toFixed(2),
-                      r.profitFactor.toFixed(3),
-                      r.deflatedSharpeRatio !== undefined ? r.deflatedSharpeRatio.toFixed(3) : '',
-                      r.maxDrawdown.toFixed(2),
-                      r.maxDrawdownPct.toFixed(2),
-                      r.netProfit.toFixed(2),
-                    ]
-                      .map(escapeCsv)
-                      .join(',')
-                  );
-                  const blob = new Blob([[headers.join(','), ...csvRows].join('\n')], {
-                    type: 'text/csv;charset=utf-8',
-                  });
-                  const url = URL.createObjectURL(blob);
-                  const a = document.createElement('a');
-                  a.href = url;
-                  const safeName = strategy.name.replace(/[^a-zA-Z0-9_-]+/g, '_');
-                  a.download = `${safeName}_${optSymbol}_sweep.csv`;
-                  document.body.appendChild(a);
-                  a.click();
-                  document.body.removeChild(a);
-                  URL.revokeObjectURL(url);
-                }}
-                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-full cursor-pointer whitespace-nowrap"
-              >
-                <Download className="w-3 h-3" />
-                <span>Export Sweep CSV</span>
-              </button>
+              <div className="inline-flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const ds =
+                      datasets.find((d) => d.symbol === (summary.symbol || optSymbol)) ||
+                      datasets[0];
+                    const csv = exportOptimisationCsv(
+                      summary,
+                      visibleRuns,
+                      sweptParamColumns.map((c) => c.key),
+                      {
+                        strategyName: strategy.name,
+                        symbol: optSymbol,
+                        timeframe: optTimeframe,
+                        dateFrom: optDateFrom,
+                        dateTo: optDateTo,
+                        provider: ds.provider,
+                        provenanceType: ds.provenanceType,
+                        isSyntheticData: ds.isSynthetic,
+                        datasetFingerprint: ds.dataQualityReport?.fingerprint ?? ds.cloudFingerprint,
+                      }
+                    );
+                    const safeName = (summary.strategyName || strategy.name).replace(
+                      /[^a-zA-Z0-9_-]+/g,
+                      '_'
+                    );
+                    downloadTextFile(
+                      csv,
+                      `${safeName}_${summary.symbol || optSymbol}_sweep.csv`,
+                      'text/csv;charset=utf-8'
+                    );
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-full cursor-pointer whitespace-nowrap"
+                >
+                  <Download className="w-3 h-3" />
+                  <span>Sweep CSV</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const json = exportOptimisationJson(summary, visibleRuns);
+                    const safeName = (summary.strategyName || strategy.name).replace(
+                      /[^a-zA-Z0-9_-]+/g,
+                      '_'
+                    );
+                    downloadTextFile(
+                      json,
+                      `${safeName}_${summary.symbol || optSymbol}_sweep.json`,
+                      'application/json'
+                    );
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-sky-700 bg-sky-50 border border-sky-200 hover:bg-sky-100 rounded-full cursor-pointer whitespace-nowrap"
+                >
+                  <Download className="w-3 h-3" />
+                  <span>Sweep JSON</span>
+                </button>
+              </div>
             )}
           </div>
         </div>
@@ -1351,15 +1443,11 @@ export const OptimisationView: React.FC<OptimisationViewProps> = ({
                               r.params
                             );
                             const safeName = strategy.name.replace(/[^a-zA-Z0-9_-]+/g, '_');
-                            const blob = new Blob([setText], { type: 'text/plain' });
-                            const url = URL.createObjectURL(blob);
-                            const a = document.createElement('a');
-                            a.href = url;
-                            a.download = `${safeName}_${optSymbol}_pass${r.passNumber}.set`;
-                            document.body.appendChild(a);
-                            a.click();
-                            document.body.removeChild(a);
-                            URL.revokeObjectURL(url);
+                            downloadTextFile(
+                              setText,
+                              `${safeName}_${optSymbol}_pass${r.passNumber}.set`,
+                              'text/plain'
+                            );
                           }}
                           aria-label={`Export pass ${r.passNumber} .set file`}
                           className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-md cursor-pointer"
