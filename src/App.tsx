@@ -91,7 +91,7 @@ const MarketDataView = lazy(() =>
   import('./components/MarketDataView').then((m) => ({ default: m.MarketDataView }))
 );
 const OptimisationView = lazy(() =>
-  import('./components/OptimisationView').then((m) => ({ default: m.OptimisationView }))
+  import('./components/InteractiveWorkspaceView').then((m) => ({ default: m.InteractiveWorkspaceView }))
 );
 const AnalyticsView = lazy(() =>
   import('./components/AnalyticsView').then((m) => ({ default: m.AnalyticsView }))

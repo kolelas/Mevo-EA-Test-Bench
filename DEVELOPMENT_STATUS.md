@@ -49,11 +49,17 @@ These capabilities are verified by deterministic TypeScript unit/integration tes
 
 ---
 
-## C. AUTOMATED & BROWSER VERIFICATION SUMMARY (VERIFIED THIS SESSION)
+## C. MAJOR UPGRADE — INTERACTIVE BACKTESTING LOOP & OPTIMISATION WORKSPACE (`src/components/InteractiveWorkspaceView.tsx`)
+
+1. **Section A — AI Assistant:** Real-time loop state telemetry (running, paused, completed, cancelled, failed, exhausted), pass progress counting, config fingerprint traceability (`configFingerprint`), dataset provenance badges, and stale result detection.
+2. **Section B — Main Chart:** Interactive switchable view between high-performance D3/Canvas Equity Curves (with drawdown sub-pane) and Candlestick Price + Trade annotation charts, supporting zooming, panning, and active run sync.
+3. **Section C — Symbols / Dataset Watchlist:** Compact instrument watchlist with resolution, date bounds, data quality scores, and provenance tiers (shared archives, cloud persisted, synthetic presets).
+4. **Section D — Backtest Results & Optimisation Passes:** Comprehensive results table with ranking by profit-to-drawdown ratio, trade metrics, detail view, apply parameter action, and CSV export.
+5. **Manual Mode & Automated Test-Harness Loop:** Functional configuration controls with automatic stale detection, AbortController-driven async loop cancellation/pause/resume, deterministic parameter space search, and full configuration traceability (`runId`, `configFingerprint`, dataset ID).
+
+## D. AUTOMATED VERIFICATION SUMMARY (VERIFIED THIS SESSION)
 
 - `npm run lint` (`tsc --noEmit`) — **0 errors**
-- `npx eslint firestore.rules` — **0 warnings / 0 errors**
-- `npm test` — **90/90 unit, behavioral workflow, SHA-256 fingerprint, IndexedDB, rules-text, and HTTP integration tests passed** (`engine.test.ts`, `quantFoundation.test.ts`, `qaHardening.test.ts`, `archiveAndTickEngine.test.ts`, `contentHash.test.ts`, `navigation.test.ts`, `workflows.test.ts`, `userDatasetStore.test.ts`, `firestore.rules.test.ts`, `serverIntegration.test.ts`)
-- `npm run test:emulator` — **16/16 real Firebase Firestore Emulator tests passed** (`9/9` in `firestore.emulator.test.ts` + `7/7` actual `src/firebase.ts` cloud data-layer tests in `src/firebase.emulator.test.ts`)
-- `compile_applet` & `lint_applet` — **clean production build & lint pass**
-- Headless Chromium verification (`playwright-cli`) against `http://localhost:3000` (desktop `1440x900` & mobile `390x844`) — verified clean rendering, AuthGate responsiveness, and **0 console errors / 0 warnings** (post-auth screens await manual Google Sign-In).
+- `npm test` — **90/90 unit, behavioral workflow, SHA-256 fingerprint, IndexedDB, rules-text, and HTTP integration tests passed**
+- `npm run build` — **Successful Vite production build** with all bundled chunks below 500 kB (entry 173.69 kB).
+

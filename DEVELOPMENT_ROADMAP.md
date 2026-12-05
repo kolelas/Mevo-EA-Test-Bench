@@ -72,6 +72,13 @@
 - [x] **Optimisation, Exports & Market Workflow (`OptimisationView.tsx`, `MarketDataView.tsx`, `backtestEngine.ts`, `reportExports.ts`, `quant.ts`)**: Added full traceability metadata (`strategyId`, `strategyName`, `symbol`, `timeframe`, `dateFrom`, `dateTo`, `provider`, `provenanceType`, `isSyntheticData`, `datasetFingerprint`, `createdAt`) to `OptimisationSearchSummary`, fixed `autoRunTrigger` effect dependencies, upgraded CSV & JSON exports across backtests and optimisations with dataset provenance and deferred URL revocation (`downloadTextFile`), disconnected live market feed triggers from UI, and reset complete session state on sign-out.
 - [x] **Behavioral Workflow Test Suite (`src/engine/workflows.test.ts`, `package.json`)**: Added end-to-end automated behavioral tests for Strategy Lab `.mq5`/`.pine`/`.set`, non-synthetic validation & CSV backtests, traced Optimisation & Dashboard scoping, zero-drawdown Analytics honesty, formula-safe CSV/JSON exports, and navigation/admin isolation (`npm test`: `90/90` passed).
 
+### Batch 10 — Major Upgrade: Interactive Backtesting Loop & Optimisation Workspace (`InteractiveWorkspaceView.tsx`)
+- [x] **Section A — AI Assistant Panel**: Real-time telemetry on loop state (`running`, `paused`, `completed`, `cancelled`, `failed`, `exhausted`), pass progress tracking, config fingerprint traceability (`configFingerprint`), and stale result warnings.
+- [x] **Section B — Main Chart Panel**: Interactive switchable view between high-performance equity curves with drawdown sub-panes and candlestick price + trade annotation charts.
+- [x] **Section C — Symbols & Dataset Watchlist**: Compact dataset watchlist with validation status, date bounds, data quality scores, and provenance badges.
+- [x] **Section D — Backtest Results & Optimisation Passes**: Comprehensive results table ranking passes by profit-to-drawdown ratio, trade stats, parameter application, and CSV export.
+- [x] **Manual & Automated Test-Harness Loop**: Functional manual configuration with stale result detection and AbortController-driven async loop execution, pause, resume, and cancellation.
+
 ---
 
 ## 3. External Connections Awaiting User Configuration / Hardware Pairing
