@@ -6,6 +6,7 @@ import {
   computeAttemptQualityScore,
   computeConfigFingerprint,
   computeDailyPnlSeries,
+  computeManualComparisonDelta,
   computeWeekdayPerformance,
   filterAndGroupWatchlist,
   splitTicksInSampleOutOfSample,
@@ -236,5 +237,47 @@ test('filterAndGroupWatchlist and buildWatchlistSparkline filter and calculate c
   ];
   const spark = buildWatchlistSparkline(datasets[datasets.length - 1], ticks);
   assert.equal(spark.lastPrice, 110);
-  assert.equal(Number(spark.changePct.toFixed(1)), 10);
+  assert.equal(spark.isHydrated, true);
+  assert.equal(spark.statusLabel, 'Hydrated');
+  assert.equal(Number((spark.changePct ?? 0).toFixed(1)), 10);
+
+  // Unhydrated non-synthetic dataset must NOT return fabricated random-walk prices
+  const unhydrated = buildWatchlistSparkline(datasets[datasets.length - 1], undefined);
+  assert.equal(unhydrated.lastPrice, null);
+  assert.equal(unhydrated.changePct, null);
+  assert.equal(unhydrated.isHydrated, false);
+  assert.equal(unhydrated.statusLabel, 'Needs Sync');
+});
+
+test('computeManualComparisonDelta calculates exact deltas and distinct config fingerprints', () => {
+  const prevRes = {
+    config: makeConfig({ params: { fastLen: 9, slowLen: 26 } }),
+    analytics: {
+      netProfit: 1200,
+      profitFactor: 1.45,
+      winRate: 51.5,
+      maxDrawdownPct: 6.2,
+      totalTrades: 40,
+    },
+  } as any;
+  const currRes = {
+    config: makeConfig({ params: { fastLen: 14, slowLen: 30 } }),
+    analytics: {
+      netProfit: 1850,
+      profitFactor: 1.85,
+      winRate: 56.0,
+      maxDrawdownPct: 4.8,
+      totalTrades: 34,
+    },
+  } as any;
+
+  const delta = computeManualComparisonDelta(currRes, prevRes);
+  assert.ok(delta);
+  assert.equal(delta.netProfitDelta, 650);
+  assert.equal(Number(delta.profitFactorDelta.toFixed(2)), 0.4);
+  assert.equal(delta.winRateDelta, 4.5);
+  assert.equal(Number(delta.maxDrawdownPctDelta.toFixed(1)), -1.4);
+  assert.equal(delta.totalTradesDelta, -6);
+  assert.notEqual(delta.prevFingerprint, delta.currFingerprint);
+  assert.equal(computeManualComparisonDelta(currRes, null), null);
 });

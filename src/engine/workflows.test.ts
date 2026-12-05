@@ -348,15 +348,19 @@ test('Analytics & Exports workflow: reports zero recoveryFactor on zero drawdown
   const optCsv = exportOptimisationCsv(opt, opt.runs, sweptKeys);
   const optLines = optCsv.split('\n');
   assert.ok(optLines[0].includes('dataset_fingerprint'));
+  assert.ok(optLines[0].includes('test_run_id,loop_status,run_status,app_version,dataset_id,dataset_version'));
+  assert.ok(optLines[0].includes('config_id,config_fingerprint'));
   assert.ok(optLines[0].includes('strategy,symbol,timeframe'));
   assert.ok(optLines[1].includes(pineStrat.name));
 
   const optJson = JSON.parse(exportOptimisationJson(opt)) as {
-    traceability: { strategyId: string; symbol: string; timeframe: string };
+    traceability: { strategyId: string; symbol: string; timeframe: string; testRunId: string; loopStatus: string };
     runs: unknown[];
   };
   assert.equal(optJson.traceability.strategyId, pineStrat.id);
   assert.equal(optJson.traceability.symbol, dataset.symbol);
+  assert.ok(optJson.traceability.testRunId);
+  assert.ok(optJson.traceability.loopStatus);
   assert.equal(optJson.runs.length, opt.runs.length);
 });
 

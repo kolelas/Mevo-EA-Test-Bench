@@ -287,11 +287,19 @@ export function filterAndGroupWatchlist(
     .filter((g) => g.items.length > 0);
 }
 
+export interface WatchlistSparklineSummary {
+  prices: number[];
+  lastPrice: number | null;
+  changePct: number | null;
+  isHydrated: boolean;
+  statusLabel: 'Hydrated' | 'Needs Sync' | 'Synthetic' | 'Incomplete';
+}
+
 export function buildWatchlistSparkline(
   dataset: DatasetInfo,
   ticks?: TickRecord[],
   pointsCount = 24
-): { prices: number[]; lastPrice: number; changePct: number } {
+): WatchlistSparklineSummary {
   if (ticks && ticks.length >= 2) {
     const step = Math.max(1, Math.floor((ticks.length - 1) / (pointsCount - 1)));
     const sampled: number[] = [];
@@ -305,10 +313,27 @@ export function buildWatchlistSparkline(
     }
     const first = sampled[0] || lastPrice || 1;
     const changePct = first > 0 ? ((lastPrice - first) / first) * 100 : 0;
-    return { prices: sampled, lastPrice, changePct };
+    return {
+      prices: sampled,
+      lastPrice,
+      changePct,
+      isHydrated: true,
+      statusLabel: dataset.isSynthetic ? 'Synthetic' : 'Hydrated',
+    };
   }
 
-  // Deterministic preview curve seeded by symbol when ticks are not yet hydrated in memory
+  // Never fabricate pseudo-random prices for unhydrated non-synthetic real archives
+  if (!dataset.isSynthetic) {
+    return {
+      prices: [],
+      lastPrice: null,
+      changePct: null,
+      isHydrated: false,
+      statusLabel: dataset.storageScope === 'shared_archive' || dataset.tickCount > 0 ? 'Needs Sync' : 'Incomplete',
+    };
+  }
+
+  // Deterministic synthetic preview curve seeded strictly for synthetic simulator datasets
   let seed = 0;
   for (let i = 0; i < dataset.symbol.length; i++) {
     seed = (seed * 31 + dataset.symbol.charCodeAt(i)) >>> 0;
@@ -326,5 +351,37 @@ export function buildWatchlistSparkline(
   const first = prices[0] || base;
   const lastPrice = prices[prices.length - 1] || base;
   const changePct = first > 0 ? ((lastPrice - first) / first) * 100 : 0;
-  return { prices, lastPrice, changePct };
+  return {
+    prices,
+    lastPrice,
+    changePct,
+    isHydrated: true,
+    statusLabel: 'Synthetic',
+  };
+}
+
+export interface ManualComparisonDelta {
+  netProfitDelta: number;
+  profitFactorDelta: number;
+  winRateDelta: number;
+  maxDrawdownPctDelta: number;
+  totalTradesDelta: number;
+  prevFingerprint: string;
+  currFingerprint: string;
+}
+
+export function computeManualComparisonDelta(
+  current: BacktestResult | null | undefined,
+  previous: BacktestResult | null | undefined
+): ManualComparisonDelta | null {
+  if (!current || !previous) return null;
+  return {
+    netProfitDelta: current.analytics.netProfit - previous.analytics.netProfit,
+    profitFactorDelta: current.analytics.profitFactor - previous.analytics.profitFactor,
+    winRateDelta: current.analytics.winRate - previous.analytics.winRate,
+    maxDrawdownPctDelta: current.analytics.maxDrawdownPct - previous.analytics.maxDrawdownPct,
+    totalTradesDelta: current.analytics.totalTrades - previous.analytics.totalTrades,
+    prevFingerprint: computeConfigFingerprint(previous.config, previous.config.strategyId),
+    currFingerprint: computeConfigFingerprint(current.config, current.config.strategyId),
+  };
 }

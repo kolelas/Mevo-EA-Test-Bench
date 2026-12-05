@@ -90,7 +90,7 @@ const WorkspaceView = lazy(() =>
 const MarketDataView = lazy(() =>
   import('./components/MarketDataView').then((m) => ({ default: m.MarketDataView }))
 );
-const OptimisationView = lazy(() =>
+const InteractiveWorkspaceView = lazy(() =>
   import('./components/InteractiveWorkspaceView').then((m) => ({ default: m.InteractiveWorkspaceView }))
 );
 const AnalyticsView = lazy(() =>
@@ -219,7 +219,6 @@ export default function App() {
   } | null>(null);
   const [optimisationSummary, setOptimisationSummary] =
     useState<OptimisationSearchSummary | null>(null);
-  const [optimisationAutoRunToken, setOptimisationAutoRunToken] = useState(0);
   const [isRunning, setIsRunning] = useState(false);
 
   const navigateSection = useCallback(
@@ -721,7 +720,6 @@ export default function App() {
         setActiveResult(null);
         setUserOptimisationsMap({});
         setOptimisationSummary(null);
-        setOptimisationAutoRunToken(0);
         setArchiveSummaries({});
         setCustomTicksMap({});
         setDatasets(PRESET_DATASETS);
@@ -1155,7 +1153,6 @@ export default function App() {
       setActiveResult(null);
       setRecentResults([]);
       setOptimisationSummary(null);
-      setOptimisationAutoRunToken(0);
       persistStrategy(cleanStrat);
 
       setConfig((prev) => ({
@@ -1181,7 +1178,6 @@ export default function App() {
       const isPreset = PRESET_STRATEGIES.some((p) => p.id === found.id);
       setActiveStrategy(found);
       setImportedMode(!isPreset);
-      setOptimisationAutoRunToken(0);
       setConfig((prev) => ({
         ...prev,
         strategyId: found.id,
@@ -1797,8 +1793,7 @@ export default function App() {
               activeResult={activeResult}
               optimisationSummary={optimisationSummary}
               onOpenSection={navigateSection}
-              onRunMultiThousandTests={() => {
-                setOptimisationAutoRunToken((t) => t + 1);
+              onOpenTestingLoop={() => {
                 navigateSection('optimisation');
               }}
               onSelectResult={(res) => {
@@ -1909,7 +1904,6 @@ export default function App() {
               onLoadTemplate={(templateId) => handleLoadTemplateStrategy(templateId)}
               onImportMt5Report={handleImportMt5Report}
               onOpenOptimisation={() => {
-                setOptimisationAutoRunToken((t) => t + 1);
                 navigateSection('optimisation');
               }}
               onRunBacktest={() => executeBacktest()}
@@ -1940,13 +1934,12 @@ export default function App() {
           )}
 
           {activeSection === 'optimisation' && (
-            <OptimisationView
+            <InteractiveWorkspaceView
               strategy={activeStrategy}
               datasets={datasets}
               customTicksMap={customTicksMap}
               config={config}
               savedSummary={optimisationSummary}
-              autoRunTrigger={optimisationAutoRunToken}
               onEnsureTicksForRange={ensureArchiveTicksForRange}
               onOptimisationComplete={(optRes) => {
                 setOptimisationSummary(optRes);

@@ -79,6 +79,12 @@
 - [x] **Section D — Backtest Results & Optimisation Passes**: Comprehensive results table ranking passes by profit-to-drawdown ratio, trade stats, parameter application, and CSV export.
 - [x] **Manual & Automated Test-Harness Loop**: Functional manual configuration with stale result detection and AbortController-driven async loop execution, pause, resume, and cancellation.
 
+### Batch 11 — Complete Optimisation Workspace Upgrade & Retired Legacy Fixed Limits
+- [x] **Retire Fixed 2,000–10,000 Run Limits (`App.tsx`, `DashboardView.tsx`, `WorkspaceView.tsx`, `InteractiveWorkspaceView.tsx`)**: Deleted legacy `src/components/OptimisationView.tsx`, removed `PASS_BUDGET_PRESETS`, `onRunMultiThousandTests`, and `/ 2,000+` denominators/bars, replacing them with space-driven Testing Loop run caps bounded by `TESTING_LOOP_SAFETY_CAP` (`50,000`).
+- [x] **Central Testing Loop, Checkpoints & Traceability (`src/engine/testingLoop.ts`, `src/engine/backtestEngine.ts`, `src/engine/tickArchive.ts`, `src/engine/reportExports.ts`)**: Added strict configuration-space validation, deterministic `configFingerprint` deduplication, cooperative `shouldPause`/`shouldCancel` checkpointing (`TestingLoopCheckpoint`) surviving cloud compaction, honest `completed` vs `exhausted` separation, and per-run traceability (`testRunId`, `configId`, `configFingerprint`, `datasetId`, `datasetVersion`, `executedAtUtc`, `status`, `appVersion`).
+- [x] **Workspace Theme, Manual Mode & Honest Sync (`InteractiveWorkspaceView.tsx`, `workspaceHelpers.ts`, `DailyWeekdayCharts.tsx`, `SparklineSvg.tsx`, `src/index.css`)**: Applied Mevo purple/violet dark-glass theme, cleared stale `Pass #...` badges on manual runs, added Manual Mode delta comparison + rollback (`computeManualComparisonDelta`), synchronized `Full Window | In-Sample | Out of Sample` across charts/KPIs/logs, and removed fabricated prices from unhydrated Watchlist items.
+- [x] **Regression & Loop Integration Suite (`src/engine/testingLoop.test.ts`, `workspaceHelpers.test.ts`, `workflows.test.ts`)**: Verified legacy retirement guard, configuration validation, Pause -> Resume checkpointing without duplicate configs across Grid & Genetic modes, non-synthetic empty-tick rejection, Watchlist hydration honesty, and CSV/JSON traceability columns.
+
 ---
 
 ## 3. External Connections Awaiting User Configuration / Hardware Pairing

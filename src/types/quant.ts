@@ -535,6 +535,40 @@ export interface GenericAxisConfig {
   includeTrue: boolean;
 }
 
+export const MEVO_APP_VERSION = '2.11.0';
+
+export type TestingLoopStatus =
+  | 'idle'
+  | 'running'
+  | 'pausing'
+  | 'paused'
+  | 'resuming'
+  | 'completed'
+  | 'exhausted'
+  | 'cancelled'
+  | 'failed';
+
+export interface TestingLoopCheckpoint {
+  testRunId: string;
+  strategyId: string;
+  symbol: string;
+  timeframe: Timeframe;
+  algorithm: OptimizationAlgorithm;
+  criterion: OptimizationCriterion;
+  configSpaceHash: string;
+  totalConfigurationSpace: number;
+  remainingCombinations: number;
+  testedFingerprints: string[];
+  cursorIndex: number;
+  generation?: number;
+  populationGenomes?: number[][];
+  rngState?: number;
+  status: TestingLoopStatus;
+  terminationReason?: string;
+  pausedAtUtc?: string;
+  updatedAtUtc: string;
+}
+
 export interface OptimisationRun {
   id: string;
   passNumber: number;
@@ -558,6 +592,15 @@ export interface OptimisationRun {
   winningTrades: number;
   bestTradePnl: number;
   isOverfitWarning?: boolean;
+  // Full run traceability
+  configId?: string;
+  configFingerprint?: string;
+  datasetId?: string;
+  datasetVersion?: string;
+  testRunId?: string;
+  executedAtUtc?: string;
+  status?: 'completed' | 'skipped' | 'failed';
+  appVersion?: string;
 }
 
 export interface OptimisationSearchOptions {
@@ -570,6 +613,13 @@ export interface OptimisationSearchOptions {
   maxCombinations: number;
   priorityCombinations?: Record<string, StrategyParamValue>[];
   seed?: number;
+  testRunId?: string;
+  resumeCheckpoint?: TestingLoopCheckpoint | null;
+  priorRuns?: OptimisationRun[];
+  shouldPause?: () => boolean;
+  shouldCancel?: () => boolean;
+  configSpaceHash?: string;
+  totalConfigurationSpace?: number;
 }
 
 export interface OptimisationSearchSummary {
@@ -586,6 +636,15 @@ export interface OptimisationSearchSummary {
   pboEstimatePct?: number | null;
   elapsedMs: number;
   // Traceability metadata linking optimisation results to exact inputs & dataset provenance
+  testRunId?: string;
+  loopStatus?: TestingLoopStatus;
+  terminationReason?: string;
+  totalConfigurationSpace?: number;
+  remainingCombinations?: number;
+  appVersion?: string;
+  datasetId?: string;
+  datasetVersion?: string;
+  checkpoint?: TestingLoopCheckpoint;
   strategyId?: string;
   strategyName?: string;
   symbol?: string;

@@ -24,21 +24,21 @@ export const DailyWeekdayCharts: React.FC<DailyWeekdayChartsProps> = ({
   return (
     <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2">
       {/* Net Daily P&L (USD) */}
-      <div className="bg-[#071525] border border-white/10 rounded-xl p-3.5 space-y-2.5">
+      <div className="bg-[#0F0B20] border border-violet-400/20 rounded-xl p-3.5 space-y-2.5">
         <div className="flex items-center justify-between text-xs">
-          <span className="font-semibold text-slate-200">Net Daily P&amp;L (USD)</span>
-          <span className="text-[10px] font-mono text-slate-400">
+          <span className="font-semibold text-slate-100">Net Daily P&amp;L (USD)</span>
+          <span className="text-[10px] font-mono text-violet-300/80">
             {dailyPnl.length > 0 ? `${dailyPnl.length} active days` : 'No closed days'}
           </span>
         </div>
 
         {visibleDaily.length === 0 ? (
-          <div className="h-32 flex items-center justify-center text-[11px] text-slate-500">
+          <div className="h-32 flex items-center justify-center text-[11px] text-slate-400">
             Execute a backtest with closed trades to view daily P&amp;L bars.
           </div>
         ) : (
-          <div className="h-32 flex items-end gap-1 pt-3 pb-1 px-1 border-b border-white/10 relative">
-            <div className="absolute left-0 right-0 top-1/2 border-t border-dashed border-white/15 pointer-events-none" />
+          <div className="h-32 flex items-end gap-1 pt-3 pb-1 px-1 border-b border-violet-400/15 relative">
+            <div className="absolute left-0 right-0 top-1/2 border-t border-dashed border-violet-300/20 pointer-events-none" />
             {visibleDaily.map((day) => {
               const pct = Math.max(8, Math.round((Math.abs(day.netProfit) / maxDailyAbs) * 46));
               const isPos = day.netProfit >= 0;
@@ -80,10 +80,10 @@ export const DailyWeekdayCharts: React.FC<DailyWeekdayChartsProps> = ({
       </div>
 
       {/* Weekday Performance (USD) */}
-      <div className="bg-[#071525] border border-white/10 rounded-xl p-3.5 space-y-2">
+      <div className="bg-[#0F0B20] border border-violet-400/20 rounded-xl p-3.5 space-y-2">
         <div className="flex items-center justify-between text-xs">
-          <span className="font-semibold text-slate-200">Weekday Performance (USD)</span>
-          <span className="text-[10px] font-mono text-slate-400">Mon–Sun UTC</span>
+          <span className="font-semibold text-slate-100">Weekday Performance (USD)</span>
+          <span className="text-[10px] font-mono text-violet-300/80">Mon–Sun UTC</span>
         </div>
 
         <div className="space-y-1.5 pt-1">
@@ -96,7 +96,7 @@ export const DailyWeekdayCharts: React.FC<DailyWeekdayChartsProps> = ({
             return (
               <div key={row.dayLabel} className="grid grid-cols-12 items-center gap-2 text-[11px] font-mono">
                 <span className="col-span-2 text-slate-400">{row.dayLabel}</span>
-                <div className="col-span-6 h-2.5 bg-white/[0.04] rounded-full overflow-hidden">
+                <div className="col-span-6 h-2.5 bg-violet-500/10 rounded-full overflow-hidden">
                   {row.trades > 0 && (
                     <div
                       className={`h-full rounded-full ${

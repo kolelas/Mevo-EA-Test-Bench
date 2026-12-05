@@ -49,17 +49,17 @@ These capabilities are verified by deterministic TypeScript unit/integration tes
 
 ---
 
-## C. MAJOR UPGRADE — INTERACTIVE BACKTESTING LOOP & OPTIMISATION WORKSPACE (`src/components/InteractiveWorkspaceView.tsx`)
+## C. BATCH 11 — COMPLETE OPTIMISATION WORKSPACE & TESTING LOOP (`src/components/InteractiveWorkspaceView.tsx`, `src/engine/testingLoop.ts`)
 
-1. **Section A — AI Assistant:** `Plan` and `Loop` tabs with live loop telemetry (`Idle`, `Running`, `Paused`, `Done`, `Cancelled`, `Failed`, `Exhausted`), pass progress tracking, circular quality score ring (`0–100`) with In-Sample vs Out-Of-Sample split sparkline & metric comparison, `Open report` / `Add to chart` actions, `/api/gemini/generate-combinations` AI Axis Plan integration, plus full `Manual Config` (all strategy parameters editable) and `Automated Loop` (algorithm, criterion, pass budget, scale mode, and tunable parameter axis ranges) planning controls.
-2. **Section B — Main Chart:** Unified interactive view switching cleanly between **Performance** (`D3EquityChart`, 5-KPI summary strip, `Net Daily P&L (USD)` vertical bar chart, `Weekday Performance (USD)` horizontal bar chart), **Candlestick & Trades** (`CandlestickChart` with trade markers and focus selection), and **Equity & Drawdown** (`EquityChart`), plus quick date-window presets (`7D`–`1Y`), IS/OOS toggle, and config-fingerprint stale detection with one-click `Recalculate`.
-3. **Section C — Symbols Watchlist:** Searchable, filterable (`All`, `Archives`, `Cloud`, `Synth`) watchlist grouped by asset class (`Indices`, `Forex`, `Crypto`, `Commodities`) with live SVG sparklines, last prices, percentage changes, provenance badges, and one-click symbol switching.
-4. **Section D — Backtest Results & Optimisation Passes:** Tabbed **Strategies / Passes** table (genuine mini SVG equity sparklines, IS/OOS-aligned quality scores, Profit Factor, Win %, DD %, Trades, `.set` / CSV / JSON exports, and `Apply to Workspace`), interactive **Trades Log** (click any trade to focus chart), and integrated **Monte Carlo** robustness panel (`MonteCarloPanel`).
-
-## D. AUTOMATED VERIFICATION SUMMARY (VERIFIED THIS SESSION)
-
-- `npm run lint` (`tsc --noEmit`) — **0 errors**
-- `npm test` — **95/95 unit, workspace helper, behavioral workflow, SHA-256 fingerprint, IndexedDB, rules-text, and HTTP integration tests passed**
-- `npm run build` — **Successful Vite production build** with all bundled chunks below 500 kB
-- Playwright headless Chromium verification (`playwright-cli`, 1440×900) — **0 console errors/warnings**; verified `AuthGate` initial load and `InteractiveWorkspaceView` 500-pass automated loop, IS/OOS scoring, `Manual Config` stale detection & recalculation, `Watchlist` symbol switching, `Trades Log`, `Candlestick`, and `Performance` charts.
+1. **Retired Fixed-Run Mechanism & Deleted Legacy View:** Removed legacy fixed `2,000+` / `10,000` run presets, `PASS_BUDGET_PRESETS`, `onRunMultiThousandTests`, `/ 2,000+` KPI denominators, and unused `src/components/OptimisationView.tsx`. All configuration testing now flows through the central space-driven Testing Loop.
+2. **Central Testing Loop Architecture & Traceability (`src/engine/testingLoop.ts`, `src/engine/backtestEngine.ts`, `src/engine/reportExports.ts`):**
+   - Validates compiled strategy status, enabled tunable axes, bounds (`end >= start`, `step > 0`), non-empty configuration spaces, non-synthetic empty-tick guards, and bounded resource ceilings (`TESTING_LOOP_SAFETY_CAP = 50,000`).
+   - Enforces deterministic `configFingerprint` deduplication and full traceability (`testRunId`, `configId`, `configFingerprint`, `datasetId`, `datasetVersion`, `executedAtUtc`, `status`, `appVersion`) across runs, cloud checkpoint compaction (`compactOptimisationForCloud`), and CSV/JSON exports.
+   - Supports genuine cooperative `Pause -> Resume -> Exhausted/Completed` checkpointing across Grid (`slow_complete`), Genetic, Monte Carlo, and Gemini AI searches (`TestingLoopCheckpoint`), cleanly separating `completed` (run cap finished cleanly with untested combinations remaining) from `exhausted` (`remainingCombinations === 0`), `paused`, `cancelled`, and `failed`.
+3. **Interactive Workspace 4-Section Design, Purple/Violet Theme & Manual Mode Parity:**
+   - **Section A — Testing Loop & Plan Assistant:** Mevo Quant Lab purple/violet dark-glass theme, live status (`IDLE`, `RUNNING`, `PAUSING...`, `PAUSED`, `RESUMING...`, `DONE`, `EXHAUSTED`, `CANCELLED`, `FAILED`), checkpoint resume/reset controls, IS/OOS score ring, split sparkline with violet divider, and explicitly labeled untested Gemini AI Hypothesis card.
+   - **Section B — Main Chart & Manual Mode:** Clears selected optimisation pass badges on manual runs, displays compact Manual Delta comparison (`computeManualComparisonDelta`) with `Restore Previous`, synchronizes `Full Window | In-Sample | Out of Sample` across D3 Equity, 5 KPI cards, Daily P&L, Weekday Performance, Candlestick, and Trades Log, plus `Reset Draft` & `Recalculate` controls when stale.
+   - **Section C — Symbols Watchlist:** Searchable, filterable instrument watchlist (`All`, `Archives`, `Cloud`, `Synth`) using `buildWatchlistSparkline` to report `--` + `Needs Sync`/`Incomplete` honestly when unhydrated non-synthetic ticks are absent.
+   - **Section D — Results & Monte Carlo:** Strategies table, Trades Log, and Monte Carlo robustness panel with CSV/JSON/MT5 `.set` exports.
+4. **Verification Boundary Note:** `.git` directory is absent in the execution container (git commits/pushes must run from the synced checkout); live hosted Google OAuth popup sign-in, cross-device Firestore sync, and physical Windows `terminal64.exe` pairing remain hosted-unverified outside unit/emulator/local Chromium checks.
 

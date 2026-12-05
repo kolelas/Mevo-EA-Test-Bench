@@ -36,12 +36,11 @@ import {
   SimulationMode,
   StrategyDefinition,
   StrategyParamValue,
+  TestingLoopStatus,
   TickRecord,
   Timeframe,
 } from '../types/quant';
 import {
-  generateMonteCarloCombinations,
-  generateParameterCombinations,
   runBacktest,
   runOptimisationSearchAsync,
 } from '../engine/backtestEngine';
@@ -55,13 +54,18 @@ import {
   resolveModellingMode,
 } from '../engine/mt5Bridge';
 import {
-  axesConfigToOptimisationAxes,
   buildGenericAxesConfig,
-  estimateTotalCombinationSpace,
   GenericScaleMode,
   sanitizeParamsToStrategy,
   setAllTunableAxesEnabled,
 } from '../engine/genericOptimiser';
+import {
+  TESTING_LOOP_SAFETY_CAP,
+  canResumeCheckpoint,
+  computeConfigSpaceHash,
+  createTestRunId,
+  validateTestingLoopConfiguration,
+} from '../engine/testingLoop';
 import { applyGeminiDirectivesToAxes } from '../engine/geminiDirector';
 import { classifyBarRegimes } from '../engine/regimes';
 import { generateMt5SetFile } from '../engine/strategyImport';
@@ -76,6 +80,7 @@ import {
   computeAttemptQualityScore,
   computeConfigFingerprint,
   computeDailyPnlSeries,
+  computeManualComparisonDelta,
   computeWeekdayPerformance,
   filterAndGroupWatchlist,
   splitTicksInSampleOutOfSample,
@@ -88,7 +93,7 @@ import { MonteCarloPanel } from './MonteCarloPanel';
 import { DailyWeekdayCharts } from './workspace/DailyWeekdayCharts';
 import { SparklineSvg } from './workspace/SparklineSvg';
 
-interface InteractiveWorkspaceViewProps {
+export interface InteractiveWorkspaceViewProps {
   strategy: StrategyDefinition;
   datasets: DatasetInfo[];
   customTicksMap: Record<string, TickRecord[]>;
@@ -117,12 +122,10 @@ interface InteractiveWorkspaceViewProps {
 
 type AssistantTab = 'loop' | 'plan';
 type PlanMode = 'manual' | 'automated';
-type LoopState = 'idle' | 'running' | 'paused' | 'completed' | 'cancelled' | 'failed' | 'exhausted';
 type ChartDisplayTab = 'performance' | 'candlestick' | 'equity';
 type ResultsTab = 'passes' | 'trades' | 'monte_carlo';
-type SampleFilterTab = 'in_sample' | 'out_of_sample';
+type SampleFilterTab = 'full' | 'in_sample' | 'out_of_sample';
 
-const PASS_BUDGET_PRESETS = [100, 500, 1000, 2000, 5000];
 const CHART_RANGE_PRESETS = [
   { label: '7D', days: 7 },
   { label: '14D', days: 14 },
@@ -131,6 +134,20 @@ const CHART_RANGE_PRESETS = [
   { label: '6M', days: 180 },
   { label: '1Y', days: 365 },
 ] as const;
+
+function resolveInitialLoopState(summary: OptimisationSearchSummary | null | undefined): TestingLoopStatus {
+  if (!summary) return 'idle';
+  if (summary.loopStatus && summary.loopStatus !== 'running' && summary.loopStatus !== 'pausing' && summary.loopStatus !== 'resuming') {
+    return summary.loopStatus;
+  }
+  if (summary.checkpoint && summary.checkpoint.remainingCombinations > 0) {
+    return summary.checkpoint.status;
+  }
+  if (summary.totalExecuted > 0) {
+    return (summary.remainingCombinations ?? 0) === 0 ? 'exhausted' : 'completed';
+  }
+  return 'idle';
+}
 
 export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> = ({
   strategy,
@@ -147,8 +164,8 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
   // Section A tabs & modes
   const [assistantTab, setAssistantTab] = useState<AssistantTab>('loop');
   const [planMode, setPlanMode] = useState<PlanMode>('automated');
-  const [loopState, setLoopState] = useState<LoopState>(
-    savedSummary && savedSummary.totalExecuted > 0 ? 'completed' : 'idle'
+  const [loopState, setLoopState] = useState<TestingLoopStatus>(() =>
+    resolveInitialLoopState(savedSummary)
   );
   const [assistantInput, setAssistantInput] = useState('');
   const [isGeminiLoading, setIsGeminiLoading] = useState(false);
@@ -159,7 +176,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
   const [chartTab, setChartTab] = useState<ChartDisplayTab>('performance');
   const [resultsTab, setResultsTab] = useState<ResultsTab>('passes');
   const [sampleSplitPct, setSampleSplitPct] = useState<number>(68);
-  const [sampleFocus, setSampleFocus] = useState<SampleFilterTab>('in_sample');
+  const [sampleFocus, setSampleFocus] = useState<SampleFilterTab>('full');
   const [resultsViewMode, setResultsViewMode] = useState<'top10' | 'all'>('top10');
   const [filterProfitableOnly, setFilterProfitableOnly] = useState<boolean>(false);
 
@@ -181,19 +198,20 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
     sanitizeParamsToStrategy(strategy, config.params)
   );
 
-  // Automated sweep configuration
+  // Testing Loop configuration
   const [optAlgorithm, setOptAlgorithm] = useState<OptimizationAlgorithm>('genetic');
   const [optCriterion, setOptCriterion] = useState<OptimizationCriterion>('profit_to_drawdown_max');
   const [scaleMode, setScaleMode] = useState<GenericScaleMode>('deep');
-  const [maxPasses, setMaxPasses] = useState<number>(500);
+  const [runCap, setRunCap] = useState<number>(250);
   const [minNetProfit, setMinNetProfit] = useState<number>(1);
   const [minWinningTrades, setMinWinningTrades] = useState<number>(1);
   const [genericAxes, setGenericAxes] = useState<GenericAxisConfig[]>(() =>
     buildGenericAxesConfig(strategy, 'deep')
   );
 
-  // Active execution, IS/OOS splits & sweep results
+  // Active execution, manual comparison, IS/OOS splits & sweep results
   const [activeResult, setActiveResult] = useState<BacktestResult | null>(null);
+  const [previousManualResult, setPreviousManualResult] = useState<BacktestResult | null>(null);
   const [inSampleResult, setInSampleResult] = useState<BacktestResult | null>(null);
   const [outOfSampleResult, setOutOfSampleResult] = useState<BacktestResult | null>(null);
   const [optimisationSummary, setOptimisationSummary] = useState<OptimisationSearchSummary | null>(
@@ -206,7 +224,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
   const [focusBarIndex, setFocusBarIndex] = useState<number | null>(null);
   const [appliedWorkspaceRunId, setAppliedWorkspaceRunId] = useState<string | null>(null);
 
-  // Automated loop live telemetry
+  // Testing loop live telemetry
   const [loopProgress, setLoopProgress] = useState<{
     executed: number;
     totalPlanned: number;
@@ -225,7 +243,13 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
   const [statusMessage, setStatusMessage] = useState<{ text: string; ok: boolean } | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
+  const pauseRequestedRef = useRef<boolean>(false);
+  const cancelRequestedRef = useRef<boolean>(false);
   const lastHandledTriggerRef = useRef<number>(0);
+  const lastSyncedSavedSummaryRef = useRef<OptimisationSearchSummary | null>(savedSummary);
+
+  const isLoopBusy =
+    loopState === 'running' || loopState === 'pausing' || loopState === 'resuming';
 
   // Sync draft state when parent config changes
   useEffect(() => {
@@ -248,13 +272,16 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
 
   // Sync savedSummary & axes when strategy changes
   useEffect(() => {
+    cancelRequestedRef.current = true;
     abortRef.current?.abort();
+    lastSyncedSavedSummaryRef.current = savedSummary;
     setGenericAxes(buildGenericAxesConfig(strategy, scaleMode));
     setOptimisationSummary(savedSummary ?? null);
     setSelectedRun(savedSummary?.top10ByProfitToDrawdown?.[0] ?? null);
+    setPreviousManualResult(null);
     setGeminiPlan(null);
     setGeminiError(null);
-    setLoopState(savedSummary && savedSummary.totalExecuted > 0 ? 'completed' : 'idle');
+    setLoopState(resolveInitialLoopState(savedSummary));
     setLoopProgress({
       executed: savedSummary?.totalExecuted ?? 0,
       totalPlanned: savedSummary?.totalPlanned ?? 0,
@@ -267,13 +294,15 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
   }, [strategy.id, paramSchemaSignature]);
 
   useEffect(() => {
-    if (loopState !== 'running' && savedSummary) {
+    if (!isLoopBusy && savedSummary && savedSummary !== lastSyncedSavedSummaryRef.current) {
+      lastSyncedSavedSummaryRef.current = savedSummary;
       setOptimisationSummary(savedSummary);
-      if (!selectedRun && savedSummary.top10ByProfitToDrawdown[0]) {
-        setSelectedRun(savedSummary.top10ByProfitToDrawdown[0]);
+      setLoopState(resolveInitialLoopState(savedSummary));
+      if (savedSummary.top10ByProfitToDrawdown[0]) {
+        setSelectedRun((prev) => prev ?? savedSummary.top10ByProfitToDrawdown[0]);
       }
     }
-  }, [savedSummary, loopState, selectedRun]);
+  }, [savedSummary, isLoopBusy]);
 
   const activeDataset = useMemo(
     () => datasets.find((d) => d.symbol === draftSymbol) || datasets[0],
@@ -321,13 +350,25 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
     [draftConfig, strategy.id]
   );
 
-  const isStale = useMemo(() => {
-    if (!activeResult) return false;
-    const activeFp = computeConfigFingerprint(activeResult.config, activeResult.config.strategyId);
-    return activeFp !== currentFingerprint;
-  }, [activeResult, currentFingerprint]);
+  const activeResultFingerprint = useMemo(
+    () =>
+      activeResult
+        ? computeConfigFingerprint(activeResult.config, activeResult.config.strategyId)
+        : null,
+    [activeResult]
+  );
 
-  const activeAxes = useMemo(() => axesConfigToOptimisationAxes(genericAxes), [genericAxes]);
+  const isStale = useMemo(() => {
+    if (!activeResultFingerprint) return false;
+    return activeResultFingerprint !== currentFingerprint;
+  }, [activeResultFingerprint, currentFingerprint]);
+
+  const spaceValidation = useMemo(
+    () => validateTestingLoopConfiguration(strategy, genericAxes, optAlgorithm, runCap),
+    [strategy, genericAxes, optAlgorithm, runCap]
+  );
+
+  const activeAxes = spaceValidation.axes;
   const tunableCount = useMemo(
     () => genericAxes.filter((a) => a.type !== 'string').length,
     [genericAxes]
@@ -337,25 +378,24 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
     [genericAxes]
   );
   const allTunableSelected = tunableCount > 0 && enabledCount === tunableCount;
-  const totalGridSpace = useMemo(
-    () => (optAlgorithm === 'disabled' ? 1 : estimateTotalCombinationSpace(activeAxes)),
-    [activeAxes, optAlgorithm]
+
+  const totalConfigurationSpace = spaceValidation.totalConfigurationSpace;
+  const effectiveRunCap = spaceValidation.effectivePlannedLimit;
+
+  const currentSpaceHash = useMemo(
+    () => computeConfigSpaceHash(strategy.id, draftConfig, optAlgorithm, activeAxes),
+    [strategy.id, draftConfig, optAlgorithm, activeAxes]
   );
 
-  const plannedCombinations = useMemo(() => {
-    if (optAlgorithm === 'disabled' || activeAxes.length === 0) return 1;
-    if (optAlgorithm === 'genetic') return Math.min(maxPasses, totalGridSpace);
-    if (optAlgorithm === 'monte_carlo' || optAlgorithm === 'gemini_ai') {
-      return generateMonteCarloCombinations(
-        activeAxes,
-        draftConfig.params,
-        maxPasses,
-        optAlgorithm === 'gemini_ai' ? 88421 : 777123,
-        geminiPlan?.priorityCombinations.map((p) => p.params)
-      ).length;
-    }
-    return generateParameterCombinations(activeAxes, draftConfig.params, maxPasses).length;
-  }, [activeAxes, draftConfig.params, maxPasses, optAlgorithm, totalGridSpace, geminiPlan]);
+  const activeCheckpoint = optimisationSummary?.checkpoint ?? null;
+  const canResume = useMemo(
+    () => canResumeCheckpoint(activeCheckpoint, currentSpaceHash),
+    [activeCheckpoint, currentSpaceHash]
+  );
+  const remainingCombinations = useMemo(() => {
+    if (canResume && activeCheckpoint) return activeCheckpoint.remainingCombinations;
+    return totalConfigurationSpace;
+  }, [canResume, activeCheckpoint, totalConfigurationSpace]);
 
   const activeTicks = useMemo(() => {
     if (!validateDateWindow(draftDateFrom, draftDateTo).valid) return [];
@@ -403,9 +443,14 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
   }, [activeTicks, activeDataset, draftDateFrom, draftDateTo, draftSymbol, onEnsureTicksForRange]);
 
   const evaluateFullWithIsOos = useCallback(
-    (paramsOverride: Record<string, StrategyParamValue>, ticks: TickRecord[]) => {
+    (
+      paramsOverride: Record<string, StrategyParamValue>,
+      ticks: TickRecord[],
+      configOverride?: BacktestConfig
+    ) => {
       const cleanParams = sanitizeParamsToStrategy(strategy, paramsOverride);
-      const targetConfig: BacktestConfig = { ...draftConfig, params: cleanParams };
+      const baseCfg = configOverride ?? draftConfig;
+      const targetConfig: BacktestConfig = { ...baseCfg, params: cleanParams };
       const fullRes = runBacktest(strategy, activeDataset, ticks, targetConfig);
 
       const split = splitTicksInSampleOutOfSample(ticks, sampleSplitPct);
@@ -435,35 +480,52 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
     [strategy, activeDataset, draftConfig, sampleSplitPct]
   );
 
-  // Execute single manual backtest
-  const handleRunManualBacktest = async (paramsOverride?: Record<string, StrategyParamValue>) => {
+  // Execute single Manual Mode backtest (always clears selectedRun & tracks previousManualResult delta)
+  const handleRunManualBacktest = async (
+    paramsOverride?: Record<string, StrategyParamValue>,
+    options?: { skipPreviousCapture?: boolean }
+  ) => {
     const resolved = await resolveTicksForExecution();
     if (resolved.error) {
       setStatusMessage({ ok: false, text: resolved.error });
       return;
     }
 
-    const nextParams = paramsOverride ? sanitizeParamsToStrategy(strategy, paramsOverride) : draftParams;
+    const nextParams = paramsOverride
+      ? sanitizeParamsToStrategy(strategy, paramsOverride)
+      : draftParams;
     if (paramsOverride) setDraftParams(nextParams);
 
+    const runCfg: BacktestConfig = { ...draftConfig, params: nextParams };
     const validation = validateBacktestInputs(
       strategy,
       activeDataset,
       resolved.ticks,
-      { ...draftConfig, params: nextParams }
+      runCfg
     );
     if (!validation.valid) {
       setStatusMessage({ ok: false, text: validation.error || 'Backtest configuration is invalid.' });
       return;
     }
 
+    const prevSnapshot = options?.skipPreviousCapture ? null : activeResult;
+    setSelectedRun(null);
+    if (options?.skipPreviousCapture) {
+      setPreviousManualResult(null);
+    }
     setStatusMessage({
       ok: true,
-      text: `Executing deterministic backtest on ${draftSymbol} (${draftDateFrom} → ${draftDateTo})...`,
+      text: `Executing manual configuration on ${draftSymbol} (${draftDateFrom} → ${draftDateTo})...`,
     });
 
     try {
-      const { fullRes, oosRes } = evaluateFullWithIsOos(nextParams, resolved.ticks);
+      const { fullRes, oosRes } = evaluateFullWithIsOos(nextParams, resolved.ticks, runCfg);
+      if (prevSnapshot) {
+        setPreviousManualResult(prevSnapshot);
+      } else if (options?.skipPreviousCapture) {
+        setPreviousManualResult(null);
+      }
+      const fp = computeConfigFingerprint(fullRes.config, strategy.id);
       onUpdateConfig({
         symbol: draftSymbol,
         timeframe: draftTimeframe,
@@ -480,7 +542,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
       setStatusMessage({
         ok: fullRes.executed,
         text: fullRes.executed
-          ? `Completed run (${currentFingerprint}). Net Profit: ${fullRes.analytics.netProfit >= 0 ? '+' : '-'}$${Math.abs(fullRes.analytics.netProfit).toFixed(2)} across ${fullRes.analytics.totalTrades} trades${oosRes ? ` · OOS: $${oosRes.analytics.netProfit.toFixed(2)}` : ''}.`
+          ? `Manual run complete (${fp}). Net Profit: ${fullRes.analytics.netProfit >= 0 ? '+' : '-'}$${Math.abs(fullRes.analytics.netProfit).toFixed(2)} across ${fullRes.analytics.totalTrades} trades${oosRes ? ` · OOS: $${oosRes.analytics.netProfit.toFixed(2)}` : ''}.`
           : `Test not performed: ${fullRes.nonExecutionReason || 'unknown reason'}.`,
       });
     } catch (err) {
@@ -523,7 +585,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
           dateFrom: draftDateFrom,
           dateTo: draftDateTo,
           criterion: optCriterion,
-          budget: maxPasses,
+          budget: Math.max(1, effectiveRunCap || runCap),
           params: strategy.params,
           codeExcerpt: strategy.code.slice(0, 3500),
           topRunsFeedback: feedback,
@@ -543,7 +605,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
       setOptAlgorithm('gemini_ai');
       setStatusMessage({
         ok: true,
-        text: `Gemini AI proposed a parameter search plan (${plan.priorityCombinations.length} priority candidates). Ready to run loop.`,
+        text: `Gemini AI proposed an untested axis hypothesis (${plan.priorityCombinations.length} priority candidates). Run the Testing Loop to verify against ticks.`,
       });
       return { plan, nextAxes };
     } catch (err) {
@@ -556,27 +618,22 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
     }
   };
 
-  // Automated Loop Execution
-  const handleStartAutomatedLoop = async (overridePlan?: {
-    plan: GeminiCombinationPlan;
-    nextAxes: GenericAxisConfig[];
-    algorithm?: OptimizationAlgorithm;
+  // Central Testing Loop Execution (fresh start or cooperative resume from checkpoint)
+  const handleStartTestingLoop = async (options?: {
+    resume?: boolean;
+    overridePlan?: {
+      plan: GeminiCombinationPlan;
+      nextAxes: GenericAxisConfig[];
+      algorithm?: OptimizationAlgorithm;
+    };
   }) => {
-    if (loopState === 'running') return;
+    if (isLoopBusy) return;
 
-    if (!strategy.compiledValid) {
-      setStatusMessage({
-        ok: false,
-        text: `Strategy "${strategy.name}" has unresolved compile errors. Fix it in Strategy Lab before starting the loop.`,
-      });
-      return;
-    }
+    let activeAlg = options?.overridePlan?.algorithm ?? optAlgorithm;
+    let workingAxes = options?.overridePlan?.nextAxes ?? genericAxes;
+    let workingPlan = options?.overridePlan?.plan ?? geminiPlan;
 
-    let activeAlg = overridePlan?.algorithm ?? optAlgorithm;
-    let workingAxes = overridePlan?.nextAxes ?? genericAxes;
-    let workingPlan = overridePlan?.plan ?? geminiPlan;
-
-    if (activeAlg === 'gemini_ai' && !workingPlan) {
+    if (activeAlg === 'gemini_ai' && !workingPlan && !options?.resume) {
       const generated = await handleRequestGeminiPlan(false);
       if (!generated) return;
       workingPlan = generated.plan;
@@ -584,36 +641,24 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
       activeAlg = 'gemini_ai';
     }
 
-    for (const ax of workingAxes) {
-      if (ax.enabled && (ax.type === 'int' || ax.type === 'float')) {
-        if (!Number.isFinite(ax.step) || ax.step <= 0) {
-          setStatusMessage({
-            ok: false,
-            text: `Parameter "${ax.label}" must have step > 0.`,
-          });
-          return;
-        }
-        if (!Number.isFinite(ax.start) || !Number.isFinite(ax.end) || ax.end < ax.start) {
-          setStatusMessage({
-            ok: false,
-            text: `Parameter "${ax.label}" end (${ax.end}) must be >= start (${ax.start}).`,
-          });
-          return;
-        }
-      }
-    }
-
-    const optAxes = axesConfigToOptimisationAxes(workingAxes);
-    if (activeAlg !== 'disabled' && optAxes.length === 0) {
+    const validation = validateTestingLoopConfiguration(
+      strategy,
+      workingAxes,
+      activeAlg,
+      runCap
+    );
+    if (!validation.valid) {
+      setLoopState('failed');
       setStatusMessage({
         ok: false,
-        text: 'Enable at least one parameter axis in Plan before starting the automated loop.',
+        text: validation.error || 'Configuration space is invalid or empty.',
       });
       return;
     }
 
     const resolved = await resolveTicksForExecution();
     if (resolved.error) {
+      setLoopState('failed');
       setStatusMessage({ ok: false, text: resolved.error });
       return;
     }
@@ -624,21 +669,59 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
         ? split.inSampleTicks
         : resolved.ticks;
 
+    const spaceHash = computeConfigSpaceHash(
+      strategy.id,
+      draftConfig,
+      activeAlg,
+      validation.axes
+    );
+    const shouldResume =
+      Boolean(options?.resume) &&
+      canResumeCheckpoint(optimisationSummary?.checkpoint, spaceHash);
+
+    const checkpointToUse = shouldResume ? optimisationSummary?.checkpoint : undefined;
+    const priorRunsToUse = shouldResume ? optimisationSummary?.runs ?? [] : [];
+    const testRunId = shouldResume && checkpointToUse
+      ? checkpointToUse.testRunId
+      : createTestRunId('loop');
+
+    pauseRequestedRef.current = false;
+    cancelRequestedRef.current = false;
     const controller = new AbortController();
     abortRef.current = controller;
-    setLoopState('running');
+
+    setLoopState(shouldResume ? 'resuming' : 'running');
     setAssistantTab('loop');
+
+    const alreadyTestedCount = shouldResume && checkpointToUse
+      ? checkpointToUse.testedFingerprints.length
+      : 0;
+    const remainingToTest = Math.max(0, validation.totalConfigurationSpace - alreadyTestedCount);
+    const nextBatchCap = Math.min(validation.effectivePlannedLimit, Math.max(1, remainingToTest));
+    const targetCumulativePlanned = alreadyTestedCount + nextBatchCap;
+
     setLoopProgress({
-      executed: 0,
-      totalPlanned: plannedCombinations,
-      profitableCount: 0,
-      bestNetProfit: -Infinity,
-      bestScore: -Infinity,
-      generation: activeAlg === 'genetic' ? 1 : undefined,
+      executed: alreadyTestedCount,
+      totalPlanned: targetCumulativePlanned,
+      profitableCount: shouldResume ? optimisationSummary?.profitableCount ?? 0 : 0,
+      bestNetProfit: shouldResume
+        ? optimisationSummary?.top10ByProfitToDrawdown?.[0]?.netProfit ?? -Infinity
+        : -Infinity,
+      bestScore: shouldResume
+        ? optimisationSummary?.top10ByProfitToDrawdown?.[0]?.criterionScore ?? -Infinity
+        : -Infinity,
+      generation: shouldResume
+        ? checkpointToUse?.generation ?? 1
+        : activeAlg === 'genetic'
+          ? 1
+          : undefined,
     });
+
     setStatusMessage({
       ok: true,
-      text: `Running ${activeAlg.replace('_', ' ')} loop (${plannedCombinations.toLocaleString()} planned passes on ${draftSymbol} In-Sample)...`,
+      text: shouldResume
+        ? `Resuming loop ${testRunId}: testing up to ${nextBatchCap.toLocaleString()} remaining configs on ${draftSymbol}...`
+        : `Starting testing loop ${testRunId}: evaluating up to ${nextBatchCap.toLocaleString()} of ${validation.totalConfigurationSpace.toLocaleString()} configs on ${draftSymbol}...`,
     });
 
     onUpdateConfig({
@@ -655,6 +738,9 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
       params: draftConfig.params,
     });
 
+    // Ensure 'running' state becomes visible after cooperative transition
+    setLoopState('running');
+
     try {
       const summary = await runOptimisationSearchAsync(
         strategy,
@@ -662,13 +748,20 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
         sweepTicks,
         draftConfig,
         {
-          axes: optAxes,
+          axes: validation.axes,
           algorithm: activeAlg,
           criterion: optCriterion,
           stopOnProfitable: false,
           minNetProfit,
           minWinningTrades,
-          maxCombinations: maxPasses,
+          maxCombinations: nextBatchCap,
+          totalConfigurationSpace: validation.totalConfigurationSpace,
+          configSpaceHash: spaceHash,
+          testRunId,
+          resumeCheckpoint: checkpointToUse,
+          priorRuns: priorRunsToUse,
+          shouldPause: () => pauseRequestedRef.current,
+          shouldCancel: () => cancelRequestedRef.current,
           priorityCombinations:
             activeAlg === 'gemini_ai' && workingPlan
               ? workingPlan.priorityCombinations.map((p) => p.params)
@@ -683,59 +776,90 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
       const topRun = summary.top10ByProfitToDrawdown[0] || summary.runs[0] || null;
       if (topRun) {
         setSelectedRun(topRun);
+        setPreviousManualResult(null);
         setDraftParams(sanitizeParamsToStrategy(strategy, topRun.params));
         evaluateFullWithIsOos(topRun.params, resolved.ticks);
       }
 
-      if (controller.signal.aborted) {
-        setLoopState('cancelled');
-        setStatusMessage({
-          ok: false,
-          text: `Automated loop stopped early after ${summary.totalExecuted.toLocaleString()} passes (${summary.profitableCount} profitable).`,
-        });
-      } else {
-        setLoopState(summary.totalExecuted >= summary.totalPlanned ? 'completed' : 'exhausted');
-        setStatusMessage({
-          ok: true,
-          text: `Loop finished: ${summary.totalExecuted.toLocaleString()} passes evaluated in ${(summary.elapsedMs / 1000).toFixed(2)}s (${summary.profitableCount} profitable).`,
-        });
-      }
+      const terminalState: TestingLoopStatus = summary.loopStatus ?? (
+        pauseRequestedRef.current
+          ? 'paused'
+          : cancelRequestedRef.current || controller.signal.aborted
+            ? 'cancelled'
+            : (summary.remainingCombinations ?? 0) === 0
+              ? 'exhausted'
+              : 'completed'
+      );
+
+      setLoopState(terminalState);
+      setStatusMessage({
+        ok: terminalState === 'completed' || terminalState === 'exhausted' || terminalState === 'paused',
+        text:
+          summary.terminationReason ||
+          `Loop ${terminalState}: ${summary.totalExecuted.toLocaleString()} configs evaluated in ${(summary.elapsedMs / 1000).toFixed(2)}s (${summary.profitableCount} profitable).`,
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (controller.signal.aborted || msg.toLowerCase().includes('abort')) {
+      if (cancelRequestedRef.current || controller.signal.aborted || msg.toLowerCase().includes('abort')) {
         setLoopState('cancelled');
-        setStatusMessage({ ok: false, text: 'Automated loop cancelled.' });
+        setStatusMessage({ ok: false, text: 'Testing loop stopped.' });
       } else {
         setLoopState('failed');
-        setStatusMessage({ ok: false, text: `Automated loop failed: ${msg}` });
+        setStatusMessage({ ok: false, text: `Testing loop failed: ${msg}` });
       }
     } finally {
       abortRef.current = null;
+      pauseRequestedRef.current = false;
+      cancelRequestedRef.current = false;
     }
   };
 
   useEffect(() => {
-    if (autoRunTrigger > 0 && autoRunTrigger !== lastHandledTriggerRef.current && loopState !== 'running') {
+    if (autoRunTrigger > 0 && autoRunTrigger !== lastHandledTriggerRef.current && !isLoopBusy) {
       lastHandledTriggerRef.current = autoRunTrigger;
-      void handleStartAutomatedLoop();
+      void handleStartTestingLoop();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoRunTrigger, loopState]);
+  }, [autoRunTrigger, isLoopBusy]);
 
   const handlePauseLoop = () => {
-    abortRef.current?.abort();
-    setLoopState('paused');
-    setStatusMessage({ ok: true, text: 'Automated loop paused; partial candidates preserved below.' });
+    if (loopState !== 'running' && loopState !== 'resuming') return;
+    pauseRequestedRef.current = true;
+    setLoopState('pausing');
+    setStatusMessage({
+      ok: true,
+      text: 'Pausing testing loop cleanly after current candidate evaluation...',
+    });
   };
 
   const handleCancelLoop = () => {
+    cancelRequestedRef.current = true;
     abortRef.current?.abort();
     setLoopState('cancelled');
-    setStatusMessage({ ok: false, text: 'Automated loop cancelled.' });
+    setStatusMessage({ ok: false, text: 'Stopping testing loop...' });
+  };
+
+  const handleResetCheckpoint = () => {
+    setOptimisationSummary(null);
+    setSelectedRun(null);
+    setLoopState('idle');
+    setLoopProgress({
+      executed: 0,
+      totalPlanned: 0,
+      profitableCount: 0,
+      bestNetProfit: -Infinity,
+      bestScore: -Infinity,
+      generation: undefined,
+    });
+    setStatusMessage({
+      ok: true,
+      text: 'Testing loop checkpoint and run table cleared. Ready for a fresh loop.',
+    });
   };
 
   const handleSelectCandidateRun = async (run: OptimisationRun, targetChart?: ChartDisplayTab) => {
     setSelectedRun(run);
+    setPreviousManualResult(null);
     const cleanParams = sanitizeParamsToStrategy(strategy, run.params);
     setDraftParams(cleanParams);
     const resolved = await resolveTicksForExecution();
@@ -745,6 +869,31 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
     if (targetChart) {
       setChartTab(targetChart);
     }
+  };
+
+  const handleResetDraftToDisplayed = () => {
+    if (!activeResult) return;
+    setDraftSymbol(activeResult.config.symbol);
+    setDraftTimeframe(activeResult.config.timeframe);
+    setDraftDateFrom(activeResult.config.dateFrom);
+    setDraftDateTo(activeResult.config.dateTo);
+    setDraftCapital(activeResult.config.initialCapital);
+    setDraftLotSize(activeResult.config.lotSize);
+    setDraftSpread(activeResult.config.spreadPips);
+    setDraftCommission(activeResult.config.commissionPerLot);
+    setDraftModelling(resolveModellingMode(activeResult.config));
+    setDraftParams(sanitizeParamsToStrategy(strategy, activeResult.config.params));
+    setStatusMessage({ ok: true, text: 'Draft inputs reverted to currently displayed chart configuration.' });
+  };
+
+  const handleRestorePreviousManual = () => {
+    if (!previousManualResult) return;
+    const targetCfg = previousManualResult.config;
+    const restoredParams = sanitizeParamsToStrategy(strategy, targetCfg.params);
+    setDraftParams(restoredParams);
+    setSelectedRun(null);
+    setPreviousManualResult(null);
+    void handleRunManualBacktest(restoredParams, { skipPreviousCapture: true });
   };
 
   // Compute genuine mini equity curves for Top 10 passes (cached per summary+dataset+window)
@@ -770,16 +919,18 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
     return map;
   }, [optimisationSummary, activeTicks, strategy, activeDataset, draftConfig]);
 
-  // Displayed result respects In-Sample / Out-Of-Sample / Full view
+  // Displayed result 100% matches selected sample slice (Full / IS / OOS)
   const displayedResult = useMemo(() => {
     if (!activeResult) return null;
     if (sampleFocus === 'out_of_sample' && outOfSampleResult) return outOfSampleResult;
-    if (sampleFocus === 'in_sample' && inSampleResult && outOfSampleResult) {
-      // Allow full equity curve when full run is preferred, or IS when segmented
-      return activeResult;
-    }
+    if (sampleFocus === 'in_sample' && inSampleResult) return inSampleResult;
     return activeResult;
   }, [activeResult, inSampleResult, outOfSampleResult, sampleFocus]);
+
+  const manualComparisonDelta = useMemo(() => {
+    if (selectedRun || !activeResult || !previousManualResult) return null;
+    return computeManualComparisonDelta(activeResult, previousManualResult);
+  }, [selectedRun, activeResult, previousManualResult]);
 
   const dailyPnlSeries = useMemo(
     () => (displayedResult ? computeDailyPnlSeries(displayedResult.trades) : []),
@@ -803,16 +954,19 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
       sampled.push(curve[i].equity);
     }
     sampled.push(curve[curve.length - 1].equity);
-    const splitIndex = Math.max(2, Math.min(sampled.length - 2, Math.round((sampled.length * sampleSplitPct) / 100)));
+    const splitIndex = Math.max(
+      2,
+      Math.min(sampled.length - 2, Math.round((sampled.length * sampleSplitPct) / 100))
+    );
     return { values: sampled, splitIndex };
   }, [activeResult, sampleSplitPct]);
 
   const featuredAttempt = selectedRun || optimisationSummary?.top10ByProfitToDrawdown?.[0] || null;
   const featuredScore = useMemo(() => {
-    if (featuredAttempt) {
+    if (featuredAttempt && selectedRun) {
       return computeAttemptQualityScore(featuredAttempt, outOfSampleResult);
     }
-    if (activeResult) {
+    if (activeResult && !selectedRun) {
       return computeAttemptQualityScore(
         {
           netProfit: activeResult.analytics.netProfit,
@@ -828,8 +982,11 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
         outOfSampleResult
       );
     }
+    if (featuredAttempt) {
+      return computeAttemptQualityScore(featuredAttempt, outOfSampleResult);
+    }
     return null;
-  }, [featuredAttempt, activeResult, outOfSampleResult]);
+  }, [featuredAttempt, selectedRun, activeResult, outOfSampleResult]);
 
   const visibleRuns: OptimisationRun[] = useMemo(() => {
     if (!optimisationSummary) return [];
@@ -877,8 +1034,12 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
       await handleRequestGeminiPlan(Boolean(optimisationSummary));
       return;
     }
+    if (cmd.includes('/resume')) {
+      await handleStartTestingLoop({ resume: true });
+      return;
+    }
     if (cmd.includes('/loop') || cmd.includes('run loop') || cmd.includes('optimize')) {
-      await handleStartAutomatedLoop();
+      await handleStartTestingLoop();
       return;
     }
     if (cmd.includes('/oos') || cmd.includes('sample') || cmd.includes('manual') || cmd.includes('test')) {
@@ -905,30 +1066,60 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
     setDraftDateTo(new Date(endMs).toISOString().slice(0, 10));
   };
 
+  const loopStatusBadgeText = (() => {
+    switch (loopState) {
+      case 'running':
+        return 'RUNNING';
+      case 'pausing':
+        return 'PAUSING...';
+      case 'paused':
+        return 'PAUSED';
+      case 'resuming':
+        return 'RESUMING...';
+      case 'exhausted':
+        return 'EXHAUSTED';
+      case 'completed':
+        return 'DONE';
+      case 'cancelled':
+        return 'CANCELLED';
+      case 'failed':
+        return 'FAILED';
+      default:
+        return 'IDLE';
+    }
+  })();
+
+  const displayedWindowLabel =
+    sampleFocus === 'out_of_sample' && outOfSampleResult
+      ? `OOS (${100 - sampleSplitPct}%)`
+      : sampleFocus === 'in_sample' && inSampleResult
+        ? `IS (${sampleSplitPct}%)`
+        : 'Full Window';
+
   return (
-    <div className="p-3 sm:p-5 space-y-4 text-slate-100 min-h-screen bg-[#06111E]">
-      {/* Top Workspace Header Bar */}
-      <div className="card-spotlight-navy rounded-2xl px-4 py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+    <div className="p-3 sm:p-5 space-y-4 text-slate-100 min-h-screen bg-[#090714]">
+      {/* Top Workspace Header Bar — Mevo Quant Lab Purple/Violet Theme */}
+      <div className="card-workspace-spotlight rounded-2xl px-4 py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div className="flex items-center gap-3 min-w-0">
-          <span className="w-9 h-9 rounded-xl bg-gradient-to-br from-cyan-400 to-sky-500 text-[#05111E] flex items-center justify-center shrink-0 shadow-[0_0_16px_rgba(20,226,216,0.3)]">
-            <Cpu className="w-4 h-4 stroke-[2.5]" />
+          <span className="w-9 h-9 rounded-xl bg-gradient-to-br from-violet-500 to-purple-500 text-white flex items-center justify-center shrink-0 shadow-[0_0_20px_rgba(168,85,247,0.4)]">
+            <Cpu className="w-4 h-4 stroke-[2.2]" />
           </span>
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-base sm:text-lg font-bold text-white tracking-tight truncate">
-                {strategy.name} — Interactive Backtest &amp; Optimisation Lab
+                {strategy.name} — Testing Loop &amp; Workspace
               </h1>
-              <span className="px-2 py-0.5 rounded bg-white/10 font-mono text-[10px] text-cyan-300 uppercase">
+              <span className="px-2 py-0.5 rounded bg-violet-500/20 border border-violet-400/35 font-mono text-[10px] text-violet-200 uppercase">
                 {strategy.engine} v{strategy.version}
               </span>
-              <span className="px-2 py-0.5 rounded bg-black/30 border border-white/10 font-mono text-[10px] text-slate-300">
+              <span className="px-2 py-0.5 rounded bg-black/35 border border-violet-400/20 font-mono text-[10px] text-slate-300">
                 {currentFingerprint}
               </span>
             </div>
             <p className="text-[11px] text-slate-300 truncate">
               {draftSymbol} {draftTimeframe} · {draftDateFrom} → {draftDateTo} · {activeDataset.provider} (
-              {activeDataset.isSynthetic ? 'Synthetic Sandbox' : 'Verified Archive'}) · Split {sampleSplitPct}% IS /{' '}
-              {100 - sampleSplitPct}% OOS
+              {activeDataset.isSynthetic ? 'Synthetic Sandbox' : 'Verified Archive'}) · Space{' '}
+              {totalConfigurationSpace.toLocaleString()} configs
             </p>
           </div>
         </div>
@@ -937,22 +1128,23 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
           <button
             type="button"
             onClick={() => void handleRunManualBacktest()}
-            disabled={loopState === 'running'}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs font-semibold bg-white/10 hover:bg-white/15 border border-white/20 text-white cursor-pointer disabled:opacity-40"
+            disabled={isLoopBusy}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs font-semibold bg-white/[0.08] hover:bg-white/[0.14] border border-violet-400/30 text-white cursor-pointer disabled:opacity-40"
           >
-            <Play className="w-3.5 h-3.5 text-cyan-300" />
+            <Play className="w-3.5 h-3.5 text-violet-300" />
             <span>Run Manual Test</span>
           </button>
 
-          {loopState === 'running' ? (
+          {isLoopBusy ? (
             <>
               <button
                 type="button"
                 onClick={handlePauseLoop}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs font-semibold bg-amber-500 hover:bg-amber-400 text-slate-950 cursor-pointer"
+                disabled={loopState === 'pausing'}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs font-semibold bg-amber-500 hover:bg-amber-400 text-slate-950 cursor-pointer disabled:opacity-60"
               >
                 <Pause className="w-3.5 h-3.5 fill-current" />
-                <span>Pause Loop</span>
+                <span>{loopState === 'pausing' ? 'Pausing...' : 'Pause Loop'}</span>
               </button>
               <button
                 type="button"
@@ -963,33 +1155,61 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                 <span>Stop Loop</span>
               </button>
             </>
+          ) : canResume ? (
+            <>
+              <button
+                type="button"
+                onClick={() => void handleStartTestingLoop({ resume: true })}
+                disabled={isGeminiLoading}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold bg-gradient-to-r from-violet-500 to-purple-500 hover:from-violet-400 hover:to-purple-400 text-white shadow-[0_6px_18px_rgba(168,85,247,0.35)] cursor-pointer disabled:opacity-50"
+              >
+                <Play className="w-3.5 h-3.5 fill-current" />
+                <span>
+                  {loopState === 'completed' ? 'Continue Remaining' : 'Resume Loop'} (
+                  {remainingCombinations.toLocaleString()} left)
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleStartTestingLoop({ resume: false })}
+                disabled={isGeminiLoading || !spaceValidation.valid}
+                className="inline-flex items-center gap-1 px-3 py-2 rounded-full text-xs font-medium bg-white/[0.06] hover:bg-white/[0.12] border border-white/15 text-slate-200 cursor-pointer disabled:opacity-40"
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>Fresh Run</span>
+              </button>
+            </>
           ) : (
             <button
               type="button"
-              onClick={() => void handleStartAutomatedLoop()}
-              disabled={isGeminiLoading}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold bg-gradient-to-r from-teal-400 to-cyan-400 hover:from-teal-300 hover:to-cyan-300 text-[#051220] shadow-[0_6px_18px_rgba(20,226,216,0.28)] cursor-pointer disabled:opacity-50"
+              onClick={() => void handleStartTestingLoop({ resume: false })}
+              disabled={isGeminiLoading || !spaceValidation.valid}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold bg-gradient-to-r from-violet-500 to-purple-500 hover:from-violet-400 hover:to-purple-400 text-white shadow-[0_6px_18px_rgba(168,85,247,0.35)] cursor-pointer disabled:opacity-50"
             >
               <Sparkles className="w-3.5 h-3.5" />
-              <span>Run {plannedCombinations.toLocaleString()} Loop Passes</span>
+              <span>
+                {optAlgorithm === 'disabled'
+                  ? 'Run Single Loop Check'
+                  : `Run Testing Loop (${effectiveRunCap.toLocaleString()})`}
+              </span>
             </button>
           )}
         </div>
       </div>
 
-      {/* Status & Stale Banners */}
+      {/* Status Banner */}
       {statusMessage && (
         <div
           role="status"
           className={`rounded-xl px-4 py-2.5 text-xs flex items-center justify-between gap-3 border ${
             statusMessage.ok
-              ? 'bg-[#0B2538] border-cyan-400/30 text-cyan-100'
-              : 'bg-rose-950/50 border-rose-500/40 text-rose-100'
+              ? 'bg-[#17112F] border-violet-400/35 text-violet-100'
+              : 'bg-rose-950/60 border-rose-500/45 text-rose-100'
           }`}
         >
           <div className="flex items-center gap-2">
             {statusMessage.ok ? (
-              <CheckCircle2 className="w-4 h-4 text-cyan-400 shrink-0" />
+              <CheckCircle2 className="w-4 h-4 text-violet-300 shrink-0" />
             ) : (
               <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
             )}
@@ -1006,28 +1226,28 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
       )}
 
       {/* 3-Column 4-Section Cohesive Workspace */}
-      <div className="grid grid-cols-1 xl:grid-cols-[310px_minmax(0,1fr)_270px] gap-4 items-start">
-        {/* LEFT COLUMN: SECTION A — AI ASSISTANT */}
+      <div className="grid grid-cols-1 xl:grid-cols-[316px_minmax(0,1fr)_274px] gap-4 items-start">
+        {/* LEFT COLUMN: SECTION A — TESTING LOOP & PLAN ASSISTANT */}
         <section
-          aria-label="Section A — AI Assistant"
-          className="card-midnight rounded-2xl p-4 space-y-3.5 border border-cyan-400/20 min-w-0"
+          aria-label="Section A — AI Assistant & Testing Loop"
+          className="card-workspace-violet rounded-2xl p-4 space-y-3.5 min-w-0"
         >
           {/* Header + Plan / Loop Segmented Control */}
-          <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-3">
+          <div className="flex items-center justify-between gap-2 border-b border-violet-400/15 pb-3">
             <div className="flex items-center gap-1.5 min-w-0">
-              <Sparkles className="w-4 h-4 text-cyan-400 shrink-0" />
+              <Sparkles className="w-4 h-4 text-violet-400 shrink-0" />
               <h2 className="text-xs font-bold text-white uppercase tracking-wider truncate">
-                AI Assistant
+                Testing Loop
               </h2>
             </div>
 
-            <div className="flex items-center p-0.5 bg-[#061220] border border-white/10 rounded-lg text-[11px]">
+            <div className="flex items-center p-0.5 bg-[#0A0717] border border-violet-400/20 rounded-lg text-[11px]">
               <button
                 type="button"
                 onClick={() => setAssistantTab('plan')}
                 className={`px-2.5 py-1 rounded-md font-semibold transition-colors cursor-pointer ${
                   assistantTab === 'plan'
-                    ? 'bg-cyan-400 text-[#051220]'
+                    ? 'bg-violet-500 text-white shadow-[0_2px_10px_rgba(139,92,246,0.35)]'
                     : 'text-slate-300 hover:text-white'
                 }`}
               >
@@ -1038,7 +1258,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                 onClick={() => setAssistantTab('loop')}
                 className={`px-2.5 py-1 rounded-md font-semibold transition-colors cursor-pointer ${
                   assistantTab === 'loop'
-                    ? 'bg-cyan-400 text-[#051220]'
+                    ? 'bg-violet-500 text-white shadow-[0_2px_10px_rgba(139,92,246,0.35)]'
                     : 'text-slate-300 hover:text-white'
                 }`}
               >
@@ -1048,25 +1268,28 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
           </div>
 
           {/* Live Loop Status Strip */}
-          <div className="flex items-center justify-between text-[11px] bg-[#071525] border border-white/10 rounded-xl px-3 py-2">
-            <span className="text-slate-300 font-medium">
+          <div className="flex items-center justify-between text-[11px] bg-[#100C22] border border-violet-400/20 rounded-xl px-3 py-2 gap-2">
+            <span className="text-slate-300 font-medium truncate">
               Backtest loop ·{' '}
               <strong
                 className={
-                  loopState === 'running'
+                  loopState === 'running' || loopState === 'resuming'
                     ? 'text-emerald-300'
-                    : loopState === 'completed'
-                      ? 'text-cyan-300'
-                      : loopState === 'failed' || loopState === 'cancelled'
-                        ? 'text-rose-300'
-                        : 'text-slate-200'
+                    : loopState === 'pausing' || loopState === 'paused'
+                      ? 'text-amber-300'
+                      : loopState === 'exhausted' || loopState === 'completed'
+                        ? 'text-violet-300'
+                        : loopState === 'failed' || loopState === 'cancelled'
+                          ? 'text-rose-300'
+                          : 'text-slate-200'
                 }
               >
-                {loopState === 'completed' ? 'Done' : loopState.toUpperCase()}
+                {loopStatusBadgeText}
               </strong>
             </span>
-            <span className="font-mono text-cyan-300 tabular-nums">
-              {loopProgress.executed}/{loopProgress.totalPlanned || plannedCombinations}
+            <span className="font-mono text-violet-300 tabular-nums shrink-0">
+              {loopProgress.executed.toLocaleString()}/
+              {(optimisationSummary?.totalConfigurationSpace || totalConfigurationSpace || 1).toLocaleString()}
             </span>
           </div>
 
@@ -1076,47 +1299,69 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
               <div className="space-y-1">
                 <div className="flex justify-between text-[11px] text-slate-400">
                   <span>
-                    {loopState === 'running'
+                    {isLoopBusy
                       ? `Evaluating Gen ${loopProgress.generation ?? 1}`
                       : optimisationSummary
-                        ? `Found ${optimisationSummary.profitableCount} profitable`
-                        : 'Awaiting execution'}
+                        ? `Found ${optimisationSummary.profitableCount} profitable (${remainingCombinations.toLocaleString()} left)`
+                        : spaceValidation.valid
+                          ? `Space ready: ${totalConfigurationSpace.toLocaleString()} configs`
+                          : 'Configure valid inputs in Plan'}
                   </span>
-                  <span className="font-mono text-slate-300">
+                  <span className="font-mono text-slate-200">
                     {loopProgress.bestNetProfit > -Infinity
                       ? `Best $${loopProgress.bestNetProfit.toFixed(0)}`
                       : '--'}
                   </span>
                 </div>
-                <div className="w-full h-1.5 bg-white/10 rounded-full overflow-hidden">
+                <div className="w-full h-1.5 bg-violet-500/15 rounded-full overflow-hidden">
                   <div
-                    className="h-full bg-gradient-to-r from-teal-400 to-cyan-400 transition-all duration-300"
+                    className="h-full bg-gradient-to-r from-violet-500 via-purple-400 to-fuchsia-400 transition-all duration-300"
                     style={{
                       width: `${Math.min(
                         100,
-                        (loopProgress.executed / Math.max(1, loopProgress.totalPlanned || plannedCombinations)) * 100
+                        (loopProgress.executed /
+                          Math.max(1, loopProgress.totalPlanned || effectiveRunCap || 1)) *
+                          100
                       )}%`,
                     }}
                   />
                 </div>
               </div>
 
-              {/* Execution & Best-So-Far Card (Matches Reference Screenshots 1-3) */}
-              <div className="bg-[#071525] border border-white/10 rounded-xl p-3.5 space-y-3">
+              {/* Checkpoint / Reset Bar */}
+              {optimisationSummary && !isLoopBusy && (
+                <div className="flex items-center justify-between gap-2 text-[10px] font-mono text-slate-400 px-1">
+                  <span className="truncate">
+                    Run: {optimisationSummary.testRunId || 'local'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleResetCheckpoint}
+                    className="text-violet-300 hover:text-violet-200 hover:underline shrink-0 cursor-pointer"
+                  >
+                    Reset Loop
+                  </button>
+                </div>
+              )}
+
+              {/* Execution & Best-So-Far Card */}
+              <div className="bg-[#100C22] border border-violet-400/20 rounded-xl p-3.5 space-y-3">
                 <div className="flex items-center justify-between gap-1.5 text-[11px]">
-                  <span className="text-amber-300 font-semibold whitespace-nowrap">
-                    {featuredAttempt
-                      ? `Pass #${featuredAttempt.passNumber}`
+                  <span className="text-violet-300 font-semibold whitespace-nowrap truncate">
+                    {selectedRun
+                      ? `Pass #${selectedRun.passNumber}${selectedRun.configFingerprint ? ` · ${selectedRun.configFingerprint}` : ''}`
                       : activeResult
-                        ? `Manual · ${currentFingerprint}`
-                        : 'Pending run'}
+                        ? `Manual · ${activeResultFingerprint}`
+                        : featuredAttempt
+                          ? `Top Pass #${featuredAttempt.passNumber}`
+                          : 'Pending run'}
                   </span>
                   <div className="flex items-center gap-1 shrink-0">
                     <button
                       type="button"
                       onClick={() => setChartTab('performance')}
                       disabled={!activeResult}
-                      className="px-2 py-1 rounded-md bg-white/10 hover:bg-white/15 text-slate-100 text-[10px] font-semibold disabled:opacity-40 cursor-pointer"
+                      className="px-2 py-1 rounded-md bg-white/[0.08] hover:bg-white/[0.14] text-slate-100 text-[10px] font-semibold disabled:opacity-40 cursor-pointer"
                     >
                       Open report
                     </button>
@@ -1124,7 +1369,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                       type="button"
                       onClick={() => setChartTab('candlestick')}
                       disabled={!activeResult}
-                      className="px-2 py-1 rounded-md bg-cyan-400/20 border border-cyan-400/40 hover:bg-cyan-400/30 text-cyan-200 text-[10px] font-semibold disabled:opacity-40 cursor-pointer"
+                      className="px-2 py-1 rounded-md bg-violet-500/25 border border-violet-400/40 hover:bg-violet-500/35 text-violet-100 text-[10px] font-semibold disabled:opacity-40 cursor-pointer"
                     >
                       Add to chart
                     </button>
@@ -1158,12 +1403,12 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                   </div>
                 ) : (
                   <p className="text-[11px] text-slate-400">
-                    Run a manual backtest or launch the automated loop to score In-Sample vs Out-of-Sample robustness.
+                    Run a manual configuration or launch the Testing Loop to evaluate In-Sample vs Out-of-Sample robustness.
                   </p>
                 )}
 
                 {/* In-Sample / Out-Of-Sample Mini Split Equity Curve */}
-                <div className="bg-[#05101D] border border-white/5 rounded-lg p-2 space-y-1">
+                <div className="bg-[#0A0717] border border-violet-400/15 rounded-lg p-2 space-y-1">
                   <div className="flex items-center justify-between text-[10px] font-mono text-slate-400">
                     <span>In sample {sampleSplitPct}%</span>
                     <span>Out of sample {100 - sampleSplitPct}%</span>
@@ -1179,7 +1424,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                 </div>
 
                 {/* IS vs OOS Comparison Table */}
-                <div className="grid grid-cols-2 gap-x-3 gap-y-2 text-[11px] font-mono pt-1 border-t border-white/10">
+                <div className="grid grid-cols-2 gap-x-3 gap-y-2 text-[11px] font-mono pt-1 border-t border-violet-400/15">
                   <div>
                     <div className="text-[10px] text-slate-400">Net profit (IS / OOS)</div>
                     <div className="font-bold text-emerald-300 tabular-nums">
@@ -1221,7 +1466,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                   </div>
                   <div>
                     <div className="text-[10px] text-slate-400">Win rate / Max DD</div>
-                    <div className="font-bold text-cyan-300 tabular-nums">
+                    <div className="font-bold text-violet-300 tabular-nums">
                       {activeResult ? `${activeResult.analytics.winRate.toFixed(1)}%` : '--'}{' '}
                       <span className="text-rose-400">
                         / {activeResult ? `${activeResult.analytics.maxDrawdownPct.toFixed(1)}%` : '--'}
@@ -1231,18 +1476,20 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                 </div>
               </div>
 
-              {/* Gemini AI Hypothesis Plan Summary (if loaded) */}
+              {/* Gemini AI Hypothesis Plan Summary (explicitly labelled untested until loop verifies it) */}
               {geminiPlan && (
-                <div className="bg-cyan-500/10 border border-cyan-400/30 rounded-xl p-3 space-y-1 text-[11px]">
-                  <div className="font-semibold text-cyan-200 flex items-center justify-between">
+                <div className="bg-violet-500/12 border border-violet-400/35 rounded-xl p-3 space-y-1 text-[11px]">
+                  <div className="font-semibold text-violet-200 flex items-center justify-between gap-2">
                     <span>AI Director Hypothesis</span>
-                    <span className="font-mono text-[10px]">{geminiPlan.model}</span>
+                    <span className="font-mono text-[9px] px-1.5 py-0.5 rounded bg-violet-500/25 text-violet-100">
+                      Untested · {geminiPlan.model}
+                    </span>
                   </div>
                   <p className="text-slate-300 leading-relaxed">{geminiPlan.strategyDiagnosis}</p>
                 </div>
               )}
               {geminiError && (
-                <div className="bg-rose-950/40 border border-rose-500/30 rounded-xl p-2.5 text-[11px] text-rose-200">
+                <div className="bg-rose-950/45 border border-rose-500/35 rounded-xl p-2.5 text-[11px] text-rose-200">
                   {geminiError}
                 </div>
               )}
@@ -1254,21 +1501,22 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                     type="button"
                     onClick={() => void handleRequestGeminiPlan(Boolean(optimisationSummary))}
                     disabled={isGeminiLoading}
-                    className="px-2.5 py-1 rounded-full bg-white/10 hover:bg-white/15 border border-white/10 text-[10px] font-medium text-cyan-200 cursor-pointer disabled:opacity-40"
+                    className="px-2.5 py-1 rounded-full bg-white/[0.08] hover:bg-white/[0.14] border border-violet-400/25 text-[10px] font-medium text-violet-200 cursor-pointer disabled:opacity-40"
                   >
                     {isGeminiLoading ? 'Thinking...' : 'AI Axis Plan'}
                   </button>
                   <button
                     type="button"
                     onClick={() => void handleRunManualBacktest()}
-                    className="px-2.5 py-1 rounded-full bg-white/10 hover:bg-white/15 border border-white/10 text-[10px] font-medium text-slate-200 cursor-pointer"
+                    disabled={isLoopBusy}
+                    className="px-2.5 py-1 rounded-full bg-white/[0.08] hover:bg-white/[0.14] border border-violet-400/20 text-[10px] font-medium text-slate-200 cursor-pointer disabled:opacity-40"
                   >
                     Verify IS/OOS
                   </button>
                   <button
                     type="button"
                     onClick={() => setAssistantTab('plan')}
-                    className="px-2.5 py-1 rounded-full bg-white/10 hover:bg-white/15 border border-white/10 text-[10px] font-medium text-slate-200 cursor-pointer"
+                    className="px-2.5 py-1 rounded-full bg-white/[0.08] hover:bg-white/[0.14] border border-violet-400/20 text-[10px] font-medium text-slate-200 cursor-pointer"
                   >
                     Edit Plan
                   </button>
@@ -1279,20 +1527,20 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                     e.preventDefault();
                     void handleAssistantCommand();
                   }}
-                  className="flex items-center gap-1.5 bg-[#061220] border border-white/15 rounded-xl px-2.5 py-1.5"
+                  className="flex items-center gap-1.5 bg-[#0A0717] border border-violet-400/25 rounded-xl px-2.5 py-1.5"
                 >
                   <input
                     type="text"
                     value={assistantInput}
                     onChange={(e) => setAssistantInput(e.target.value)}
-                    placeholder="Command (/loop, /plan, /oos, /reset)..."
-                    aria-label="AI Assistant command input"
+                    placeholder="Command (/loop, /resume, /plan, /oos, /reset)..."
+                    aria-label="Testing loop command input"
                     className="flex-1 bg-transparent text-xs text-white placeholder:text-slate-500 focus:outline-none min-w-0"
                   />
                   <button
                     type="submit"
                     aria-label="Send assistant command"
-                    className="p-1.5 rounded-lg bg-cyan-400 text-[#051220] hover:bg-cyan-300 cursor-pointer shrink-0"
+                    className="p-1.5 rounded-lg bg-violet-500 text-white hover:bg-violet-400 cursor-pointer shrink-0"
                   >
                     <Send className="w-3 h-3" />
                   </button>
@@ -1300,16 +1548,16 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
               </div>
             </div>
           ) : (
-            /* PLAN TAB — Full Manual Config + Automated Sweep Parameter Axes */
+            /* PLAN TAB — Full Manual Config + Space-Driven Testing Loop Axes */
             <div className="space-y-3.5 text-xs max-h-[680px] overflow-y-auto pr-1">
-              {/* Manual vs Automated Sweep Switch */}
-              <div className="grid grid-cols-2 gap-1 p-1 bg-[#061220] border border-white/10 rounded-xl">
+              {/* Manual vs Testing Loop Mode Switch */}
+              <div className="grid grid-cols-2 gap-1 p-1 bg-[#0A0717] border border-violet-400/20 rounded-xl">
                 <button
                   type="button"
                   onClick={() => setPlanMode('manual')}
                   className={`py-1.5 rounded-lg font-semibold cursor-pointer ${
                     planMode === 'manual'
-                      ? 'bg-cyan-400 text-[#051220]'
+                      ? 'bg-violet-500 text-white'
                       : 'text-slate-300 hover:text-white'
                   }`}
                 >
@@ -1320,22 +1568,22 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                   onClick={() => setPlanMode('automated')}
                   className={`py-1.5 rounded-lg font-semibold cursor-pointer ${
                     planMode === 'automated'
-                      ? 'bg-cyan-400 text-[#051220]'
+                      ? 'bg-violet-500 text-white'
                       : 'text-slate-300 hover:text-white'
                   }`}
                 >
-                  Automated Loop
+                  Testing Loop
                 </button>
               </div>
 
               {/* Execution Settings (Always editable) */}
-              <div className="bg-[#071525] border border-white/10 rounded-xl p-3 space-y-2.5">
+              <div className="bg-[#100C22] border border-violet-400/20 rounded-xl p-3 space-y-2.5">
                 <div className="flex items-center justify-between text-[11px] font-semibold text-slate-200">
                   <span className="flex items-center gap-1.5">
-                    <SlidersHorizontal className="w-3.5 h-3.5 text-cyan-400" />
+                    <SlidersHorizontal className="w-3.5 h-3.5 text-violet-400" />
                     Execution &amp; Split Plan
                   </span>
-                  <span className="font-mono text-[10px] text-cyan-300">{draftSymbol}</span>
+                  <span className="font-mono text-[10px] text-violet-300">{draftSymbol}</span>
                 </div>
 
                 <div className="grid grid-cols-2 gap-2">
@@ -1347,7 +1595,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                       id="ws-tf"
                       value={draftTimeframe}
                       onChange={(e) => setDraftTimeframe(e.target.value as Timeframe)}
-                      className="w-full bg-[#05101D] border border-white/15 rounded-lg px-2 py-1.5 text-white font-mono text-[11px]"
+                      className="w-full bg-[#0A0717] border border-violet-400/20 rounded-lg px-2 py-1.5 text-white font-mono text-[11px]"
                     >
                       {(['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1'] as Timeframe[]).map((tf) => (
                         <option key={tf} value={tf}>
@@ -1369,7 +1617,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                       onChange={(e) =>
                         setSampleSplitPct(Math.max(50, Math.min(90, Number(e.target.value) || 68)))
                       }
-                      className="w-full bg-[#05101D] border border-white/15 rounded-lg px-2 py-1.5 text-white font-mono text-[11px]"
+                      className="w-full bg-[#0A0717] border border-violet-400/20 rounded-lg px-2 py-1.5 text-white font-mono text-[11px]"
                     />
                   </div>
                   <div>
@@ -1381,7 +1629,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                       type="date"
                       value={draftDateFrom}
                       onChange={(e) => setDraftDateFrom(e.target.value)}
-                      className="w-full bg-[#05101D] border border-white/15 rounded-lg px-2 py-1 text-white font-mono text-[11px]"
+                      className="w-full bg-[#0A0717] border border-violet-400/20 rounded-lg px-2 py-1 text-white font-mono text-[11px]"
                     />
                   </div>
                   <div>
@@ -1393,7 +1641,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                       type="date"
                       value={draftDateTo}
                       onChange={(e) => setDraftDateTo(e.target.value)}
-                      className="w-full bg-[#05101D] border border-white/15 rounded-lg px-2 py-1 text-white font-mono text-[11px]"
+                      className="w-full bg-[#0A0717] border border-violet-400/20 rounded-lg px-2 py-1 text-white font-mono text-[11px]"
                     />
                   </div>
                 </div>
@@ -1410,7 +1658,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                       step={500}
                       value={draftCapital}
                       onChange={(e) => setDraftCapital(Math.max(100, Number(e.target.value) || 10000))}
-                      className="w-full bg-[#05101D] border border-white/15 rounded-lg px-2 py-1 text-white font-mono text-[11px]"
+                      className="w-full bg-[#0A0717] border border-violet-400/20 rounded-lg px-2 py-1 text-white font-mono text-[11px]"
                     />
                   </div>
                   <div>
@@ -1424,7 +1672,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                       step={0.01}
                       value={draftLotSize}
                       onChange={(e) => setDraftLotSize(Math.max(0.01, Number(e.target.value) || 0.1))}
-                      className="w-full bg-[#05101D] border border-white/15 rounded-lg px-2 py-1 text-white font-mono text-[11px]"
+                      className="w-full bg-[#0A0717] border border-violet-400/20 rounded-lg px-2 py-1 text-white font-mono text-[11px]"
                     />
                   </div>
                   <div>
@@ -1438,7 +1686,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                       step={0.1}
                       value={draftSpread}
                       onChange={(e) => setDraftSpread(Math.max(0, Number(e.target.value) || 0))}
-                      className="w-full bg-[#05101D] border border-white/15 rounded-lg px-2 py-1 text-white font-mono text-[11px]"
+                      className="w-full bg-[#0A0717] border border-violet-400/20 rounded-lg px-2 py-1 text-white font-mono text-[11px]"
                     />
                   </div>
                 </div>
@@ -1451,7 +1699,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                     id="ws-mod"
                     value={draftModelling}
                     onChange={(e) => setDraftModelling(e.target.value as ModellingMode)}
-                    className="w-full bg-[#05101D] border border-white/15 rounded-lg px-2 py-1.5 text-white text-[11px]"
+                    className="w-full bg-[#0A0717] border border-violet-400/20 rounded-lg px-2 py-1.5 text-white text-[11px]"
                   >
                     {MODELLING_OPTIONS.map((m) => (
                       <option key={m.value} value={m.value}>
@@ -1464,7 +1712,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
 
               {planMode === 'manual' ? (
                 /* Manual Parameter Inputs */
-                <div className="bg-[#071525] border border-white/10 rounded-xl p-3 space-y-2.5">
+                <div className="bg-[#100C22] border border-violet-400/20 rounded-xl p-3 space-y-2.5">
                   <div className="flex items-center justify-between">
                     <span className="font-semibold text-white">Strategy Inputs ({strategy.params.length})</span>
                     <button
@@ -1474,7 +1722,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                           Object.fromEntries(strategy.params.map((p) => [p.key, p.defaultValue]))
                         )
                       }
-                      className="text-[10px] text-cyan-300 hover:underline inline-flex items-center gap-1 cursor-pointer"
+                      className="text-[10px] text-violet-300 hover:underline inline-flex items-center gap-1 cursor-pointer"
                     >
                       <RotateCcw className="w-3 h-3" />
                       Defaults
@@ -1497,7 +1745,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                               onChange={(e) =>
                                 setDraftParams((prev) => ({ ...prev, [p.key]: e.target.checked }))
                               }
-                              className="w-4 h-4 accent-cyan-400"
+                              className="w-4 h-4 accent-violet-500"
                             />
                           ) : p.type === 'string' ? (
                             <input
@@ -1507,7 +1755,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                               onChange={(e) =>
                                 setDraftParams((prev) => ({ ...prev, [p.key]: e.target.value }))
                               }
-                              className="w-28 bg-[#05101D] border border-white/15 rounded px-2 py-1 text-white font-mono text-[11px]"
+                              className="w-28 bg-[#0A0717] border border-violet-400/20 rounded px-2 py-1 text-white font-mono text-[11px]"
                             />
                           ) : (
                             <input
@@ -1524,7 +1772,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                                       : Number(e.target.value) || 0,
                                 }))
                               }
-                              className="w-24 bg-[#05101D] border border-white/15 rounded px-2 py-1 text-right text-white font-mono text-[11px]"
+                              className="w-24 bg-[#0A0717] border border-violet-400/20 rounded px-2 py-1 text-right text-white font-mono text-[11px]"
                             />
                           )}
                         </div>
@@ -1535,15 +1783,42 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                   <button
                     type="button"
                     onClick={() => void handleRunManualBacktest()}
-                    className="w-full py-2 rounded-full bg-gradient-to-r from-teal-400 to-cyan-400 text-[#051220] font-semibold cursor-pointer flex items-center justify-center gap-1.5"
+                    disabled={isLoopBusy}
+                    className="w-full py-2 rounded-full bg-gradient-to-r from-violet-500 to-purple-500 hover:from-violet-400 hover:to-purple-400 text-white font-semibold cursor-pointer flex items-center justify-center gap-1.5 disabled:opacity-50"
                   >
                     <Play className="w-3.5 h-3.5 fill-current" />
                     <span>Run Manual Backtest</span>
                   </button>
                 </div>
               ) : (
-                /* Automated Sweep Settings & Axis Ranges */
-                <div className="bg-[#071525] border border-white/10 rounded-xl p-3 space-y-2.5">
+                /* Space-Driven Testing Loop Settings & Axis Ranges */
+                <div className="bg-[#100C22] border border-violet-400/20 rounded-xl p-3 space-y-2.5">
+                  <div className="flex items-center justify-between text-[10px] font-mono bg-[#0A0717] border border-violet-400/20 rounded-lg px-2.5 py-1.5">
+                    <span className="text-slate-300">
+                      Space:{' '}
+                      <strong className="text-violet-300">
+                        {totalConfigurationSpace.toLocaleString()}
+                      </strong>
+                    </span>
+                    <button
+                      type="button"
+                      disabled={totalConfigurationSpace <= 0}
+                      onClick={() =>
+                        setRunCap(Math.min(TESTING_LOOP_SAFETY_CAP, Math.max(1, totalConfigurationSpace)))
+                      }
+                      className="text-violet-300 hover:text-violet-200 hover:underline disabled:opacity-40 cursor-pointer"
+                    >
+                      Use Full Space
+                    </button>
+                  </div>
+
+                  {!spaceValidation.valid && spaceValidation.error && (
+                    <div className="rounded-lg bg-rose-950/55 border border-rose-500/40 px-2.5 py-2 text-[11px] text-rose-200 flex items-start gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+                      <span>{spaceValidation.error}</span>
+                    </div>
+                  )}
+
                   <div className="grid grid-cols-1 gap-2">
                     <div>
                       <label htmlFor="ws-alg" className="block text-[10px] text-slate-400 mb-0.5">
@@ -1553,7 +1828,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                         id="ws-alg"
                         value={optAlgorithm}
                         onChange={(e) => setOptAlgorithm(e.target.value as OptimizationAlgorithm)}
-                        className="w-full bg-[#05101D] border border-white/15 rounded-lg px-2 py-1.5 text-white text-[11px]"
+                        className="w-full bg-[#0A0717] border border-violet-400/20 rounded-lg px-2 py-1.5 text-white text-[11px]"
                       >
                         {OPTIMIZATION_ALGORITHM_OPTIONS.map((a) => (
                           <option key={a.value} value={a.value}>
@@ -1570,7 +1845,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                         id="ws-crit"
                         value={optCriterion}
                         onChange={(e) => setOptCriterion(e.target.value as OptimizationCriterion)}
-                        className="w-full bg-[#05101D] border border-white/15 rounded-lg px-2 py-1.5 text-white text-[11px]"
+                        className="w-full bg-[#0A0717] border border-violet-400/20 rounded-lg px-2 py-1.5 text-white text-[11px]"
                       >
                         {OPTIMIZATION_CRITERION_OPTIONS.map((c) => (
                           <option key={c.value} value={c.value}>
@@ -1584,20 +1859,24 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                   <div className="grid grid-cols-3 gap-2">
                     <div>
                       <label htmlFor="ws-budget" className="block text-[10px] text-slate-400 mb-0.5">
-                        Pass Budget
+                        Run Cap (max {TESTING_LOOP_SAFETY_CAP.toLocaleString()})
                       </label>
-                      <select
+                      <input
                         id="ws-budget"
-                        value={maxPasses}
-                        onChange={(e) => setMaxPasses(Number(e.target.value) || 500)}
-                        className="w-full bg-[#05101D] border border-white/15 rounded-lg px-2 py-1 text-white font-mono text-[11px]"
-                      >
-                        {PASS_BUDGET_PRESETS.map((n) => (
-                          <option key={n} value={n}>
-                            {n.toLocaleString()}
-                          </option>
-                        ))}
-                      </select>
+                        type="number"
+                        min={1}
+                        max={TESTING_LOOP_SAFETY_CAP}
+                        value={runCap}
+                        onChange={(e) =>
+                          setRunCap(
+                            Math.max(
+                              1,
+                              Math.min(TESTING_LOOP_SAFETY_CAP, Math.floor(Number(e.target.value) || 1))
+                            )
+                          )
+                        }
+                        className="w-full bg-[#0A0717] border border-violet-400/20 rounded-lg px-2 py-1 text-white font-mono text-[11px]"
+                      />
                     </div>
                     <div>
                       <label htmlFor="ws-min-p" className="block text-[10px] text-slate-400 mb-0.5">
@@ -1608,7 +1887,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                         type="number"
                         value={minNetProfit}
                         onChange={(e) => setMinNetProfit(Number(e.target.value) || 0)}
-                        className="w-full bg-[#05101D] border border-white/15 rounded-lg px-2 py-1 text-white font-mono text-[11px]"
+                        className="w-full bg-[#0A0717] border border-violet-400/20 rounded-lg px-2 py-1 text-white font-mono text-[11px]"
                       />
                     </div>
                     <div>
@@ -1621,15 +1900,15 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                         min={0}
                         value={minWinningTrades}
                         onChange={(e) => setMinWinningTrades(Math.max(0, Number(e.target.value) || 0))}
-                        className="w-full bg-[#05101D] border border-white/15 rounded-lg px-2 py-1 text-white font-mono text-[11px]"
+                        className="w-full bg-[#0A0717] border border-violet-400/20 rounded-lg px-2 py-1 text-white font-mono text-[11px]"
                       />
                     </div>
                   </div>
 
                   {/* Scale Mode & Axis Toggle */}
-                  <div className="flex items-center justify-between pt-1 border-t border-white/10">
+                  <div className="flex items-center justify-between pt-1 border-t border-violet-400/15">
                     <div className="flex items-center gap-1">
-                      {(['quick', 'standard', 'deep'] as GenericScaleMode[]).map((m) => (
+                      {(['standard', 'deep', 'exhaustive'] as GenericScaleMode[]).map((m) => (
                         <button
                           key={m}
                           type="button"
@@ -1639,7 +1918,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                           }}
                           className={`px-2 py-0.5 rounded text-[10px] font-semibold uppercase cursor-pointer ${
                             scaleMode === m
-                              ? 'bg-cyan-400 text-[#051220]'
+                              ? 'bg-violet-500 text-white'
                               : 'bg-white/5 text-slate-400 hover:text-white'
                           }`}
                         >
@@ -1652,7 +1931,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                       onClick={() =>
                         setGenericAxes((prev) => setAllTunableAxesEnabled(prev, !allTunableSelected))
                       }
-                      className="text-[10px] text-cyan-300 hover:underline inline-flex items-center gap-1 cursor-pointer"
+                      className="text-[10px] text-violet-300 hover:underline inline-flex items-center gap-1 cursor-pointer"
                     >
                       {allTunableSelected ? <XSquare className="w-3 h-3" /> : <CheckSquare className="w-3 h-3" />}
                       {allTunableSelected ? 'Clear all' : 'Enable all'}
@@ -1664,7 +1943,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                     {genericAxes.map((ax) => (
                       <div
                         key={ax.key}
-                        className="bg-[#05101D] border border-white/10 rounded-lg p-2 space-y-1.5"
+                        className="bg-[#0A0717] border border-violet-400/15 rounded-lg p-2 space-y-1.5"
                       >
                         <div className="flex items-center justify-between gap-2">
                           <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-white cursor-pointer truncate">
@@ -1679,7 +1958,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                                   )
                                 )
                               }
-                              className="accent-cyan-400"
+                              className="accent-violet-500"
                             />
                             <span className="truncate">{ax.label}</span>
                           </label>
@@ -1704,7 +1983,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                                     )
                                   )
                                 }
-                                className="w-full bg-black/40 border border-white/10 rounded px-1.5 py-1 text-slate-200"
+                                className="w-full bg-black/45 border border-white/10 rounded px-1.5 py-1 text-slate-200"
                               />
                             </div>
                             <div>
@@ -1718,12 +1997,12 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                                   setGenericAxes((prev) =>
                                     prev.map((item) =>
                                       item.key === ax.key
-                                        ? { ...item, step: Number(e.target.value) || 1 }
+                                        ? { ...item, step: Number(e.target.value) || 0 }
                                         : item
                                     )
                                   )
                                 }
-                                className="w-full bg-black/40 border border-white/10 rounded px-1.5 py-1 text-slate-200"
+                                className="w-full bg-black/45 border border-white/10 rounded px-1.5 py-1 text-slate-200"
                               />
                             </div>
                             <div>
@@ -1742,7 +2021,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                                     )
                                   )
                                 }
-                                className="w-full bg-black/40 border border-white/10 rounded px-1.5 py-1 text-slate-200"
+                                className="w-full bg-black/45 border border-white/10 rounded px-1.5 py-1 text-slate-200"
                               />
                             </div>
                           </div>
@@ -1761,28 +2040,38 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
           {/* SECTION B — MAIN CHART */}
           <section
             aria-label="Section B — Main Chart"
-            className="card-midnight rounded-2xl p-4 space-y-3 border border-cyan-400/20"
+            className="card-workspace-violet rounded-2xl p-4 space-y-3"
           >
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
-              <div className="flex items-center gap-2 min-w-0">
-                <TrendingUp className="w-4 h-4 text-cyan-400 shrink-0" />
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-violet-400/15 pb-3">
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <TrendingUp className="w-4 h-4 text-violet-400 shrink-0" />
                 <h2 className="text-sm font-bold text-white truncate">
-                  {draftSymbol} · {draftTimeframe} Main Chart
+                  {displayedResult ? displayedResult.config.symbol : draftSymbol} ·{' '}
+                  {displayedResult ? displayedResult.config.timeframe : draftTimeframe} Main Chart
                 </h2>
-                {selectedRun && (
-                  <span className="px-2 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-400/40 text-cyan-200 font-mono text-[10px]">
-                    Pass #{selectedRun.passNumber}
+                {selectedRun ? (
+                  <span className="px-2 py-0.5 rounded-full bg-violet-500/20 border border-violet-400/40 text-violet-200 font-mono text-[10px]">
+                    Pass #{selectedRun.passNumber} · {selectedRun.configFingerprint || activeResultFingerprint}
+                  </span>
+                ) : activeResultFingerprint ? (
+                  <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-400/35 text-emerald-200 font-mono text-[10px]">
+                    Manual Run · {activeResultFingerprint}
+                  </span>
+                ) : null}
+                {displayedResult && (
+                  <span className="px-2 py-0.5 rounded-full bg-white/[0.06] border border-white/10 font-mono text-[10px] text-slate-300">
+                    {displayedWindowLabel}
                   </span>
                 )}
               </div>
 
-              <div className="flex items-center gap-1 p-0.5 bg-[#061220] border border-white/10 rounded-full text-[11px]">
+              <div className="flex items-center gap-1 p-0.5 bg-[#0A0717] border border-violet-400/20 rounded-full text-[11px]">
                 <button
                   type="button"
                   onClick={() => setChartTab('performance')}
                   className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full font-semibold cursor-pointer ${
                     chartTab === 'performance'
-                      ? 'bg-cyan-400 text-[#051220]'
+                      ? 'bg-violet-500 text-white'
                       : 'text-slate-300 hover:text-white'
                   }`}
                 >
@@ -1794,7 +2083,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                   onClick={() => setChartTab('candlestick')}
                   className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full font-semibold cursor-pointer ${
                     chartTab === 'candlestick'
-                      ? 'bg-cyan-400 text-[#051220]'
+                      ? 'bg-violet-500 text-white'
                       : 'text-slate-300 hover:text-white'
                   }`}
                 >
@@ -1806,7 +2095,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                   onClick={() => setChartTab('equity')}
                   className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full font-semibold cursor-pointer ${
                     chartTab === 'equity'
-                      ? 'bg-cyan-400 text-[#051220]'
+                      ? 'bg-violet-500 text-white'
                       : 'text-slate-300 hover:text-white'
                   }`}
                 >
@@ -1817,23 +2106,35 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
             </div>
 
             {isStale && (
-              <div className="rounded-xl px-3.5 py-2 bg-amber-500/10 border border-amber-400/35 text-amber-200 text-xs flex items-center justify-between gap-2">
+              <div className="rounded-xl px-3.5 py-2 bg-amber-500/10 border border-amber-400/35 text-amber-200 text-xs flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
-                  <span>Configuration modified ({currentFingerprint}). Displayed chart is stale.</span>
+                  <span>
+                    Draft modified ({currentFingerprint}) — displayed chart shows {activeResultFingerprint}.
+                  </span>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => void handleRunManualBacktest()}
-                  className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-semibold cursor-pointer shrink-0"
-                >
-                  <RefreshCw className="w-3 h-3" />
-                  Recalculate
-                </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleResetDraftToDisplayed}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/15 text-slate-100 font-medium cursor-pointer"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    Reset Draft
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleRunManualBacktest()}
+                    className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-semibold cursor-pointer"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    Recalculate
+                  </button>
+                </div>
               </div>
             )}
 
-            {/* Quick Date Window & Sample Split Bar */}
+            {/* Quick Date Window & Synchronized Full / IS / OOS Bar */}
             <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
               <div className="flex items-center gap-1">
                 {CHART_RANGE_PRESETS.map((r) => (
@@ -1841,32 +2142,43 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                     key={r.label}
                     type="button"
                     onClick={() => applyQuickDateRange(r.days)}
-                    className="px-2 py-0.5 rounded bg-white/[0.04] hover:bg-white/10 border border-white/10 font-mono text-slate-300 cursor-pointer"
+                    className="px-2 py-0.5 rounded bg-white/[0.04] hover:bg-violet-500/20 border border-violet-400/20 font-mono text-slate-300 cursor-pointer"
                   >
                     {r.label}
                   </button>
                 ))}
               </div>
 
-              {outOfSampleResult && (
-                <div className="flex items-center gap-1 p-0.5 bg-[#061220] border border-white/10 rounded-full text-[10px]">
+              {inSampleResult && outOfSampleResult && (
+                <div className="flex items-center gap-1 p-0.5 bg-[#0A0717] border border-violet-400/20 rounded-full text-[10px]">
+                  <button
+                    type="button"
+                    onClick={() => setSampleFocus('full')}
+                    className={`px-2.5 py-0.5 rounded-full font-semibold cursor-pointer ${
+                      sampleFocus === 'full'
+                        ? 'bg-violet-500 text-white'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    Full Window
+                  </button>
                   <button
                     type="button"
                     onClick={() => setSampleFocus('in_sample')}
                     className={`px-2.5 py-0.5 rounded-full font-semibold cursor-pointer ${
                       sampleFocus === 'in_sample'
-                        ? 'bg-cyan-400/20 text-cyan-200'
+                        ? 'bg-violet-500 text-white'
                         : 'text-slate-400 hover:text-white'
                     }`}
                   >
-                    Full + IS ({sampleSplitPct}%)
+                    In-Sample ({sampleSplitPct}%)
                   </button>
                   <button
                     type="button"
                     onClick={() => setSampleFocus('out_of_sample')}
                     className={`px-2.5 py-0.5 rounded-full font-semibold cursor-pointer ${
                       sampleFocus === 'out_of_sample'
-                        ? 'bg-emerald-400/20 text-emerald-200'
+                        ? 'bg-emerald-500 text-slate-950'
                         : 'text-slate-400 hover:text-white'
                     }`}
                   >
@@ -1879,7 +2191,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
             {displayedResult ? (
               chartTab === 'performance' ? (
                 <div className="space-y-3">
-                  <div className="bg-[#05101D] border border-white/10 rounded-xl p-2 overflow-hidden">
+                  <div className="bg-[#0A0717] border border-violet-400/20 rounded-xl p-2 overflow-hidden">
                     <D3EquityChart
                       points={displayedResult.equityCurve}
                       trades={displayedResult.trades}
@@ -1890,9 +2202,9 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                     />
                   </div>
 
-                  {/* 5-KPI Performance Strip (Matches Screenshot 2) */}
+                  {/* 5-KPI Performance Strip (100% synced to displayedResult slice) */}
                   <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs font-mono tabular-nums">
-                    <div className="bg-[#071525] border border-white/10 rounded-xl p-2.5">
+                    <div className="bg-[#100C22] border border-violet-400/20 rounded-xl p-2.5">
                       <div className="text-[10px] text-slate-400 uppercase">Net Profit</div>
                       <div
                         className={`text-sm font-bold mt-0.5 ${
@@ -1903,19 +2215,19 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                         {Math.abs(displayedResult.analytics.netProfit).toFixed(2)}
                       </div>
                     </div>
-                    <div className="bg-[#071525] border border-white/10 rounded-xl p-2.5">
+                    <div className="bg-[#100C22] border border-violet-400/20 rounded-xl p-2.5">
                       <div className="text-[10px] text-slate-400 uppercase">Trades</div>
                       <div className="text-sm font-bold text-white mt-0.5">
                         {displayedResult.analytics.totalTrades}
                       </div>
                     </div>
-                    <div className="bg-[#071525] border border-white/10 rounded-xl p-2.5">
+                    <div className="bg-[#100C22] border border-violet-400/20 rounded-xl p-2.5">
                       <div className="text-[10px] text-slate-400 uppercase">Win Rate</div>
-                      <div className="text-sm font-bold text-cyan-300 mt-0.5">
+                      <div className="text-sm font-bold text-violet-300 mt-0.5">
                         {displayedResult.analytics.winRate.toFixed(2)}%
                       </div>
                     </div>
-                    <div className="bg-[#071525] border border-white/10 rounded-xl p-2.5">
+                    <div className="bg-[#100C22] border border-violet-400/20 rounded-xl p-2.5">
                       <div className="text-[10px] text-slate-400 uppercase">Max Drawdown</div>
                       <div className="text-sm font-bold text-rose-400 mt-0.5 whitespace-nowrap">
                         -${displayedResult.analytics.maxDrawdown.toFixed(0)}{' '}
@@ -1924,13 +2236,68 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                         </span>
                       </div>
                     </div>
-                    <div className="bg-[#071525] border border-white/10 rounded-xl p-2.5">
+                    <div className="bg-[#100C22] border border-violet-400/20 rounded-xl p-2.5">
                       <div className="text-[10px] text-slate-400 uppercase">Profit Factor</div>
                       <div className="text-sm font-bold text-white mt-0.5">
                         {displayedResult.analytics.profitFactor.toFixed(2)}
                       </div>
                     </div>
                   </div>
+
+                  {/* Manual Mode Delta Comparison Strip */}
+                  {manualComparisonDelta && (
+                    <div className="bg-[#150F2B] border border-violet-400/35 rounded-xl px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums">
+                      <div className="flex flex-wrap items-center gap-3">
+                        <span className="text-violet-200 font-semibold font-sans">
+                          Manual Delta vs {manualComparisonDelta.prevFingerprint}:
+                        </span>
+                        <span
+                          className={
+                            manualComparisonDelta.netProfitDelta >= 0
+                              ? 'text-emerald-300'
+                              : 'text-rose-400'
+                          }
+                        >
+                          Net {manualComparisonDelta.netProfitDelta >= 0 ? '+' : '-'}$
+                          {Math.abs(manualComparisonDelta.netProfitDelta).toFixed(2)}
+                        </span>
+                        <span className="text-slate-300">
+                          PF {manualComparisonDelta.profitFactorDelta >= 0 ? '+' : ''}
+                          {manualComparisonDelta.profitFactorDelta.toFixed(2)}
+                        </span>
+                        <span className="text-slate-300">
+                          Win {manualComparisonDelta.winRateDelta >= 0 ? '+' : ''}
+                          {manualComparisonDelta.winRateDelta.toFixed(1)}%
+                        </span>
+                        <span
+                          className={
+                            manualComparisonDelta.maxDrawdownPctDelta <= 0
+                              ? 'text-emerald-300'
+                              : 'text-rose-400'
+                          }
+                        >
+                          DD {manualComparisonDelta.maxDrawdownPctDelta >= 0 ? '+' : ''}
+                          {manualComparisonDelta.maxDrawdownPctDelta.toFixed(2)}%
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 font-sans">
+                        <button
+                          type="button"
+                          onClick={handleRestorePreviousManual}
+                          className="px-2 py-0.5 rounded bg-violet-500/25 border border-violet-400/40 text-violet-100 hover:bg-violet-500/35 text-[10px] font-semibold cursor-pointer"
+                        >
+                          Restore Previous
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPreviousManualResult(null)}
+                          className="px-2 py-0.5 rounded bg-white/5 text-slate-300 hover:text-white text-[10px] cursor-pointer"
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                   {/* Net Daily P&L & Weekday Performance Charts */}
                   <DailyWeekdayCharts
@@ -1939,7 +2306,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                   />
                 </div>
               ) : chartTab === 'candlestick' ? (
-                <div className="h-[420px] bg-[#0B0F17] border border-white/10 rounded-xl overflow-hidden flex flex-col">
+                <div className="h-[420px] bg-[#0B0917] border border-violet-400/20 rounded-xl overflow-hidden flex flex-col">
                   <CandlestickChart
                     bars={displayedResult.bars}
                     indicators={displayedResult.indicators}
@@ -1947,7 +2314,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                     selectedTradeId={selectedTradeId}
                     replayIndex={null}
                     focusBarIndex={focusBarIndex}
-                    symbol={draftSymbol}
+                    symbol={displayedResult.config.symbol}
                     pipSize={activeDataset.pipSize}
                     onSelectTrade={(tr) => {
                       setSelectedTradeId(tr.id);
@@ -1956,7 +2323,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                   />
                 </div>
               ) : (
-                <div className="bg-[#0B0F17] border border-white/10 rounded-xl p-2 overflow-hidden">
+                <div className="bg-[#0B0917] border border-violet-400/20 rounded-xl p-2 overflow-hidden">
                   <EquityChart
                     points={displayedResult.equityCurve}
                     initialCapital={displayedResult.config.initialCapital}
@@ -1965,62 +2332,67 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                 </div>
               )
             ) : (
-              <div className="h-80 bg-[#05101D] border border-white/10 rounded-xl flex flex-col items-center justify-center p-6 text-center space-y-3">
-                <div className="w-12 h-12 rounded-2xl bg-white/5 border border-white/10 flex items-center justify-center text-cyan-300">
+              <div className="h-80 bg-[#0A0717] border border-violet-400/20 rounded-xl flex flex-col items-center justify-center p-6 text-center space-y-3">
+                <div className="w-12 h-12 rounded-2xl bg-violet-500/15 border border-violet-400/30 flex items-center justify-center text-violet-300">
                   <TrendingUp className="w-6 h-6" />
                 </div>
                 <div className="space-y-1 max-w-md">
-                  <h3 className="text-sm font-bold text-white">Ready to Execute {strategy.name}</h3>
+                  <h3 className="text-sm font-bold text-white">Ready to Test {strategy.name}</h3>
                   <p className="text-xs text-slate-400">
-                    Run a manual backtest or launch the automated optimisation loop to inspect Equity, Daily P&amp;L, Weekday Performance, and Candlestick Trade Entries on {draftSymbol}.
+                    Run a manual configuration or launch the Testing Loop to inspect Equity, Daily P&amp;L, Weekday Performance, and Candlestick Trade Entries on {draftSymbol}.
                   </p>
                 </div>
                 <div className="flex flex-wrap justify-center gap-2">
                   <button
                     type="button"
                     onClick={() => void handleRunManualBacktest()}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold bg-white/10 hover:bg-white/15 border border-white/20 text-white cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold bg-white/10 hover:bg-white/15 border border-violet-400/30 text-white cursor-pointer"
                   >
-                    <Play className="w-3.5 h-3.5 fill-current text-cyan-300" />
-                    Run Single Backtest
+                    <Play className="w-3.5 h-3.5 fill-current text-violet-300" />
+                    Run Manual Test
                   </button>
                   <button
                     type="button"
-                    onClick={() => void handleStartAutomatedLoop()}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold bg-gradient-to-r from-teal-400 to-cyan-400 text-[#051220] cursor-pointer"
+                    onClick={() => void handleStartTestingLoop({ resume: canResume })}
+                    disabled={!spaceValidation.valid}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold bg-gradient-to-r from-violet-500 to-purple-500 text-white cursor-pointer disabled:opacity-40"
                   >
                     <Sparkles className="w-3.5 h-3.5" />
-                    Start Automated Loop
+                    Start Testing Loop
                   </button>
                 </div>
               </div>
             )}
           </section>
 
-          {/* SECTION D — BACKTEST RESULTS & OPTIMISATION PASSES */}
+          {/* SECTION D — BACKTEST RESULTS & TESTING LOOP PASSES */}
           <section
             aria-label="Section D — Backtest Results"
-            className="card-midnight rounded-2xl p-4 space-y-3 border border-cyan-400/20"
+            className="card-workspace-violet rounded-2xl p-4 space-y-3"
           >
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
-              <div className="flex items-center gap-1 p-0.5 bg-[#061220] border border-white/10 rounded-full text-[11px]">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-violet-400/15 pb-3">
+              <div className="flex items-center gap-1 p-0.5 bg-[#0A0717] border border-violet-400/20 rounded-full text-[11px]">
                 <button
                   type="button"
                   onClick={() => setResultsTab('passes')}
                   className={`px-3 py-1 rounded-full font-semibold cursor-pointer ${
                     resultsTab === 'passes'
-                      ? 'bg-cyan-400 text-[#051220]'
+                      ? 'bg-violet-500 text-white'
                       : 'text-slate-300 hover:text-white'
                   }`}
                 >
-                  Strategies ({visibleRuns.length})
+                  Strategies ({visibleRuns.length}
+                  {optimisationSummary && optimisationSummary.totalExecuted !== visibleRuns.length
+                    ? ` / ${optimisationSummary.totalExecuted}`
+                    : ''}
+                  )
                 </button>
                 <button
                   type="button"
                   onClick={() => setResultsTab('trades')}
                   className={`px-3 py-1 rounded-full font-semibold cursor-pointer ${
                     resultsTab === 'trades'
-                      ? 'bg-cyan-400 text-[#051220]'
+                      ? 'bg-violet-500 text-white'
                       : 'text-slate-300 hover:text-white'
                   }`}
                 >
@@ -2031,7 +2403,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                   onClick={() => setResultsTab('monte_carlo')}
                   className={`px-3 py-1 rounded-full font-semibold cursor-pointer ${
                     resultsTab === 'monte_carlo'
-                      ? 'bg-cyan-400 text-[#051220]'
+                      ? 'bg-violet-500 text-white'
                       : 'text-slate-300 hover:text-white'
                   }`}
                 >
@@ -2060,7 +2432,9 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                       }
                       className="px-2.5 py-1 rounded-full bg-white/5 border border-white/10 text-slate-300 hover:text-white cursor-pointer"
                     >
-                      {resultsViewMode === 'top10' ? 'Top 10' : 'All (200)'}
+                      {resultsViewMode === 'top10'
+                        ? 'Top 10'
+                        : `All (${Math.min(200, optimisationSummary.runs.length)})`}
                     </button>
                     <button
                       type="button"
@@ -2083,7 +2457,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                           'text/csv'
                         );
                       }}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-white/10 hover:bg-white/15 text-cyan-200 border border-white/15 cursor-pointer"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-white/10 hover:bg-white/15 text-violet-200 border border-violet-400/25 cursor-pointer"
                     >
                       <Download className="w-3 h-3" />
                       CSV
@@ -2112,7 +2486,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                 <div className="overflow-x-auto max-h-80">
                   <table className="w-full text-left text-[11px] font-mono tabular-nums">
                     <thead>
-                      <tr className="border-b border-white/10 text-slate-400 bg-black/25">
+                      <tr className="border-b border-violet-400/15 text-slate-400 bg-black/30">
                         <th className="py-2 px-1.5">Attempt</th>
                         <th className="py-2 px-1.5">Equity</th>
                         <th className="py-2 px-1.5 text-right">Score</th>
@@ -2139,8 +2513,8 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                         return (
                           <tr
                             key={run.id}
-                            className={`transition-colors hover:bg-white/[0.04] ${
-                              isSelected ? 'bg-cyan-500/15' : ''
+                            className={`transition-colors hover:bg-violet-500/10 ${
+                              isSelected ? 'bg-violet-500/20' : ''
                             }`}
                           >
                             <td className="py-2 px-1.5">
@@ -2149,7 +2523,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                                 onClick={() => void handleSelectCandidateRun(run)}
                                 className="text-left cursor-pointer group"
                               >
-                                <div className="font-bold text-white group-hover:text-cyan-300 whitespace-nowrap">
+                                <div className="font-bold text-white group-hover:text-violet-300 whitespace-nowrap">
                                   #{run.passNumber} {run.isOverfitWarning ? '⚠' : ''}
                                 </div>
                                 {paramSummary && (
@@ -2204,7 +2578,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                                 <button
                                   type="button"
                                   onClick={() => void handleSelectCandidateRun(run, 'candlestick')}
-                                  className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-cyan-200 text-[10px] cursor-pointer"
+                                  className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-violet-200 text-[10px] cursor-pointer"
                                   title="Inspect candidate trades & equity"
                                 >
                                   Chart
@@ -2241,7 +2615,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                                       simulationMode: modellingToSimulationMode(draftModelling),
                                     });
                                   }}
-                                  className="px-1.5 py-0.5 rounded bg-cyan-400 text-[#051220] font-semibold hover:bg-cyan-300 text-[10px] inline-flex items-center gap-0.5 cursor-pointer"
+                                  className="px-1.5 py-0.5 rounded bg-violet-500 text-white font-semibold hover:bg-violet-400 text-[10px] inline-flex items-center gap-0.5 cursor-pointer"
                                   title="Apply to Backtest Workspace"
                                 >
                                   {appliedWorkspaceRunId === run.id ? 'Applied' : 'Use'}
@@ -2257,7 +2631,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                 </div>
               ) : (
                 <div className="p-6 text-center text-xs text-slate-400">
-                  No optimisation passes recorded yet. Click <strong>Run Loop Passes</strong> above to evaluate parameter combinations.
+                  No loop passes recorded yet. Click <strong>Run Testing Loop</strong> above to evaluate parameter configurations.
                 </div>
               )
             ) : resultsTab === 'trades' ? (
@@ -2265,7 +2639,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                 <div className="overflow-x-auto max-h-80">
                   <table className="w-full text-left text-[11px] font-mono tabular-nums">
                     <thead>
-                      <tr className="border-b border-white/10 text-slate-400 bg-black/25">
+                      <tr className="border-b border-violet-400/15 text-slate-400 bg-black/30">
                         <th className="py-2 px-2.5">#</th>
                         <th className="py-2 px-2">Side</th>
                         <th className="py-2 px-2">Entry UTC</th>
@@ -2279,8 +2653,8 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                       {displayedResult.trades.slice(0, 200).map((t, i) => (
                         <tr
                           key={t.id}
-                          className={`hover:bg-white/[0.04] ${
-                            selectedTradeId === t.id ? 'bg-cyan-500/15' : ''
+                          className={`hover:bg-violet-500/10 ${
+                            selectedTradeId === t.id ? 'bg-violet-500/20' : ''
                           }`}
                         >
                           <td className="py-1.5 px-2.5 text-slate-400">
@@ -2291,7 +2665,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                                 setFocusBarIndex(t.entryBarIndex);
                                 setChartTab('candlestick');
                               }}
-                              className="text-cyan-300 hover:underline cursor-pointer"
+                              className="text-violet-300 hover:underline cursor-pointer"
                             >
                               #{i + 1}
                             </button>
@@ -2327,7 +2701,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                 </div>
               ) : (
                 <div className="p-6 text-center text-xs text-slate-400">
-                  No executed trades to inspect. Run a backtest or select an optimisation pass first.
+                  No executed trades to inspect. Run a manual backtest or select a loop pass first.
                 </div>
               )
             ) : displayedResult && displayedResult.trades.length >= 2 ? (
@@ -2337,7 +2711,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                   initialCapital={displayedResult.config.initialCapital}
                   tradeRegimes={mcTradeRegimes}
                   neighboringRunProfits={neighboringRunProfits}
-                  title={`Monte Carlo Robustness — ${draftSymbol} ${selectedRun ? `(Pass #${selectedRun.passNumber})` : ''}`}
+                  title={`Monte Carlo Robustness — ${displayedResult.config.symbol} ${selectedRun ? `(Pass #${selectedRun.passNumber})` : `(${displayedWindowLabel})`}`}
                 />
               </div>
             ) : (
@@ -2351,20 +2725,20 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
         {/* RIGHT COLUMN: SECTION C — SYMBOLS WATCHLIST */}
         <section
           aria-label="Section C — Symbols Watchlist"
-          className="card-midnight rounded-2xl p-4 space-y-3 border border-cyan-400/20 min-w-0"
+          className="card-workspace-violet rounded-2xl p-4 space-y-3 min-w-0"
         >
-          <div className="flex items-center justify-between border-b border-white/10 pb-3">
+          <div className="flex items-center justify-between border-b border-violet-400/15 pb-3">
             <div className="flex items-center gap-1.5">
-              <Database className="w-4 h-4 text-cyan-400" />
+              <Database className="w-4 h-4 text-violet-400" />
               <h2 className="text-xs font-bold text-white uppercase tracking-wider">
                 Watchlist
               </h2>
             </div>
-            <span className="font-mono text-[11px] text-cyan-300">{datasets.length} Feeds</span>
+            <span className="font-mono text-[11px] text-violet-300">{datasets.length} Feeds</span>
           </div>
 
           {/* Search Input */}
-          <div className="flex items-center gap-2 bg-[#061220] border border-white/15 rounded-xl px-2.5 py-1.5">
+          <div className="flex items-center gap-2 bg-[#0A0717] border border-violet-400/20 rounded-xl px-2.5 py-1.5">
             <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
             <input
               type="search"
@@ -2392,7 +2766,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                 onClick={() => setWatchlistFilter(tab.id)}
                 className={`px-2.5 py-1 rounded-full font-semibold cursor-pointer border ${
                   watchlistFilter === tab.id
-                    ? 'bg-cyan-400/20 border-cyan-400/50 text-cyan-200'
+                    ? 'bg-violet-500/25 border-violet-400/55 text-violet-100'
                     : 'bg-white/[0.03] border-white/10 text-slate-400 hover:text-white'
                 }`}
               >
@@ -2416,7 +2790,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                   {group.items.map((ds) => {
                     const isSelected = ds.symbol === draftSymbol;
                     const spark = buildWatchlistSparkline(ds, customTicksMap[ds.symbol]);
-                    const isPositive = spark.changePct >= 0;
+                    const isPositive = (spark.changePct ?? 0) >= 0;
                     const decimals = ds.pipSize < 0.001 ? 4 : ds.pipSize < 0.05 ? 2 : 1;
                     return (
                       <button
@@ -2432,8 +2806,8 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                         }}
                         className={`w-full text-left p-2.5 rounded-xl border transition-all cursor-pointer grid grid-cols-12 items-center gap-2 ${
                           isSelected
-                            ? 'bg-cyan-500/15 border-cyan-400/60 shadow-[0_0_12px_rgba(20,226,216,0.14)]'
-                            : 'bg-white/[0.02] border-white/10 hover:bg-white/[0.05] hover:border-white/20'
+                            ? 'bg-violet-500/18 border-violet-400/65 shadow-[0_0_14px_rgba(168,85,247,0.22)]'
+                            : 'bg-white/[0.02] border-white/10 hover:bg-white/[0.05] hover:border-violet-400/30'
                         }`}
                       >
                         <div className="col-span-5 min-w-0">
@@ -2463,17 +2837,26 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                         </div>
 
                         <div className="col-span-4 text-right font-mono tabular-nums">
-                          <div className="text-[11px] font-semibold text-white">
-                            {spark.lastPrice.toFixed(decimals)}
-                          </div>
-                          <div
-                            className={`text-[10px] ${
-                              isPositive ? 'text-emerald-300' : 'text-rose-400'
-                            }`}
-                          >
-                            {isPositive ? '+' : ''}
-                            {spark.changePct.toFixed(2)}%
-                          </div>
+                          {spark.lastPrice !== null && spark.changePct !== null ? (
+                            <>
+                              <div className="text-[11px] font-semibold text-white">
+                                {spark.lastPrice.toFixed(decimals)}
+                              </div>
+                              <div
+                                className={`text-[10px] ${
+                                  isPositive ? 'text-emerald-300' : 'text-rose-400'
+                                }`}
+                              >
+                                {isPositive ? '+' : ''}
+                                {spark.changePct.toFixed(2)}%
+                              </div>
+                            </>
+                          ) : (
+                            <>
+                              <div className="text-[11px] font-semibold text-slate-400">--</div>
+                              <div className="text-[9px] text-amber-300/90">{spark.statusLabel}</div>
+                            </>
+                          )}
                         </div>
                       </button>
                     );

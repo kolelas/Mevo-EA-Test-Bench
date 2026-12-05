@@ -144,6 +144,13 @@ export function exportOptimisationCsv(
   const fingerprint =
     summary.datasetFingerprint ?? fallbackContext?.datasetFingerprint ?? '';
 
+  const testRunId = summary.testRunId ?? '';
+  const loopStatus = summary.loopStatus ?? '';
+  const appVersion = summary.appVersion ?? '';
+  const datasetId =
+    summary.datasetId ?? (symbol && provider ? `${symbol.toUpperCase()}::${provider}` : '');
+  const datasetVersion = summary.datasetVersion ?? fingerprint;
+
   const headers = [
     'rank',
     'pass_number',
@@ -157,6 +164,14 @@ export function exportOptimisationCsv(
     'max_dd_usd',
     'max_dd_pct',
     'net_profit_usd',
+    'config_id',
+    'config_fingerprint',
+    'test_run_id',
+    'loop_status',
+    'run_status',
+    'app_version',
+    'dataset_id',
+    'dataset_version',
     'strategy',
     'symbol',
     'timeframe',
@@ -187,6 +202,14 @@ export function exportOptimisationCsv(
       Number.isFinite(r.maxDrawdown) ? r.maxDrawdown.toFixed(2) : '0.00',
       Number.isFinite(r.maxDrawdownPct) ? r.maxDrawdownPct.toFixed(2) : '0.00',
       Number.isFinite(r.netProfit) ? r.netProfit.toFixed(2) : '0.00',
+      r.configId ?? r.configFingerprint ?? '',
+      r.configFingerprint ?? '',
+      r.testRunId ?? testRunId,
+      loopStatus,
+      r.status ?? 'completed',
+      r.appVersion ?? appVersion,
+      r.datasetId ?? datasetId,
+      r.datasetVersion ?? datasetVersion,
       strategyName,
       symbol,
       timeframe,
@@ -198,7 +221,7 @@ export function exportOptimisationCsv(
       provenanceType,
       isSynthetic ? 'true' : 'false',
       fingerprint,
-      summary.createdAt ?? '',
+      r.executedAtUtc ?? summary.createdAt ?? '',
     ]
       .map((cell, colIdx) => {
         const isNumeric =
@@ -217,9 +240,13 @@ export function exportOptimisationJson(
   runs?: OptimisationRun[]
 ): string {
   const payload = {
-    schemaVersion: '1.0',
+    schemaVersion: '1.1',
     exportedAtUtc: new Date().toISOString(),
     traceability: {
+      testRunId: summary.testRunId ?? null,
+      loopStatus: summary.loopStatus ?? null,
+      terminationReason: summary.terminationReason ?? null,
+      appVersion: summary.appVersion ?? null,
       strategyId: summary.strategyId ?? null,
       strategyName: summary.strategyName ?? null,
       symbol: summary.symbol ?? null,
@@ -228,6 +255,8 @@ export function exportOptimisationJson(
       dateTo: summary.dateTo ?? null,
       initialCapital: summary.initialCapital ?? null,
       modellingMode: summary.modellingMode ?? null,
+      datasetId: summary.datasetId ?? null,
+      datasetVersion: summary.datasetVersion ?? null,
       provider: summary.provider ?? null,
       provenanceType: summary.provenanceType ?? null,
       quoteProvenance: summary.quoteProvenance ?? null,
@@ -237,6 +266,8 @@ export function exportOptimisationJson(
     },
     algorithm: summary.algorithm,
     criterion: summary.criterion,
+    totalConfigurationSpace: summary.totalConfigurationSpace ?? summary.totalPlanned,
+    remainingCombinations: summary.remainingCombinations ?? 0,
     totalPlanned: summary.totalPlanned,
     totalExecuted: summary.totalExecuted,
     profitableCount: summary.profitableCount,

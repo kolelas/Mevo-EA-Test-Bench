@@ -31,7 +31,7 @@ interface DashboardViewProps {
   activeResult: BacktestResult | null;
   optimisationSummary: OptimisationSearchSummary | null;
   onOpenSection: (section: AppSection) => void;
-  onRunMultiThousandTests: () => void;
+  onOpenTestingLoop: () => void;
   onSelectResult: (result: BacktestResult) => void;
   onDeleteResult: (id: string) => void;
   onImportStrategyFile: (fileName: string, code: string) => void;
@@ -65,7 +65,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   activeResult,
   optimisationSummary,
   onOpenSection,
-  onRunMultiThousandTests,
+  onOpenTestingLoop,
   onSelectResult,
   onDeleteResult,
   onImportStrategyFile,
@@ -399,11 +399,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </button>
           <button
             type="button"
-            onClick={onRunMultiThousandTests}
+            onClick={onOpenTestingLoop}
             className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-[#051220] bg-gradient-to-r from-teal-300 to-cyan-400 hover:from-teal-200 hover:to-cyan-300 rounded-full transition-all whitespace-nowrap cursor-pointer shadow-[0_4px_16px_rgba(20,226,216,0.25)]"
           >
             <SlidersHorizontal className="w-3.5 h-3.5" />
-            <span>Run 2,000+ Grid &amp; EA Tests</span>
+            <span>Open Testing Loop</span>
           </button>
           <button
             type="button"
@@ -565,14 +565,30 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <div className="space-y-2.5 text-xs">
               {[
                 {
-                  label: 'Combinations Tested',
+                  label: 'Configurations Tested',
                   val: optimisationSummary
-                    ? `${optimisationSummary.totalExecuted.toLocaleString()} / 2,000+`
-                    : `${recentResults.length} / 2,000+`,
+                    ? `${optimisationSummary.totalExecuted.toLocaleString()} / ${(
+                        optimisationSummary.totalConfigurationSpace ||
+                        optimisationSummary.totalPlanned ||
+                        optimisationSummary.totalExecuted
+                      ).toLocaleString()}`
+                    : `${recentResults.length} run${recentResults.length === 1 ? '' : 's'}`,
                   pct: optimisationSummary
-                    ? Math.min(100, Math.round((optimisationSummary.totalExecuted / 2000) * 100))
+                    ? Math.min(
+                        100,
+                        Math.round(
+                          (optimisationSummary.totalExecuted /
+                            Math.max(
+                              1,
+                              optimisationSummary.totalConfigurationSpace ||
+                                optimisationSummary.totalPlanned ||
+                                1
+                            )) *
+                            100
+                        )
+                      )
                     : recentResults.length > 0
-                      ? 12
+                      ? 18
                       : 0,
                 },
                 {
@@ -1121,7 +1137,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           {recentResults.length === 0 ? (
             <div className="p-8 text-center space-y-3">
               <p className="text-sm text-slate-400">
-                Prior test history cleared for {activeStrategy.name}. Launch a single test or 1,000s of generic combinations using strictly this EA&apos;s inputs.
+                No persisted test runs recorded yet for {activeStrategy.name}. Launch a manual backtest or open the Testing Loop using strictly this EA&apos;s inputs.
               </p>
               <div className="flex flex-wrap items-center justify-center gap-2">
                 <button
@@ -1134,11 +1150,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={onRunMultiThousandTests}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-sky-600 hover:bg-sky-500 rounded-full cursor-pointer"
+                  onClick={onOpenTestingLoop}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-violet-600 hover:bg-violet-500 rounded-full cursor-pointer"
                 >
                   <SlidersHorizontal className="w-3.5 h-3.5" />
-                  <span>Run 2,000+ Tests</span>
+                  <span>Open Testing Loop</span>
                 </button>
               </div>
             </div>

@@ -487,9 +487,18 @@ export function compactBacktestForCloud(result: BacktestResult): BacktestResult 
 export function compactOptimisationForCloud(
   summary: OptimisationSearchSummary
 ): OptimisationSearchSummary {
+  const compactedCheckpoint = summary.checkpoint
+    ? {
+        ...summary.checkpoint,
+        testedFingerprints: (summary.checkpoint.testedFingerprints || []).slice(-4000),
+        populationGenomes: (summary.checkpoint.populationGenomes || []).slice(0, 72),
+      }
+    : undefined;
+
   return stripUndefinedForFirestore({
     ...summary,
     runs: (summary.runs || []).slice(0, 100),
     top10ByProfitToDrawdown: (summary.top10ByProfitToDrawdown || []).slice(0, 10),
+    ...(compactedCheckpoint ? { checkpoint: compactedCheckpoint } : {}),
   });
 }
