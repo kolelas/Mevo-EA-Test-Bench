@@ -51,15 +51,15 @@ These capabilities are verified by deterministic TypeScript unit/integration tes
 
 ## C. MAJOR UPGRADE — INTERACTIVE BACKTESTING LOOP & OPTIMISATION WORKSPACE (`src/components/InteractiveWorkspaceView.tsx`)
 
-1. **Section A — AI Assistant:** Real-time loop state telemetry (running, paused, completed, cancelled, failed, exhausted), pass progress counting, config fingerprint traceability (`configFingerprint`), dataset provenance badges, and stale result detection.
-2. **Section B — Main Chart:** Interactive switchable view between high-performance D3/Canvas Equity Curves (with drawdown sub-pane) and Candlestick Price + Trade annotation charts, supporting zooming, panning, and active run sync.
-3. **Section C — Symbols / Dataset Watchlist:** Compact instrument watchlist with resolution, date bounds, data quality scores, and provenance tiers (shared archives, cloud persisted, synthetic presets).
-4. **Section D — Backtest Results & Optimisation Passes:** Comprehensive results table with ranking by profit-to-drawdown ratio, trade metrics, detail view, apply parameter action, and CSV export.
-5. **Manual Mode & Automated Test-Harness Loop:** Functional configuration controls with automatic stale detection, AbortController-driven async loop cancellation/pause/resume, deterministic parameter space search, and full configuration traceability (`runId`, `configFingerprint`, dataset ID).
+1. **Section A — AI Assistant:** `Plan` and `Loop` tabs with live loop telemetry (`Idle`, `Running`, `Paused`, `Done`, `Cancelled`, `Failed`, `Exhausted`), pass progress tracking, circular quality score ring (`0–100`) with In-Sample vs Out-Of-Sample split sparkline & metric comparison, `Open report` / `Add to chart` actions, `/api/gemini/generate-combinations` AI Axis Plan integration, plus full `Manual Config` (all strategy parameters editable) and `Automated Loop` (algorithm, criterion, pass budget, scale mode, and tunable parameter axis ranges) planning controls.
+2. **Section B — Main Chart:** Unified interactive view switching cleanly between **Performance** (`D3EquityChart`, 5-KPI summary strip, `Net Daily P&L (USD)` vertical bar chart, `Weekday Performance (USD)` horizontal bar chart), **Candlestick & Trades** (`CandlestickChart` with trade markers and focus selection), and **Equity & Drawdown** (`EquityChart`), plus quick date-window presets (`7D`–`1Y`), IS/OOS toggle, and config-fingerprint stale detection with one-click `Recalculate`.
+3. **Section C — Symbols Watchlist:** Searchable, filterable (`All`, `Archives`, `Cloud`, `Synth`) watchlist grouped by asset class (`Indices`, `Forex`, `Crypto`, `Commodities`) with live SVG sparklines, last prices, percentage changes, provenance badges, and one-click symbol switching.
+4. **Section D — Backtest Results & Optimisation Passes:** Tabbed **Strategies / Passes** table (genuine mini SVG equity sparklines, IS/OOS-aligned quality scores, Profit Factor, Win %, DD %, Trades, `.set` / CSV / JSON exports, and `Apply to Workspace`), interactive **Trades Log** (click any trade to focus chart), and integrated **Monte Carlo** robustness panel (`MonteCarloPanel`).
 
 ## D. AUTOMATED VERIFICATION SUMMARY (VERIFIED THIS SESSION)
 
 - `npm run lint` (`tsc --noEmit`) — **0 errors**
-- `npm test` — **90/90 unit, behavioral workflow, SHA-256 fingerprint, IndexedDB, rules-text, and HTTP integration tests passed**
-- `npm run build` — **Successful Vite production build** with all bundled chunks below 500 kB (entry 173.69 kB).
+- `npm test` — **95/95 unit, workspace helper, behavioral workflow, SHA-256 fingerprint, IndexedDB, rules-text, and HTTP integration tests passed**
+- `npm run build` — **Successful Vite production build** with all bundled chunks below 500 kB
+- Playwright headless Chromium verification (`playwright-cli`, 1440×900) — **0 console errors/warnings**; verified `AuthGate` initial load and `InteractiveWorkspaceView` 500-pass automated loop, IS/OOS scoring, `Manual Config` stale detection & recalculation, `Watchlist` symbol switching, `Trades Log`, `Candlestick`, and `Performance` charts.
 
