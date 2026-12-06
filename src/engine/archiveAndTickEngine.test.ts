@@ -3,12 +3,14 @@ import assert from 'node:assert/strict';
 import { compress as lzmaCompress } from 'lzma1';
 import { strToU8, zipSync } from 'fflate';
 import {
+  chunkOptimisationForCloud,
   chunkTicksColumnar,
   compactBacktestForCloud,
   compactOptimisationForCloud,
   estimateFirestoreChunkBytes,
   MAX_TICKS_PER_ARCHIVE_CHUNK,
   mergeArchiveChunkIndex,
+  reassembleOptimisationFromCloud,
   selectChunksForRange,
   stripUndefinedForFirestore,
   unpackColumnarChunk,
@@ -249,6 +251,99 @@ test('tickArchive: compactBacktestForCloud and compactOptimisationForCloud cap o
   const compactedSummary = compactOptimisationForCloud(summary);
   assert.equal(compactedSummary.runs.length, 100);
   assert.equal(compactedSummary.top10ByProfitToDrawdown.length, 10);
+});
+
+test('tickArchive: chunkOptimisationForCloud + reassembleOptimisationFromCloud preserve >200 runs and >4,000 fingerprints losslessly', () => {
+  const totalRuns = 260;
+  const totalFps = 4_550;
+  const runs = Array.from({ length: totalRuns }, (_, i) => ({
+    id: `OPT-${String(i + 1).padStart(4, '0')}`,
+    passNumber: i + 1,
+    params: { fast: 10 + (i % 5) },
+    netProfit: 100 + i,
+    netProfitPct: 1 + i * 0.01,
+    maxDrawdown: 50,
+    maxDrawdownPct: 0.5,
+    profitToDrawdownRatio: (100 + i) / 50,
+    profitFactor: 1.5,
+    winRate: 55,
+    sharpeRatio: 1.1,
+    deflatedSharpeRatio: 0.85,
+    recoveryFactor: 2,
+    expectedPayoff: 10,
+    complexScore: 12,
+    criterionScore: 100 + i,
+    totalTrades: 20,
+    winningTrades: 11,
+    bestTradePnl: 30,
+    isOverfitWarning: false,
+    configFingerprint: `fp_${i}`,
+  }));
+  const testedFingerprints = Array.from({ length: totalFps }, (_, i) => `fp_${i}`);
+
+  const fullSummary = {
+    runs,
+    top10ByProfitToDrawdown: runs.slice(0, 10),
+    algorithm: 'slow_complete',
+    criterion: 'profit_to_drawdown_max',
+    totalPlanned: totalRuns,
+    totalExecuted: totalRuns,
+    profitableCount: totalRuns,
+    stoppedEarly: true,
+    foundProfitable: true,
+    elapsedMs: 500,
+    testRunId: 'loop_chunk_test',
+    totalConfigurationSpace: 10_000,
+    remainingCombinations: 10_000 - totalFps,
+    checkpoint: {
+      testRunId: 'loop_chunk_test',
+      strategyId: 'strat_chunk',
+      symbol: 'EURUSD',
+      timeframe: 'H1',
+      algorithm: 'slow_complete',
+      criterion: 'profit_to_drawdown_max',
+      configSpaceHash: 'spc_chunk1',
+      totalConfigurationSpace: 10_000,
+      remainingCombinations: 10_000 - totalFps,
+      testedFingerprints,
+      cursorIndex: totalFps,
+      cursorIndexBig: String(totalFps),
+      status: 'paused',
+      terminationReason: 'Paused by user',
+      updatedAtUtc: '2026-01-01T00:00:00.000Z',
+    },
+  } as OptimisationSearchSummary;
+
+  const { manifestSummary, chunks, archiveFingerprint } = chunkOptimisationForCloud(fullSummary);
+  assert.ok(archiveFingerprint.startsWith('optarch_'));
+  // 260 runs -> 2 chunks (200 + 60); 4,550 fingerprints -> 2 chunks (4,000 + 550)
+  assert.deepEqual(
+    chunks.map((c) => c.chunkId),
+    ['runs_p000', 'runs_p001', 'fp_p000', 'fp_p001']
+  );
+
+  const restored = reassembleOptimisationFromCloud({
+    manifestSummary,
+    chunks,
+    expectedChunkIds: chunks.map((c) => c.chunkId),
+    archiveComplete: true,
+  });
+  assert.equal(restored.complete, true);
+  assert.deepEqual(restored.missingChunkIds, []);
+  assert.equal(restored.summary.runs.length, totalRuns);
+  assert.equal(restored.summary.checkpoint?.testedFingerprints.length, totalFps);
+  assert.equal(restored.summary.checkpoint?.testedFingerprints[0], 'fp_0');
+  assert.equal(restored.summary.checkpoint?.testedFingerprints[totalFps - 1], `fp_${totalFps - 1}`);
+
+  // Dropping a chunk is flagged honestly
+  const partial = reassembleOptimisationFromCloud({
+    manifestSummary,
+    chunks: chunks.slice(0, 3),
+    expectedChunkIds: chunks.map((c) => c.chunkId),
+    archiveComplete: true,
+  });
+  assert.equal(partial.complete, false);
+  assert.deepEqual(partial.missingChunkIds, ['fp_p001']);
 });
 
 test('archiveImporters: decodeDukascopyRawBytes & decodeDukascopyBi5 decompress binary 20-byte big-endian ticks losslessly', () => {

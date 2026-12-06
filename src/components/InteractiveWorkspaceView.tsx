@@ -64,8 +64,15 @@ import {
   canResumeCheckpoint,
   computeConfigSpaceHash,
   createTestRunId,
+  resolveAlgorithmSearchMode,
   validateTestingLoopConfiguration,
 } from '../engine/testingLoop';
+import {
+  clearLocalOptimisationCheckpoint,
+  loadLocalOptimisationCheckpoint,
+  saveLocalOptimisationCheckpoint,
+  type WorkspaceLoopSettingsSnapshot,
+} from '../utils/testingLoopCheckpointStore';
 import { applyGeminiDirectivesToAxes } from '../engine/geminiDirector';
 import { classifyBarRegimes } from '../engine/regimes';
 import { generateMt5SetFile } from '../engine/strategyImport';
@@ -99,6 +106,7 @@ export interface InteractiveWorkspaceViewProps {
   customTicksMap: Record<string, TickRecord[]>;
   config: BacktestConfig;
   savedSummary?: OptimisationSearchSummary | null;
+  persistenceUserKey?: string;
   autoRunTrigger?: number;
   onEnsureTicksForRange?: (
     symbol: string,
@@ -106,6 +114,7 @@ export interface InteractiveWorkspaceViewProps {
     dateTo: string
   ) => Promise<TickRecord[]>;
   onOptimisationComplete?: (summary: OptimisationSearchSummary) => void;
+  onResetCheckpoint?: () => void;
   onUpdateConfig: (partial: Partial<BacktestConfig>) => void;
   onApplyParamsToWorkspace: (
     params: Record<string, StrategyParamValue>,
@@ -137,13 +146,17 @@ const CHART_RANGE_PRESETS = [
 
 function resolveInitialLoopState(summary: OptimisationSearchSummary | null | undefined): TestingLoopStatus {
   if (!summary) return 'idle';
+  const mode = summary.searchMode ?? resolveAlgorithmSearchMode(summary.algorithm);
   if (summary.loopStatus && summary.loopStatus !== 'running' && summary.loopStatus !== 'pausing' && summary.loopStatus !== 'resuming') {
+    if (mode === 'heuristic' && summary.loopStatus === 'exhausted') return 'completed';
     return summary.loopStatus;
   }
   if (summary.checkpoint && summary.checkpoint.remainingCombinations > 0) {
+    if (mode === 'heuristic' && summary.checkpoint.status === 'exhausted') return 'completed';
     return summary.checkpoint.status;
   }
   if (summary.totalExecuted > 0) {
+    if (mode === 'heuristic') return 'completed';
     return (summary.remainingCombinations ?? 0) === 0 ? 'exhausted' : 'completed';
   }
   return 'idle';
@@ -155,9 +168,11 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
   customTicksMap,
   config,
   savedSummary = null,
+  persistenceUserKey = 'local',
   autoRunTrigger = 0,
   onEnsureTicksForRange,
   onOptimisationComplete,
+  onResetCheckpoint,
   onUpdateConfig,
   onApplyParamsToWorkspace,
 }) => {
@@ -241,12 +256,18 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
     generation: savedSummary?.generationsCompleted,
   });
   const [statusMessage, setStatusMessage] = useState<{ text: string; ok: boolean } | null>(null);
+  const [checkpointRecoveryError, setCheckpointRecoveryError] = useState<{
+    status: 'corrupt' | 'incompatible_version';
+    reason: string;
+  } | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const pauseRequestedRef = useRef<boolean>(false);
   const cancelRequestedRef = useRef<boolean>(false);
   const lastHandledTriggerRef = useRef<number>(0);
   const lastSyncedSavedSummaryRef = useRef<OptimisationSearchSummary | null>(savedSummary);
+  const settingsHydratedRef = useRef<boolean>(false);
+  const hydratedStrategyKeyRef = useRef<string | null>(null);
 
   const isLoopBusy =
     loopState === 'running' || loopState === 'pausing' || loopState === 'resuming';
@@ -270,28 +291,114 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
     [strategy.params]
   );
 
-  // Sync savedSummary & axes when strategy changes
+  // Hydrate persisted v2 checkpoint & workspace loop settings when strategy or user changes
   useEffect(() => {
     cancelRequestedRef.current = true;
     abortRef.current?.abort();
+    settingsHydratedRef.current = false;
     lastSyncedSavedSummaryRef.current = savedSummary;
-    setGenericAxes(buildGenericAxesConfig(strategy, scaleMode));
-    setOptimisationSummary(savedSummary ?? null);
-    setSelectedRun(savedSummary?.top10ByProfitToDrawdown?.[0] ?? null);
+
+    const hydrationKey = `${persistenceUserKey}::${strategy.id}::${paramSchemaSignature}`;
+    hydratedStrategyKeyRef.current = hydrationKey;
+    const localLoad = loadLocalOptimisationCheckpoint(persistenceUserKey, strategy.id);
+
+    let effectiveSummary: OptimisationSearchSummary | null = savedSummary ?? null;
+    if (localLoad.status === 'corrupt' || localLoad.status === 'incompatible_version') {
+      setCheckpointRecoveryError({
+        status: localLoad.status,
+        reason: localLoad.reason,
+      });
+      setGenericAxes(buildGenericAxesConfig(strategy, scaleMode));
+      setStatusMessage({
+        ok: false,
+        text: localLoad.reason,
+      });
+    } else {
+      setCheckpointRecoveryError(null);
+      const restoredSettings = localLoad.settings;
+      if (restoredSettings) {
+        const nextScale = restoredSettings.scaleMode || 'deep';
+        setOptAlgorithm(restoredSettings.optAlgorithm);
+        setOptCriterion(restoredSettings.optCriterion);
+        setScaleMode(nextScale);
+        setRunCap(restoredSettings.runCap);
+        setMinNetProfit(restoredSettings.minNetProfit);
+        setMinWinningTrades(restoredSettings.minWinningTrades);
+        if (Number.isFinite(restoredSettings.sampleSplitPct)) {
+          setSampleSplitPct(restoredSettings.sampleSplitPct);
+        }
+        const defaultAxes = buildGenericAxesConfig(strategy, nextScale);
+        const byKey = new Map(restoredSettings.genericAxes.map((ax) => [ax.key, ax]));
+        setGenericAxes(defaultAxes.map((ax) => byKey.get(ax.key) ?? ax));
+
+        const configPatch: Partial<BacktestConfig> = {};
+        if (restoredSettings.symbol) {
+          setDraftSymbol(restoredSettings.symbol);
+          configPatch.symbol = restoredSettings.symbol;
+        }
+        if (restoredSettings.timeframe) {
+          setDraftTimeframe(restoredSettings.timeframe as Timeframe);
+          configPatch.timeframe = restoredSettings.timeframe as Timeframe;
+        }
+        if (restoredSettings.dateFrom) {
+          setDraftDateFrom(restoredSettings.dateFrom);
+          configPatch.dateFrom = restoredSettings.dateFrom;
+        }
+        if (restoredSettings.dateTo) {
+          setDraftDateTo(restoredSettings.dateTo);
+          configPatch.dateTo = restoredSettings.dateTo;
+        }
+        if (typeof restoredSettings.initialCapital === 'number') {
+          setDraftCapital(restoredSettings.initialCapital);
+          configPatch.initialCapital = restoredSettings.initialCapital;
+        }
+        if (typeof restoredSettings.lotSize === 'number') {
+          setDraftLotSize(restoredSettings.lotSize);
+          configPatch.lotSize = restoredSettings.lotSize;
+        }
+        if (typeof restoredSettings.spreadPips === 'number') {
+          setDraftSpread(restoredSettings.spreadPips);
+          configPatch.spreadPips = restoredSettings.spreadPips;
+        }
+        if (typeof restoredSettings.commissionPerLot === 'number') {
+          setDraftCommission(restoredSettings.commissionPerLot);
+          configPatch.commissionPerLot = restoredSettings.commissionPerLot;
+        }
+        if (restoredSettings.modellingMode) {
+          const mod = restoredSettings.modellingMode as ModellingMode;
+          setDraftModelling(mod);
+          configPatch.modellingMode = mod;
+          configPatch.simulationMode = modellingToSimulationMode(mod);
+        }
+        if (Object.keys(configPatch).length > 0) {
+          onUpdateConfig(configPatch);
+        }
+      } else {
+        setGenericAxes(buildGenericAxesConfig(strategy, scaleMode));
+      }
+
+      if (localLoad.summary && (!effectiveSummary || localLoad.summary.totalExecuted >= effectiveSummary.totalExecuted)) {
+        effectiveSummary = localLoad.summary;
+      }
+      settingsHydratedRef.current = true;
+    }
+
+    setOptimisationSummary(effectiveSummary);
+    setSelectedRun(effectiveSummary?.top10ByProfitToDrawdown?.[0] ?? effectiveSummary?.runs?.[0] ?? null);
     setPreviousManualResult(null);
     setGeminiPlan(null);
     setGeminiError(null);
-    setLoopState(resolveInitialLoopState(savedSummary));
+    setLoopState(resolveInitialLoopState(effectiveSummary));
     setLoopProgress({
-      executed: savedSummary?.totalExecuted ?? 0,
-      totalPlanned: savedSummary?.totalPlanned ?? 0,
-      profitableCount: savedSummary?.profitableCount ?? 0,
-      bestNetProfit: savedSummary?.top10ByProfitToDrawdown?.[0]?.netProfit ?? -Infinity,
-      bestScore: savedSummary?.top10ByProfitToDrawdown?.[0]?.criterionScore ?? -Infinity,
-      generation: savedSummary?.generationsCompleted,
+      executed: effectiveSummary?.totalExecuted ?? 0,
+      totalPlanned: effectiveSummary?.totalPlanned ?? 0,
+      profitableCount: effectiveSummary?.profitableCount ?? 0,
+      bestNetProfit: effectiveSummary?.top10ByProfitToDrawdown?.[0]?.netProfit ?? -Infinity,
+      bestScore: effectiveSummary?.top10ByProfitToDrawdown?.[0]?.criterionScore ?? -Infinity,
+      generation: effectiveSummary?.generationsCompleted,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [strategy.id, paramSchemaSignature]);
+  }, [strategy.id, paramSchemaSignature, persistenceUserKey]);
 
   useEffect(() => {
     if (!isLoopBusy && savedSummary && savedSummary !== lastSyncedSavedSummaryRef.current) {
@@ -303,6 +410,66 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
       }
     }
   }, [savedSummary, isLoopBusy]);
+
+  const buildSettingsSnapshot = useCallback(
+    (): WorkspaceLoopSettingsSnapshot => ({
+      optAlgorithm,
+      optCriterion,
+      scaleMode,
+      runCap,
+      minNetProfit,
+      minWinningTrades,
+      sampleSplitPct,
+      genericAxes,
+      symbol: draftSymbol,
+      timeframe: draftTimeframe,
+      dateFrom: draftDateFrom,
+      dateTo: draftDateTo,
+      initialCapital: draftCapital,
+      lotSize: draftLotSize,
+      spreadPips: draftSpread,
+      commissionPerLot: draftCommission,
+      modellingMode: draftModelling,
+    }),
+    [
+      optAlgorithm,
+      optCriterion,
+      scaleMode,
+      runCap,
+      minNetProfit,
+      minWinningTrades,
+      sampleSplitPct,
+      genericAxes,
+      draftSymbol,
+      draftTimeframe,
+      draftDateFrom,
+      draftDateTo,
+      draftCapital,
+      draftLotSize,
+      draftSpread,
+      draftCommission,
+      draftModelling,
+    ]
+  );
+
+  // Auto-persist Plan/Loop settings + summary locally without clobbering corrupt checkpoints before user reset
+  useEffect(() => {
+    if (!settingsHydratedRef.current || checkpointRecoveryError || isLoopBusy) return;
+    saveLocalOptimisationCheckpoint(
+      persistenceUserKey,
+      strategy.id,
+      optimisationSummary,
+      undefined,
+      buildSettingsSnapshot()
+    );
+  }, [
+    persistenceUserKey,
+    strategy.id,
+    optimisationSummary,
+    checkpointRecoveryError,
+    isLoopBusy,
+    buildSettingsSnapshot,
+  ]);
 
   const activeDataset = useMemo(
     () => datasets.find((d) => d.symbol === draftSymbol) || datasets[0],
@@ -479,6 +646,15 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
     },
     [strategy, activeDataset, draftConfig, sampleSplitPct]
   );
+
+  // Hydrate Section B/D chart, trades log, and Monte Carlo panels immediately when restoring a saved checkpoint
+  useEffect(() => {
+    if (!optimisationSummary || activeResult || isLoopBusy || previousManualResult) return;
+    const candidate = selectedRun ?? optimisationSummary.top10ByProfitToDrawdown?.[0] ?? optimisationSummary.runs?.[0];
+    if (!candidate || activeTicks.length < 20) return;
+    evaluateFullWithIsOos(candidate.params, activeTicks);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [optimisationSummary, selectedRun, activeResult, isLoopBusy, activeTicks.length]);
 
   // Execute single Manual Mode backtest (always clears selectedRun & tracks previousManualResult delta)
   const handleRunManualBacktest = async (
@@ -738,8 +914,9 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
       params: draftConfig.params,
     });
 
-    // Ensure 'running' state becomes visible after cooperative transition
+    // Ensure 'running' state renders visibly before cooperative batch execution begins
     setLoopState('running');
+    await new Promise((resolve) => setTimeout(resolve, 0));
 
     try {
       const summary = await runOptimisationSearchAsync(
@@ -756,6 +933,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
           minWinningTrades,
           maxCombinations: nextBatchCap,
           totalConfigurationSpace: validation.totalConfigurationSpace,
+          totalConfigurationSpaceBig: validation.totalConfigurationSpaceBig,
           configSpaceHash: spaceHash,
           testRunId,
           resumeCheckpoint: checkpointToUse,
@@ -771,7 +949,16 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
         controller.signal
       );
 
+      setCheckpointRecoveryError(null);
+      settingsHydratedRef.current = true;
       setOptimisationSummary(summary);
+      saveLocalOptimisationCheckpoint(
+        persistenceUserKey,
+        strategy.id,
+        summary,
+        undefined,
+        buildSettingsSnapshot()
+      );
       onOptimisationComplete?.(summary);
       const topRun = summary.top10ByProfitToDrawdown[0] || summary.runs[0] || null;
       if (topRun) {
@@ -781,15 +968,17 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
         evaluateFullWithIsOos(topRun.params, resolved.ticks);
       }
 
-      const terminalState: TestingLoopStatus = summary.loopStatus ?? (
-        pauseRequestedRef.current
+      const terminalState: TestingLoopStatus =
+        summary.loopStatus ??
+        (pauseRequestedRef.current
           ? 'paused'
           : cancelRequestedRef.current || controller.signal.aborted
             ? 'cancelled'
-            : (summary.remainingCombinations ?? 0) === 0
-              ? 'exhausted'
-              : 'completed'
-      );
+            : resolveAlgorithmSearchMode(activeAlg) === 'heuristic'
+              ? 'completed'
+              : (summary.remainingCombinations ?? 0) === 0
+                ? 'exhausted'
+                : 'completed');
 
       setLoopState(terminalState);
       setStatusMessage({
@@ -840,8 +1029,15 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
   };
 
   const handleResetCheckpoint = () => {
+    clearLocalOptimisationCheckpoint(persistenceUserKey, strategy.id);
+    setCheckpointRecoveryError(null);
+    settingsHydratedRef.current = true;
     setOptimisationSummary(null);
     setSelectedRun(null);
+    setActiveResult(null);
+    setInSampleResult(null);
+    setOutOfSampleResult(null);
+    setPreviousManualResult(null);
     setLoopState('idle');
     setLoopProgress({
       executed: 0,
@@ -851,6 +1047,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
       bestScore: -Infinity,
       generation: undefined,
     });
+    onResetCheckpoint?.();
     setStatusMessage({
       ok: true,
       text: 'Testing loop checkpoint and run table cleared. Ready for a fresh loop.',
@@ -1197,6 +1394,35 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
         </div>
       </div>
 
+      {/* Corrupt / Future-Version Checkpoint Recovery Banner */}
+      {checkpointRecoveryError && (
+        <div
+          role="alert"
+          data-testid="checkpoint-recovery-banner"
+          className="rounded-xl px-4 py-3 text-xs flex flex-wrap items-center justify-between gap-3 border bg-amber-950/75 border-amber-400/50 text-amber-100"
+        >
+          <div className="flex items-start gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+            <div>
+              <div className="font-semibold text-amber-200">
+                {checkpointRecoveryError.status === 'incompatible_version'
+                  ? 'Incompatible Checkpoint Schema Detected'
+                  : 'Corrupted Testing Loop Checkpoint Detected'}
+              </div>
+              <p className="text-[11px] text-amber-100/90 mt-0.5">{checkpointRecoveryError.reason}</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            data-testid="reset-corrupted-checkpoint"
+            onClick={handleResetCheckpoint}
+            className="px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-semibold cursor-pointer shrink-0"
+          >
+            Reset Corrupted Checkpoint
+          </button>
+        </div>
+      )}
+
       {/* Status Banner */}
       {statusMessage && (
         <div
@@ -1272,6 +1498,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
             <span className="text-slate-300 font-medium truncate">
               Backtest loop ·{' '}
               <strong
+                data-testid="loop-status-badge"
                 className={
                   loopState === 'running' || loopState === 'resuming'
                     ? 'text-emerald-300'
@@ -1287,7 +1514,10 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                 {loopStatusBadgeText}
               </strong>
             </span>
-            <span className="font-mono text-violet-300 tabular-nums shrink-0">
+            <span
+              data-testid="loop-progress-counter"
+              className="font-mono text-violet-300 tabular-nums shrink-0"
+            >
               {loopProgress.executed.toLocaleString()}/
               {(optimisationSummary?.totalConfigurationSpace || totalConfigurationSpace || 1).toLocaleString()}
             </span>
@@ -1813,7 +2043,11 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                   </div>
 
                   {!spaceValidation.valid && spaceValidation.error && (
-                    <div className="rounded-lg bg-rose-950/55 border border-rose-500/40 px-2.5 py-2 text-[11px] text-rose-200 flex items-start gap-1.5">
+                    <div
+                      role="alert"
+                      data-testid="testing-loop-validation-error"
+                      className="rounded-lg bg-rose-950/55 border border-rose-500/40 px-2.5 py-2 text-[11px] text-rose-200 flex items-start gap-1.5"
+                    >
                       <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
                       <span>{spaceValidation.error}</span>
                     </div>
@@ -1867,14 +2101,19 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                         min={1}
                         max={TESTING_LOOP_SAFETY_CAP}
                         value={runCap}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          const rawVal = e.target.value;
+                          if (rawVal === '') {
+                            setRunCap(0);
+                            return;
+                          }
+                          const parsed = Math.floor(Number(rawVal));
                           setRunCap(
-                            Math.max(
-                              1,
-                              Math.min(TESTING_LOOP_SAFETY_CAP, Math.floor(Number(e.target.value) || 1))
-                            )
-                          )
-                        }
+                            Number.isFinite(parsed)
+                              ? Math.min(TESTING_LOOP_SAFETY_CAP, parsed)
+                              : 0
+                          );
+                        }}
                         className="w-full bg-[#0A0717] border border-violet-400/20 rounded-lg px-2 py-1 text-white font-mono text-[11px]"
                       />
                     </div>
@@ -2484,7 +2723,10 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
             {resultsTab === 'passes' ? (
               optimisationSummary && visibleRuns.length > 0 ? (
                 <div className="overflow-x-auto max-h-80">
-                  <table className="w-full text-left text-[11px] font-mono tabular-nums">
+                  <table
+                    data-testid="passes-results-table"
+                    className="w-full text-left text-[11px] font-mono tabular-nums"
+                  >
                     <thead>
                       <tr className="border-b border-violet-400/15 text-slate-400 bg-black/30">
                         <th className="py-2 px-1.5">Attempt</th>

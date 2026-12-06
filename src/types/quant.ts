@@ -536,6 +536,9 @@ export interface GenericAxisConfig {
 }
 
 export const MEVO_APP_VERSION = '2.11.0';
+export const CHECKPOINT_SCHEMA_VERSION = 2;
+
+export type TestingLoopSearchMode = 'exhaustive' | 'heuristic';
 
 export type TestingLoopStatus =
   | 'idle'
@@ -549,6 +552,9 @@ export type TestingLoopStatus =
   | 'failed';
 
 export interface TestingLoopCheckpoint {
+  checkpointVersion?: number;
+  integrityHash?: string;
+  searchMode?: TestingLoopSearchMode;
   testRunId: string;
   strategyId: string;
   symbol: string;
@@ -557,9 +563,14 @@ export interface TestingLoopCheckpoint {
   criterion: OptimizationCriterion;
   configSpaceHash: string;
   totalConfigurationSpace: number;
+  totalConfigurationSpaceBig?: string;
   remainingCombinations: number;
   testedFingerprints: string[];
   cursorIndex: number;
+  cursorIndexBig?: string;
+  priorityCursor?: number;
+  drawAttemptCursor?: number;
+  exhaustivelyTraversed?: boolean;
   generation?: number;
   populationGenomes?: number[][];
   rngState?: number;
@@ -620,12 +631,14 @@ export interface OptimisationSearchOptions {
   shouldCancel?: () => boolean;
   configSpaceHash?: string;
   totalConfigurationSpace?: number;
+  totalConfigurationSpaceBig?: string;
 }
 
 export interface OptimisationSearchSummary {
   runs: OptimisationRun[];
   top10ByProfitToDrawdown: OptimisationRun[];
   algorithm: OptimizationAlgorithm;
+  searchMode?: TestingLoopSearchMode;
   criterion: OptimizationCriterion;
   totalPlanned: number;
   totalExecuted: number;
@@ -640,11 +653,15 @@ export interface OptimisationSearchSummary {
   loopStatus?: TestingLoopStatus;
   terminationReason?: string;
   totalConfigurationSpace?: number;
+  totalConfigurationSpaceBig?: string;
   remainingCombinations?: number;
   appVersion?: string;
   datasetId?: string;
   datasetVersion?: string;
   checkpoint?: TestingLoopCheckpoint;
+  archiveChunkCount?: number;
+  archiveComplete?: boolean;
+  archiveFingerprint?: string;
   strategyId?: string;
   strategyName?: string;
   symbol?: string;
@@ -659,6 +676,28 @@ export interface OptimisationSearchSummary {
   isSyntheticData?: boolean;
   datasetFingerprint?: string;
   createdAt?: string;
+}
+
+export interface UserOptimisationArchiveManifest {
+  ownerId: string;
+  strategyId: string;
+  evaluatedCount: number;
+  summaryPayload: OptimisationSearchSummary;
+  chunkCount?: number;
+  chunkIds?: string[];
+  archiveComplete?: boolean;
+  archiveFingerprint?: string;
+}
+
+export interface UserOptimisationChunkRecord {
+  ownerId?: string;
+  strategyId?: string;
+  chunkId: string;
+  chunkIndex: number;
+  chunkType: 'runs' | 'fingerprints';
+  count: number;
+  runs?: OptimisationRun[];
+  fingerprints?: string[];
 }
 
 export interface GeminiAxisDirective {

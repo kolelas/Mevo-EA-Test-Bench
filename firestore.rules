@@ -134,7 +134,9 @@ service cloud.firestore {
           'ownerId', 'strategyId', 'evaluatedCount', 'summaryPayload', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'ownerId', 'strategyId', 'evaluatedCount', 'summaryPayload', 'createdAt', 'updatedAt'
+          'ownerId', 'strategyId', 'evaluatedCount', 'summaryPayload',
+          'chunkCount', 'chunkIds', 'archiveComplete', 'archiveFingerprint',
+          'createdAt', 'updatedAt'
         ])
         && isValidId(data.ownerId)
         && data.ownerId == userId
@@ -142,6 +144,45 @@ service cloud.firestore {
         && data.strategyId == strategyId
         && data.evaluatedCount is number && data.evaluatedCount >= 0
         && data.summaryPayload is map
+        && (!('chunkCount' in data) || (data.chunkCount is number && data.chunkCount >= 0 && data.chunkCount <= 5000))
+        && (!('chunkIds' in data) || (data.chunkIds is list && data.chunkIds.size() <= 5000 && (data.chunkIds.size() == 0 || data.chunkIds[0] is string)))
+        && (!('archiveComplete' in data) || data.archiveComplete is bool)
+        && (!('archiveFingerprint' in data) || (data.archiveFingerprint is string && data.archiveFingerprint.size() >= 1 && data.archiveFingerprint.size() <= 128))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserOptimisationChunk(data, userId, strategyId, chunkId) {
+      return data.keys().hasAll([
+          'ownerId', 'strategyId', 'chunkId', 'chunkIndex', 'chunkType', 'count', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'strategyId', 'chunkId', 'chunkIndex', 'chunkType', 'count',
+          'runs', 'fingerprints', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && isValidId(data.strategyId)
+        && data.strategyId == strategyId
+        && isValidId(data.chunkId)
+        && data.chunkId == chunkId
+        && data.chunkIndex is number && data.chunkIndex >= 0 && data.chunkIndex <= 5000
+        && data.chunkType in ['runs', 'fingerprints']
+        && data.count is number && data.count >= 0 && data.count <= 5000
+        && (
+          (data.chunkType == 'runs'
+            && !('fingerprints' in data)
+            && data.runs is list
+            && data.runs.size() == data.count
+            && data.runs.size() <= 500
+            && (data.runs.size() == 0 || data.runs[0] is map))
+          || (data.chunkType == 'fingerprints'
+            && !('runs' in data)
+            && data.fingerprints is list
+            && data.fingerprints.size() == data.count
+            && data.fingerprints.size() <= 5000
+            && (data.fingerprints.size() == 0 || data.fingerprints[0] is string))
+        )
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -467,11 +508,43 @@ service cloud.firestore {
             || (
               isOwner(userId)
               && incoming().diff(existing()).affectedKeys().hasOnly([
-                'evaluatedCount', 'summaryPayload', 'updatedAt'
+                'evaluatedCount', 'summaryPayload', 'chunkCount', 'chunkIds',
+                'archiveComplete', 'archiveFingerprint', 'updatedAt'
               ])
             )
           );
         allow delete: if isValidId(strategyId) && (isOwner(userId) || isAdmin());
+
+        // Master Gate on /users/{userId}/optimisations/{strategyId} for lossless optimisation chunks
+        match /chunks/{chunkId} {
+          allow get: if isValidId(strategyId) && isValidId(chunkId) && (isOwner(userId) || isAdmin());
+          allow list: if isValidId(strategyId) && ((isVerifiedUser() && request.auth.uid == userId && resource.data.ownerId == request.auth.uid) || isAdmin());
+          allow create: if isValidId(strategyId)
+            && isValidId(chunkId)
+            && isValidUserOptimisationChunk(incoming(), userId, strategyId, chunkId)
+            && incoming().createdAt == request.time
+            && incoming().updatedAt == request.time
+            && (isOwner(userId) || isAdmin())
+            && exists(/databases/$(database)/documents/users/$(userId)/optimisations/$(strategyId));
+          allow update: if isValidId(strategyId)
+            && isValidId(chunkId)
+            && isValidUserOptimisationChunk(incoming(), userId, strategyId, chunkId)
+            && incoming().ownerId == existing().ownerId
+            && incoming().strategyId == existing().strategyId
+            && incoming().chunkId == existing().chunkId
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && (
+              isAdmin()
+              || (
+                isOwner(userId)
+                && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'chunkIndex', 'chunkType', 'count', 'runs', 'fingerprints', 'updatedAt'
+                ])
+              )
+            );
+          allow delete: if isValidId(strategyId) && isValidId(chunkId) && (isOwner(userId) || isAdmin());
+        }
       }
       // Master Gate on /users/{userId} for private project workspace config
       match /projects/{projectId} {

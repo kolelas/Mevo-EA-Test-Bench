@@ -152,6 +152,11 @@ function readSectionFromLocation(): AppSection {
   return readSectionFromSearch(window.location.search);
 }
 
+const IS_E2E_AUTH_FIXTURE =
+  import.meta.env.VITE_E2E_AUTH_FIXTURE === '1' &&
+  typeof window !== 'undefined' &&
+  (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost');
+
 export default function App() {
   const initialSection: AppSection = useMemo(() => readSectionFromLocation(), []);
 
@@ -632,14 +637,14 @@ export default function App() {
         if (navigateToWorkspace) {
           navigateSection('workspace');
         }
-        if (firebaseUser?.uid) {
+        if (firebaseUser?.uid && !IS_E2E_AUTH_FIXTURE) {
           saveUserBacktest(firebaseUser.uid, res).catch((err) => {
             reportPersistenceFailure(
               'Cloud backtest result',
               err instanceof Error ? err.message : 'Firestore write error'
             );
           });
-        } else {
+        } else if (!IS_E2E_AUTH_FIXTURE) {
           const persistPayload: BacktestResult =
             res.bars.length > 1500
               ? {
@@ -704,6 +709,33 @@ export default function App() {
   }, [isAdmin, applyCloudArchiveList]);
 
   useEffect(() => {
+    if (IS_E2E_AUTH_FIXTURE) {
+      const e2eUser = {
+        uid: 'e2e_trader_1',
+        email: 'e2e@mevo.local',
+        displayName: 'E2E Quant Trader',
+        emailVerified: true,
+      } as unknown as User;
+      setFirebaseUser(e2eUser);
+      setUserProfile({
+        uid: 'e2e_trader_1',
+        email: 'e2e@mevo.local',
+        displayName: 'E2E Quant Trader',
+        role: 'user',
+      });
+      setAuthError(null);
+      setDatasets(PRESET_DATASETS);
+      if (!didApplyInitialRouteRef.current) {
+        didApplyInitialRouteRef.current = true;
+        const resolvedInit = resolveAuthorizedSection(initialSection, false);
+        setActiveSection(resolvedInit);
+        syncBrowserSectionHistory(resolvedInit, false, 'replace');
+      }
+      projectHydratedRef.current = true;
+      setAuthReady(true);
+      return;
+    }
+
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       setFirebaseUser(user);
       if (!user) {
@@ -1053,7 +1085,7 @@ export default function App() {
 
   // Persist active user project settings automatically across reloads / sign-out & sign-in
   useEffect(() => {
-    if (!firebaseUser?.uid || !firebaseUser.emailVerified || !projectHydratedRef.current) return;
+    if (IS_E2E_AUTH_FIXTURE || !firebaseUser?.uid || !firebaseUser.emailVerified || !projectHydratedRef.current) return;
     const uid = firebaseUser.uid;
     const timer = setTimeout(() => {
       saveUserProjectConfig(uid, activeStrategy.id, config).catch((err) => {
@@ -1110,7 +1142,7 @@ export default function App() {
   const persistStrategy = useCallback(
     (strat: StrategyDefinition) => {
       setSavedStrategies((prev) => [strat, ...prev.filter((s) => s.id !== strat.id)].slice(0, 30));
-      if (firebaseUser?.uid) {
+      if (firebaseUser?.uid && !IS_E2E_AUTH_FIXTURE) {
         saveUserStrategy(firebaseUser.uid, strat).catch((err) => {
           reportPersistenceFailure(
             `Strategy "${strat.name}"`,
@@ -1124,7 +1156,7 @@ export default function App() {
 
   const hydrateStrategyArtifacts = useCallback(
     async (strategyId: string) => {
-      if (!firebaseUser?.uid) return;
+      if (!firebaseUser?.uid || IS_E2E_AUTH_FIXTURE) return;
       try {
         const [allBt, allOpt] = await Promise.all([
           loadUserBacktests(firebaseUser.uid),
@@ -1201,7 +1233,7 @@ export default function App() {
       const prevConfig = config;
       const remaining = prevStrategies.filter((s) => s.id !== strategyId);
       setSavedStrategies(remaining);
-      if (firebaseUser?.uid) {
+      if (firebaseUser?.uid && !IS_E2E_AUTH_FIXTURE) {
         deleteUserStrategy(firebaseUser.uid, strategyId).catch((err) => {
           setSavedStrategies(prevStrategies);
           if (prevActive.id === strategyId) {
@@ -1270,7 +1302,7 @@ export default function App() {
     if (activeResult?.id === id) {
       setActiveResult(remaining[0] ?? null);
     }
-    if (firebaseUser?.uid) {
+    if (firebaseUser?.uid && !IS_E2E_AUTH_FIXTURE) {
       deleteUserBacktest(firebaseUser.uid, id).catch((err) => {
         setRecentResults(prevResults);
         setActiveResult(prevActive);
@@ -1940,11 +1972,12 @@ export default function App() {
               customTicksMap={customTicksMap}
               config={config}
               savedSummary={optimisationSummary}
+              persistenceUserKey={firebaseUser?.uid || 'local'}
               onEnsureTicksForRange={ensureArchiveTicksForRange}
               onOptimisationComplete={(optRes) => {
                 setOptimisationSummary(optRes);
                 setUserOptimisationsMap((prev) => ({ ...prev, [activeStrategy.id]: optRes }));
-                if (firebaseUser?.uid) {
+                if (firebaseUser?.uid && !IS_E2E_AUTH_FIXTURE) {
                   saveUserOptimisation(firebaseUser.uid, activeStrategy.id, optRes).catch((err) => {
                     reportPersistenceFailure(
                       'Cloud optimisation summary',
@@ -1952,6 +1985,14 @@ export default function App() {
                     );
                   });
                 }
+              }}
+              onResetCheckpoint={() => {
+                setOptimisationSummary(null);
+                setUserOptimisationsMap((prev) => {
+                  const next = { ...prev };
+                  delete next[activeStrategy.id];
+                  return next;
+                });
               }}
               onUpdateConfig={handleUpdateConfig}
               onApplyParamsToWorkspace={(params, periodOverride) => {

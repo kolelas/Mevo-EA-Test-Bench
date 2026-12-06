@@ -15,6 +15,7 @@
     "test:integration": "node --import tsx --test src/engine/serverIntegration.test.ts",
     "test:emulator": "firebase emulators:exec --only firestore --project demo-mevo-quant-lab \"node --import tsx --test firestore.emulator.test.ts && node --import tsx --test src/firebase.emulator.test.ts\"",
     "test:coverage": "node --import tsx --test --experimental-test-coverage src/engine/engine.test.ts src/engine/quantFoundation.test.ts src/engine/qaHardening.test.ts src/engine/archiveAndTickEngine.test.ts src/engine/contentHash.test.ts src/engine/navigation.test.ts src/engine/workflows.test.ts src/engine/workspaceHelpers.test.ts src/engine/testingLoop.test.ts src/utils/userDatasetStore.test.ts firestore.rules.test.ts src/engine/serverIntegration.test.ts",
+    "test:e2e": "playwright test",
     "verify": "npm run lint && npm test && npm run build"
   },
   "dependencies": {
@@ -40,6 +41,7 @@
   },
   "devDependencies": {
     "@firebase/rules-unit-testing": "^6.0.0",
+    "@playwright/test": "^1.65.2",
     "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",

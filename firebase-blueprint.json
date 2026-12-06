@@ -169,7 +169,7 @@
     },
     "UserOptimisation": {
       "title": "UserOptimisation",
-      "description": "User-owned parameter optimisation summary scoped per strategy.",
+      "description": "User-owned parameter optimisation manifest and checkpoint metadata scoped per strategy.",
       "type": "object",
       "properties": {
         "ownerId": {
@@ -188,6 +188,19 @@
         "summaryPayload": {
           "type": "object"
         },
+        "chunkCount": {
+          "type": "number"
+        },
+        "chunkIds": {
+          "type": "array"
+        },
+        "archiveComplete": {
+          "type": "boolean"
+        },
+        "archiveFingerprint": {
+          "type": "string",
+          "maxLength": 128
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -202,6 +215,62 @@
         "strategyId",
         "evaluatedCount",
         "summaryPayload",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserOptimisationChunk": {
+      "title": "UserOptimisationChunk",
+      "description": "Lossless bounded chunk storing <=200 optimisation runs or <=4000 candidate fingerprints.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "strategyId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "chunkId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "chunkIndex": {
+          "type": "number"
+        },
+        "chunkType": {
+          "type": "string",
+          "enum": ["runs", "fingerprints"]
+        },
+        "count": {
+          "type": "number"
+        },
+        "runs": {
+          "type": "array"
+        },
+        "fingerprints": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "strategyId",
+        "chunkId",
+        "chunkIndex",
+        "chunkType",
+        "count",
         "createdAt",
         "updatedAt"
       ]
@@ -682,7 +751,11 @@
     },
     "/users/{userId}/optimisations/{strategyId}": {
       "schema": { "$ref": "#/entities/UserOptimisation" },
-      "description": "User-scoped parameter optimisation summaries."
+      "description": "User-scoped parameter optimisation manifests and checkpoint metadata."
+    },
+    "/users/{userId}/optimisations/{strategyId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/UserOptimisationChunk" },
+      "description": "Lossless bounded optimisation run & tested-fingerprint archive chunks."
     },
     "/users/{userId}/datasets/{symbol}": {
       "schema": { "$ref": "#/entities/UserDataset" },

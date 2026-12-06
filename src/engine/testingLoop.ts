@@ -1,5 +1,6 @@
 import {
   BacktestConfig,
+  CHECKPOINT_SCHEMA_VERSION,
   DatasetInfo,
   GenericAxisConfig,
   MEVO_APP_VERSION,
@@ -7,7 +8,9 @@ import {
   OptimisationAxis,
   OptimisationRun,
   StrategyDefinition,
+  StrategyParamValue,
   TestingLoopCheckpoint,
+  TestingLoopSearchMode,
   TestingLoopStatus,
 } from '../types/quant';
 import {
@@ -16,7 +19,241 @@ import {
 } from './genericOptimiser';
 import { computeConfigFingerprint } from './workspaceHelpers';
 
+export { CHECKPOINT_SCHEMA_VERSION };
 export const TESTING_LOOP_SAFETY_CAP = 50_000;
+
+export function resolveAlgorithmSearchMode(algorithm: OptimizationAlgorithm): TestingLoopSearchMode {
+  if (algorithm === 'genetic' || algorithm === 'monte_carlo' || algorithm === 'gemini_ai') {
+    return 'heuristic';
+  }
+  return 'exhaustive';
+}
+
+export function computeBigIntCombinationSpace(axes: OptimisationAxis[]): bigint {
+  if (!Array.isArray(axes) || axes.length === 0) return 1n;
+  let total = 1n;
+  for (const ax of axes) {
+    total *= BigInt(Math.max(1, ax.values.length));
+  }
+  return total;
+}
+
+export function clampBigIntToNumber(val: bigint): number {
+  const maxSafe = BigInt(Number.MAX_SAFE_INTEGER);
+  return val > maxSafe ? Number.MAX_SAFE_INTEGER : Number(val);
+}
+
+/**
+ * Decodes an exact mixed-radix candidate at `indexBig` in O(axes.length) memory,
+ * supporting arbitrarily large configuration spaces well beyond 50,000 without
+ * materializing an in-memory combos array.
+ */
+export function decodeMixedRadixCandidate(
+  indexBig: bigint,
+  axes: OptimisationAxis[],
+  baseParams: Record<string, StrategyParamValue>
+): Record<string, StrategyParamValue> {
+  const candidate: Record<string, StrategyParamValue> = { ...baseParams };
+  if (axes.length === 0) return candidate;
+  let rem = indexBig >= 0n ? indexBig : 0n;
+  for (let d = axes.length - 1; d >= 0; d--) {
+    const len = BigInt(Math.max(1, axes[d].values.length));
+    const idx = Number(rem % len);
+    rem /= len;
+    candidate[axes[d].key] = axes[d].values[idx];
+  }
+  return candidate;
+}
+
+function fnv1a32(input: string, seed = 2166136261): string {
+  let h = seed >>> 0;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36).padStart(7, '0');
+}
+
+export function computeCheckpointIntegrityHash(
+  checkpoint: Omit<TestingLoopCheckpoint, 'integrityHash'>
+): string {
+  const canonical = JSON.stringify({
+    checkpointVersion: checkpoint.checkpointVersion ?? CHECKPOINT_SCHEMA_VERSION,
+    searchMode: checkpoint.searchMode ?? resolveAlgorithmSearchMode(checkpoint.algorithm),
+    testRunId: checkpoint.testRunId,
+    strategyId: checkpoint.strategyId,
+    symbol: checkpoint.symbol,
+    timeframe: checkpoint.timeframe,
+    algorithm: checkpoint.algorithm,
+    criterion: checkpoint.criterion,
+    configSpaceHash: checkpoint.configSpaceHash,
+    totalConfigurationSpace: checkpoint.totalConfigurationSpace,
+    totalConfigurationSpaceBig:
+      checkpoint.totalConfigurationSpaceBig ?? String(checkpoint.totalConfigurationSpace),
+    remainingCombinations: checkpoint.remainingCombinations,
+    testedFingerprints: checkpoint.testedFingerprints,
+    cursorIndex: checkpoint.cursorIndex,
+    cursorIndexBig: checkpoint.cursorIndexBig ?? String(checkpoint.cursorIndex),
+    priorityCursor: checkpoint.priorityCursor ?? 0,
+    drawAttemptCursor: checkpoint.drawAttemptCursor ?? 0,
+    exhaustivelyTraversed: Boolean(checkpoint.exhaustivelyTraversed),
+    generation: checkpoint.generation ?? null,
+    populationGenomes: checkpoint.populationGenomes ?? null,
+    rngState: checkpoint.rngState ?? null,
+    status: checkpoint.status,
+  });
+  return `ck2_${fnv1a32(canonical, 2166136261)}${fnv1a32(canonical, 33554467)}`;
+}
+
+export function finalizeCheckpoint(
+  draft: Omit<TestingLoopCheckpoint, 'checkpointVersion' | 'integrityHash'>
+): TestingLoopCheckpoint {
+  const withVersion: Omit<TestingLoopCheckpoint, 'integrityHash'> = {
+    ...draft,
+    checkpointVersion: CHECKPOINT_SCHEMA_VERSION,
+    searchMode: draft.searchMode ?? resolveAlgorithmSearchMode(draft.algorithm),
+    totalConfigurationSpaceBig:
+      draft.totalConfigurationSpaceBig ?? String(draft.totalConfigurationSpace),
+    cursorIndexBig: draft.cursorIndexBig ?? String(draft.cursorIndex),
+  };
+  return {
+    ...withVersion,
+    integrityHash: computeCheckpointIntegrityHash(withVersion),
+  };
+}
+
+export interface CheckpointValidationResult {
+  valid: boolean;
+  status: 'valid' | 'migrated' | 'corrupt' | 'incompatible_version';
+  migratedFromVersion?: number;
+  checkpoint?: TestingLoopCheckpoint;
+  reason?: string;
+}
+
+export function validateAndMigrateCheckpoint(
+  raw: unknown
+): CheckpointValidationResult {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      valid: false,
+      status: 'corrupt',
+      reason: 'Checkpoint payload is missing or malformed.',
+    };
+  }
+  const cp = raw as Partial<TestingLoopCheckpoint>;
+  if (
+    typeof cp.testRunId !== 'string' ||
+    !cp.testRunId ||
+    typeof cp.strategyId !== 'string' ||
+    !cp.strategyId ||
+    typeof cp.configSpaceHash !== 'string' ||
+    !cp.configSpaceHash ||
+    typeof cp.algorithm !== 'string' ||
+    !Array.isArray(cp.testedFingerprints)
+  ) {
+    return {
+      valid: false,
+      status: 'corrupt',
+      reason: 'Checkpoint is missing required identity or fingerprint state.',
+    };
+  }
+
+  if (
+    typeof cp.cursorIndex !== 'number' ||
+    !Number.isFinite(cp.cursorIndex) ||
+    cp.cursorIndex < 0 ||
+    typeof cp.totalConfigurationSpace !== 'number' ||
+    !Number.isFinite(cp.totalConfigurationSpace) ||
+    cp.totalConfigurationSpace < 0 ||
+    typeof cp.remainingCombinations !== 'number' ||
+    !Number.isFinite(cp.remainingCombinations) ||
+    cp.remainingCombinations < 0
+  ) {
+    return {
+      valid: false,
+      status: 'corrupt',
+      reason: 'Checkpoint cursor or configuration space bounds are corrupted.',
+    };
+  }
+
+  if (cp.cursorIndexBig !== undefined) {
+    try {
+      const parsed = BigInt(cp.cursorIndexBig);
+      if (parsed < 0n) {
+        return {
+          valid: false,
+          status: 'corrupt',
+          reason: 'Checkpoint BigInt cursor cannot be negative.',
+        };
+      }
+    } catch {
+      return {
+        valid: false,
+        status: 'corrupt',
+        reason: 'Checkpoint BigInt cursor is not a valid integer.',
+      };
+    }
+  }
+
+  const version = cp.checkpointVersion;
+  if (version !== undefined) {
+    if (typeof version !== 'number' || !Number.isInteger(version) || version < 1) {
+      return {
+        valid: false,
+        status: 'corrupt',
+        reason: 'Checkpoint schema version is invalid.',
+      };
+    }
+    if (version > CHECKPOINT_SCHEMA_VERSION) {
+      return {
+        valid: false,
+        status: 'incompatible_version',
+        reason: `Checkpoint schema v${version} is newer than supported v${CHECKPOINT_SCHEMA_VERSION}. Reset checkpoint to run in this build.`,
+      };
+    }
+  }
+
+  // Legacy v1 migration path (no checkpointVersion or checkpointVersion === 1)
+  if (version === undefined || version < CHECKPOINT_SCHEMA_VERSION) {
+    const migrated = finalizeCheckpoint({
+      ...(cp as TestingLoopCheckpoint),
+      searchMode: cp.searchMode ?? resolveAlgorithmSearchMode(cp.algorithm),
+      totalConfigurationSpaceBig:
+        cp.totalConfigurationSpaceBig ?? String(cp.totalConfigurationSpace),
+      cursorIndexBig: cp.cursorIndexBig ?? String(cp.cursorIndex),
+    });
+    return {
+      valid: true,
+      status: 'migrated',
+      migratedFromVersion: version ?? 1,
+      checkpoint: migrated,
+    };
+  }
+
+  // v2 strict integrity hash check
+  if (typeof cp.integrityHash !== 'string' || !cp.integrityHash) {
+    return {
+      valid: false,
+      status: 'corrupt',
+      reason: 'Checkpoint v2 is missing its integrity hash.',
+    };
+  }
+  const { integrityHash: providedHash, ...withoutHash } = cp as TestingLoopCheckpoint;
+  const expectedHash = computeCheckpointIntegrityHash(withoutHash);
+  if (providedHash !== expectedHash) {
+    return {
+      valid: false,
+      status: 'corrupt',
+      reason: 'Checkpoint integrity hash verification failed (corrupted or tampered state).',
+    };
+  }
+
+  return {
+    valid: true,
+    status: 'valid',
+    checkpoint: cp as TestingLoopCheckpoint,
+  };
+}
 
 export function createTestRunId(prefix = 'loop'): string {
   const ts = Date.now().toString(36);
@@ -93,6 +330,7 @@ export interface TestingLoopValidationResult {
   error?: string;
   axes: OptimisationAxis[];
   totalConfigurationSpace: number;
+  totalConfigurationSpaceBig: string;
   effectivePlannedLimit: number;
 }
 
@@ -108,6 +346,7 @@ export function validateTestingLoopConfiguration(
       error: 'No strategy selected for testing loop execution.',
       axes: [],
       totalConfigurationSpace: 0,
+      totalConfigurationSpaceBig: '0',
       effectivePlannedLimit: 0,
     };
   }
@@ -117,6 +356,7 @@ export function validateTestingLoopConfiguration(
       error: `Strategy "${strategy.name}" has empty source code.`,
       axes: [],
       totalConfigurationSpace: 0,
+      totalConfigurationSpaceBig: '0',
       effectivePlannedLimit: 0,
     };
   }
@@ -129,6 +369,7 @@ export function validateTestingLoopConfiguration(
         : `Strategy "${strategy.name}" has unresolved compilation errors.`,
       axes: [],
       totalConfigurationSpace: 0,
+      totalConfigurationSpaceBig: '0',
       effectivePlannedLimit: 0,
     };
   }
@@ -138,6 +379,7 @@ export function validateTestingLoopConfiguration(
       valid: true,
       axes: [],
       totalConfigurationSpace: 1,
+      totalConfigurationSpaceBig: '1',
       effectivePlannedLimit: 1,
     };
   }
@@ -152,6 +394,7 @@ export function validateTestingLoopConfiguration(
           error: `Boolean parameter "${ax.label}" must include at least True or False.`,
           axes: [],
           totalConfigurationSpace: 0,
+          totalConfigurationSpaceBig: '0',
           effectivePlannedLimit: 0,
         };
       }
@@ -163,6 +406,7 @@ export function validateTestingLoopConfiguration(
         error: `Parameter "${ax.label}" must have step > 0.`,
         axes: [],
         totalConfigurationSpace: 0,
+        totalConfigurationSpaceBig: '0',
         effectivePlannedLimit: 0,
       };
     }
@@ -172,6 +416,7 @@ export function validateTestingLoopConfiguration(
         error: `Parameter "${ax.label}" end (${ax.end}) must be >= start (${ax.start}).`,
         axes: [],
         totalConfigurationSpace: 0,
+        totalConfigurationSpaceBig: '0',
         effectivePlannedLimit: 0,
       };
     }
@@ -185,17 +430,20 @@ export function validateTestingLoopConfiguration(
         'Configuration space is empty. Enable at least one tunable parameter axis in Plan (or select Single Configuration mode) before starting the testing loop.',
       axes: [],
       totalConfigurationSpace: 0,
+      totalConfigurationSpaceBig: '0',
       effectivePlannedLimit: 0,
     };
   }
 
+  const exactBig = computeBigIntCombinationSpace(axes);
   const totalConfigurationSpace = estimateTotalCombinationSpace(axes);
-  if (totalConfigurationSpace <= 0) {
+  if (exactBig <= 0n || totalConfigurationSpace <= 0) {
     return {
       valid: false,
       error: 'Configuration space produced zero valid parameter combinations.',
       axes: [],
       totalConfigurationSpace: 0,
+      totalConfigurationSpaceBig: '0',
       effectivePlannedLimit: 0,
     };
   }
@@ -207,6 +455,7 @@ export function validateTestingLoopConfiguration(
       error: 'Run limit must be at least 1 configuration.',
       axes,
       totalConfigurationSpace,
+      totalConfigurationSpaceBig: exactBig.toString(),
       effectivePlannedLimit: 0,
     };
   }
@@ -216,6 +465,7 @@ export function validateTestingLoopConfiguration(
     valid: true,
     axes,
     totalConfigurationSpace,
+    totalConfigurationSpaceBig: exactBig.toString(),
     effectivePlannedLimit: boundedLimit,
   };
 }
@@ -224,14 +474,24 @@ export function canResumeCheckpoint(
   checkpoint: TestingLoopCheckpoint | null | undefined,
   expectedSpaceHash: string
 ): boolean {
-  if (!checkpoint) return false;
-  if (checkpoint.configSpaceHash !== expectedSpaceHash) return false;
-  if (checkpoint.remainingCombinations <= 0) return false;
-  return (
-    checkpoint.status === 'paused' ||
-    checkpoint.status === 'completed' ||
-    checkpoint.status === 'cancelled'
-  );
+  const check = validateAndMigrateCheckpoint(checkpoint);
+  if (!check.valid || !check.checkpoint) return false;
+  const cp = check.checkpoint;
+  if (cp.configSpaceHash !== expectedSpaceHash) return false;
+  if (cp.status === 'exhausted' || cp.status === 'failed') return false;
+  if (cp.exhaustivelyTraversed) return false;
+  const hasBigRemaining = (() => {
+    try {
+      if (cp.totalConfigurationSpaceBig && cp.cursorIndexBig && resolveAlgorithmSearchMode(cp.algorithm) === 'exhaustive') {
+        return BigInt(cp.totalConfigurationSpaceBig) > BigInt(cp.cursorIndexBig);
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  })();
+  if (cp.remainingCombinations <= 0 && !hasBigRemaining) return false;
+  return cp.status === 'paused' || cp.status === 'completed' || cp.status === 'cancelled';
 }
 
 export function resolveLoopTerminalStatus(args: {
@@ -240,12 +500,15 @@ export function resolveLoopTerminalStatus(args: {
   paused: boolean;
   cancelled: boolean;
   failed: boolean;
+  searchMode?: TestingLoopSearchMode;
+  exhaustivelyTraversed?: boolean;
 }): {
   status: TestingLoopStatus;
   remainingCombinations: number;
   terminationReason: string;
 } {
   const remainingCombinations = Math.max(0, args.totalConfigurationSpace - args.testedCount);
+  const mode: TestingLoopSearchMode = args.searchMode ?? 'exhaustive';
 
   if (args.failed) {
     return {
@@ -261,7 +524,7 @@ export function resolveLoopTerminalStatus(args: {
       terminationReason:
         remainingCombinations > 0
           ? `Paused by user with ${remainingCombinations.toLocaleString()} untested configuration(s) remaining.`
-          : 'Paused after completing all planned configurations.',
+          : 'Paused after completing the active testing batch.',
     };
   }
   if (args.cancelled) {
@@ -271,17 +534,31 @@ export function resolveLoopTerminalStatus(args: {
       terminationReason: `Stopped early by user (${remainingCombinations.toLocaleString()} untested configuration(s) remaining).`,
     };
   }
-  if (remainingCombinations === 0) {
+  if (mode === 'heuristic') {
+    return {
+      status: 'completed',
+      remainingCombinations,
+      terminationReason:
+        remainingCombinations > 0
+          ? `Heuristic sampling batch completed (${args.testedCount.toLocaleString()} unique configurations tested; ${remainingCombinations.toLocaleString()} combinations remain in parameter space).`
+          : `Heuristic sampling batch completed (${args.testedCount.toLocaleString()} unique configurations tested).`,
+    };
+  }
+  const fullyExhausted =
+    args.exhaustivelyTraversed !== undefined
+      ? args.exhaustivelyTraversed
+      : remainingCombinations === 0;
+  if (fullyExhausted && remainingCombinations === 0) {
     return {
       status: 'exhausted',
       remainingCombinations: 0,
-      terminationReason: `All ${args.totalConfigurationSpace.toLocaleString()} configuration(s) in the defined space have been tested.`,
+      terminationReason: `All ${args.totalConfigurationSpace.toLocaleString()} configuration(s) in the defined space have been exhaustively tested.`,
     };
   }
   return {
     status: 'completed',
     remainingCombinations,
-    terminationReason: `Configured run cap completed cleanly; ${remainingCombinations.toLocaleString()} untested configuration(s) remain in space.`,
+    terminationReason: `Configured batch completed cleanly; ${remainingCombinations.toLocaleString()} untested configuration(s) remain in space.`,
   };
 }
 

@@ -55,7 +55,7 @@ const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = 3000;
+const PORT = Math.max(1, Number(process.env.PORT) || 3000);
 const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MB strict cap on upload/report endpoints
 const DEFAULT_DATA_DIR = path.join(__dirname, '.data');
 const MT5_SANDBOX_DIR = path.join(__dirname, '.mt5_sandbox');
@@ -2759,7 +2759,10 @@ export async function createApp(options?: {
   if (useVite) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        ...(process.env.DISABLE_HMR === 'true' ? { hmr: false, ws: false } : {}),
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);

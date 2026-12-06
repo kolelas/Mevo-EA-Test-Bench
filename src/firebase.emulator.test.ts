@@ -24,10 +24,19 @@ import {
   deleteUserCloudDataset,
   fetchUserCloudDatasetTicksWindow,
   loadUserCloudDatasets,
+  loadUserOptimisations,
   saveUserCloudDataset,
+  saveUserOptimisation,
   type UserCloudUploadPhase,
 } from './firebase';
-import type { DatasetInfo, TickQuoteProvenance, TickRecord } from './types/quant';
+import { finalizeCheckpoint } from './engine/testingLoop';
+import type {
+  DatasetInfo,
+  OptimisationRun,
+  OptimisationSearchSummary,
+  TickQuoteProvenance,
+  TickRecord,
+} from './types/quant';
 
 const PROJECT_ID = 'demo-mevo-quant-lab';
 const ADMIN_UID = 'admin_uid_dl';
@@ -693,3 +702,99 @@ test('Cloud Data Layer: deleteUserCloudDataset deletes the manifest and every ch
   );
   assert.equal(chunksSnap.size, 0);
 });
+
+test('Cloud Optimisation Archive: saveUserOptimisation & loadUserOptimisations retain >100 runs and >4000 fingerprints losslessly with partial-write protection', async () => {
+  const t1Db = traderDb(TRADER1_UID, 't1@example.com');
+  const t2Db = traderDb(TRADER2_UID, 't2@example.com');
+
+  const runs: OptimisationRun[] = Array.from({ length: 245 }, (_, idx) => ({
+    id: `OPT-${String(idx + 1).padStart(4, '0')}`,
+    passNumber: idx + 1,
+    params: { fast: 5 + (idx % 20), slow: 20 + idx },
+    netProfit: 100 + idx,
+    netProfitPct: 1 + idx * 0.1,
+    maxDrawdown: 50,
+    maxDrawdownPct: 0.5,
+    profitToDrawdownRatio: (100 + idx) / 50,
+    profitFactor: 1.5,
+    winRate: 55,
+    sharpeRatio: 1.2,
+    recoveryFactor: 2.0,
+    expectedPayoff: 10,
+    complexScore: 10 + idx,
+    criterionScore: 10 + idx,
+    totalTrades: 25,
+    winningTrades: 14,
+    bestTradePnl: 40,
+    configFingerprint: `cfg_opt_${String(idx + 1).padStart(5, '0')}`,
+  }));
+
+  const testedFingerprints = Array.from(
+    { length: 4520 },
+    (_, idx) => `cfg_fp_${String(idx + 1).padStart(5, '0')}`
+  );
+
+  const cp = finalizeCheckpoint({
+    testRunId: 'loop_emu_lossless',
+    strategyId: 'strat_emu_1',
+    symbol: 'EURUSD',
+    timeframe: 'H1',
+    algorithm: 'slow_complete',
+    criterion: 'profit_to_drawdown_max',
+    configSpaceHash: 'spc_emu1',
+    totalConfigurationSpace: 10_000,
+    remainingCombinations: 5_480,
+    testedFingerprints,
+    cursorIndex: 4520,
+    cursorIndexBig: '4520',
+    status: 'paused',
+    updatedAtUtc: '2026-12-05T12:00:00.000Z',
+  });
+
+  const summary: OptimisationSearchSummary = {
+    algorithm: 'slow_complete',
+    criterion: 'profit_to_drawdown_max',
+    totalPlanned: 4520,
+    totalExecuted: runs.length,
+    profitableCount: runs.length,
+    stoppedEarly: true,
+    foundProfitable: true,
+    elapsedMs: 1200,
+    testRunId: 'loop_emu_lossless',
+    loopStatus: 'paused',
+    totalConfigurationSpace: 10_000,
+    remainingCombinations: 5_480,
+    top10ByProfitToDrawdown: runs.slice(-10).reverse(),
+    runs,
+    checkpoint: cp,
+  };
+
+  // Simulated failure mid-write during commit_chunks leaves archiveComplete: false
+  await assert.rejects(() =>
+    saveUserOptimisation(TRADER1_UID, 'strat_emu_1', summary, {
+      firestoreDb: t1Db,
+      beforePhase: (phase) => {
+        if (phase === 'commit_chunks') {
+          throw new Error('Simulated chunk commit failure');
+        }
+      },
+    })
+  );
+
+  const midLoad = await loadUserOptimisations(TRADER1_UID, { firestoreDb: t1Db });
+  assert.equal(midLoad.strat_emu_1.archiveComplete, false);
+
+  // Full write succeeds cleanly and retains all 245 runs and all 4,520 fingerprints
+  await saveUserOptimisation(TRADER1_UID, 'strat_emu_1', summary, { firestoreDb: t1Db });
+  const loaded = await loadUserOptimisations(TRADER1_UID, { firestoreDb: t1Db });
+  const restored = loaded.strat_emu_1;
+  assert.ok(restored);
+  assert.equal(restored.archiveComplete, true);
+  assert.equal(restored.runs.length, 245);
+  assert.equal(restored.checkpoint?.testedFingerprints.length, 4520);
+  assert.equal(restored.runs[244].id, 'OPT-0245');
+
+  // Cross-user read on optimisation chunks is blocked by rules
+  await assert.rejects(() => loadUserOptimisations(TRADER1_UID, { firestoreDb: t2Db }));
+});
+

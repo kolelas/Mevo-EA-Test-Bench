@@ -37,13 +37,16 @@ import type {
   TickRecord,
   UserDatasetChunkRecord,
   UserDatasetCloudManifest,
+  UserOptimisationArchiveManifest,
+  UserOptimisationChunkRecord,
   UserProjectConfigRecord,
 } from './types/quant';
 import {
+  chunkOptimisationForCloud,
   chunkTicksColumnar,
   compactBacktestForCloud,
-  compactOptimisationForCloud,
   mergeArchiveChunkIndex,
+  reassembleOptimisationFromCloud,
   selectChunksForRange,
   stripUndefinedForFirestore,
   unpackColumnarChunk,
@@ -814,20 +817,41 @@ export async function deleteUserBacktest(uid: string, backtestId: string): Promi
   }
 }
 
+export type OptimisationArchiveWritePhase =
+  | 'prepare_manifest'
+  | 'commit_chunks'
+  | 'delete_stale'
+  | 'finalize_manifest';
+
 export async function loadUserOptimisations(
-  uid: string
+  uid: string,
+  options?: { firestoreDb?: Firestore }
 ): Promise<Record<string, OptimisationSearchSummary>> {
+  const targetDb = options?.firestoreDb ?? db;
   const path = `users/${uid}/optimisations`;
   try {
-    const q = query(collection(db, path), where('ownerId', '==', uid));
+    const q = query(collection(targetDb, path), where('ownerId', '==', uid));
     const snap = await getDocs(q);
     const out: Record<string, OptimisationSearchSummary> = {};
     for (const d of snap.docs) {
-      const data = d.data() as {
-        strategyId: string;
-        summaryPayload: OptimisationSearchSummary;
-      };
-      if (data.strategyId && data.summaryPayload) {
+      const data = d.data() as Partial<UserOptimisationArchiveManifest>;
+      if (!data.strategyId || !data.summaryPayload) continue;
+
+      const chunkIds = Array.isArray(data.chunkIds) ? data.chunkIds : [];
+      if (chunkIds.length > 0 || (typeof data.chunkCount === 'number' && data.chunkCount > 0)) {
+        const chunksPath = `users/${uid}/optimisations/${data.strategyId}/chunks`;
+        const chunkSnap = await getDocs(
+          query(collection(targetDb, chunksPath), where('ownerId', '==', uid))
+        );
+        const chunks = chunkSnap.docs.map((cd) => cd.data() as UserOptimisationChunkRecord);
+        const reassembled = reassembleOptimisationFromCloud({
+          manifestSummary: data.summaryPayload,
+          chunks,
+          expectedChunkIds: chunkIds,
+          archiveComplete: data.archiveComplete ?? true,
+        });
+        out[data.strategyId] = reassembled.summary;
+      } else {
         out[data.strategyId] = data.summaryPayload;
       }
     }
@@ -840,33 +864,127 @@ export async function loadUserOptimisations(
 export async function saveUserOptimisation(
   uid: string,
   strategyId: string,
-  summary: OptimisationSearchSummary
+  summary: OptimisationSearchSummary,
+  options?: {
+    firestoreDb?: Firestore;
+    beforePhase?: (phase: OptimisationArchiveWritePhase) => void | Promise<void>;
+  }
 ): Promise<void> {
+  const targetDb = options?.firestoreDb ?? db;
   const path = `users/${uid}/optimisations/${strategyId}`;
-  const ref = doc(db, 'users', uid, 'optimisations', strategyId);
-  const compact = compactOptimisationForCloud(summary);
+  const ref = doc(targetDb, 'users', uid, 'optimisations', strategyId);
+  const { manifestSummary, chunks, archiveFingerprint } = chunkOptimisationForCloud(summary);
+  const chunkIds = chunks.map((c) => c.chunkId);
   const evaluatedCount = Math.max(
     0,
     Number.isFinite(summary.totalExecuted) ? summary.totalExecuted : summary.runs?.length ?? 0
   );
+  const chunksPath = `users/${uid}/optimisations/${strategyId}/chunks`;
+
   try {
-    const snap = await getDoc(ref);
-    if (!snap.exists()) {
-      await setDoc(ref, {
-        ownerId: uid,
-        strategyId,
-        evaluatedCount,
-        summaryPayload: compact,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+    const [manifestSnap, existingChunkSnap] = await Promise.all([
+      runWithRetry(() => getDoc(ref)),
+      runWithRetry(() => getDocs(query(collection(targetDb, chunksPath), where('ownerId', '==', uid)))),
+    ]);
+    const existingChunkIds = new Set<string>(existingChunkSnap.docs.map((d) => d.id));
+    const plannedSet = new Set<string>(chunkIds);
+    const staleChunkIds = Array.from(existingChunkIds).filter((id) => !plannedSet.has(id));
+
+    // Phase 1: Mark archiveComplete: false BEFORE modifying subcollection chunks
+    await options?.beforePhase?.('prepare_manifest');
+    const pendingPayload: OptimisationSearchSummary = {
+      ...manifestSummary,
+      archiveComplete: false,
+    };
+    if (!manifestSnap.exists()) {
+      await runWithRetry(() =>
+        setDoc(ref, {
+          ownerId: uid,
+          strategyId,
+          evaluatedCount,
+          summaryPayload: pendingPayload,
+          chunkCount: chunks.length,
+          chunkIds,
+          archiveComplete: false,
+          archiveFingerprint,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
     } else {
-      await updateDoc(ref, {
-        evaluatedCount,
-        summaryPayload: compact,
-        updatedAt: serverTimestamp(),
+      await runWithRetry(() =>
+        updateDoc(ref, {
+          evaluatedCount,
+          summaryPayload: pendingPayload,
+          chunkCount: chunks.length,
+          chunkIds,
+          archiveComplete: false,
+          archiveFingerprint,
+          updatedAt: serverTimestamp(),
+        })
+      );
+    }
+
+    // Phase 2: Commit bounded chunks in atomic batches
+    await options?.beforePhase?.('commit_chunks');
+    const CHUNKS_PER_BATCH = 20;
+    for (let i = 0; i < chunks.length; i += CHUNKS_PER_BATCH) {
+      const slice = chunks.slice(i, i + CHUNKS_PER_BATCH);
+      await runWithRetry(async () => {
+        const batch = writeBatch(targetDb);
+        for (const ch of slice) {
+          const chRef = doc(targetDb, 'users', uid, 'optimisations', strategyId, 'chunks', ch.chunkId);
+          const body: UserOptimisationChunkRecord = stripUndefinedForFirestore({
+            ownerId: uid,
+            strategyId,
+            chunkId: ch.chunkId,
+            chunkIndex: ch.chunkIndex,
+            chunkType: ch.chunkType,
+            count: ch.count,
+            ...(ch.chunkType === 'runs' ? { runs: ch.runs || [] } : { fingerprints: ch.fingerprints || [] }),
+          });
+          if (existingChunkIds.has(ch.chunkId)) {
+            batch.update(chRef, {
+              chunkIndex: body.chunkIndex,
+              chunkType: body.chunkType,
+              count: body.count,
+              runs: ch.chunkType === 'runs' ? (body.runs || []) : deleteField(),
+              fingerprints: ch.chunkType === 'fingerprints' ? (body.fingerprints || []) : deleteField(),
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            batch.set(chRef, {
+              ...body,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+        }
+        await batch.commit();
       });
     }
+
+    // Phase 3: Remove stale chunk documents from any earlier larger run
+    if (staleChunkIds.length > 0) {
+      await options?.beforePhase?.('delete_stale');
+      for (let i = 0; i < staleChunkIds.length; i += 100) {
+        const batch = writeBatch(targetDb);
+        for (const staleId of staleChunkIds.slice(i, i + 100)) {
+          batch.delete(doc(targetDb, 'users', uid, 'optimisations', strategyId, 'chunks', staleId));
+        }
+        await runWithRetry(() => batch.commit());
+      }
+    }
+
+    // Phase 4: Mark archiveComplete: true only after all chunks & cleanup succeed
+    await options?.beforePhase?.('finalize_manifest');
+    await runWithRetry(() =>
+      updateDoc(ref, {
+        summaryPayload: manifestSummary,
+        archiveComplete: true,
+        updatedAt: serverTimestamp(),
+      })
+    );
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
   }

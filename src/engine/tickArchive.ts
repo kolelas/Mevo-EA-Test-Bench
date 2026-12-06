@@ -4,9 +4,11 @@ import type {
   EquityPoint,
   MarketArchiveChunkIndexEntry,
   MarketArchiveChunkRecord,
+  OptimisationRun,
   OptimisationSearchSummary,
   TickQuoteProvenance,
   TickRecord,
+  UserOptimisationChunkRecord,
 } from '../types/quant';
 import { inferTickQuoteProvenance } from './marketData';
 
@@ -491,7 +493,9 @@ export function compactOptimisationForCloud(
     ? {
         ...summary.checkpoint,
         testedFingerprints: (summary.checkpoint.testedFingerprints || []).slice(-4000),
-        populationGenomes: (summary.checkpoint.populationGenomes || []).slice(0, 72),
+        ...(Array.isArray(summary.checkpoint.populationGenomes)
+          ? { populationGenomes: summary.checkpoint.populationGenomes.slice(0, 72) }
+          : {}),
       }
     : undefined;
 
@@ -501,4 +505,146 @@ export function compactOptimisationForCloud(
     top10ByProfitToDrawdown: (summary.top10ByProfitToDrawdown || []).slice(0, 10),
     ...(compactedCheckpoint ? { checkpoint: compactedCheckpoint } : {}),
   });
+}
+
+export const OPTIMISATION_RUNS_PER_CHUNK = 200;
+export const OPTIMISATION_FINGERPRINTS_PER_CHUNK = 4_000;
+
+function computeOptimisationArchiveFingerprint(
+  summary: OptimisationSearchSummary,
+  runCount: number,
+  fpCount: number
+): string {
+  const payload = JSON.stringify({
+    testRunId: summary.testRunId || '',
+    algorithm: summary.algorithm,
+    loopStatus: summary.loopStatus || '',
+    runCount,
+    fpCount,
+    firstRunId: summary.runs?.[0]?.id || '',
+    lastRunId: summary.runs?.[Math.max(0, runCount - 1)]?.id || '',
+    firstFp: summary.checkpoint?.testedFingerprints?.[0] || '',
+    lastFp: summary.checkpoint?.testedFingerprints?.[Math.max(0, fpCount - 1)] || '',
+    cursorIndexBig:
+      summary.checkpoint?.cursorIndexBig ?? String(summary.checkpoint?.cursorIndex ?? 0),
+  });
+  let h = 2166136261;
+  for (let i = 0; i < payload.length; i++) {
+    h ^= payload.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return `optarch_${(h >>> 0).toString(36).padStart(7, '0')}`;
+}
+
+export function chunkOptimisationForCloud(
+  summary: OptimisationSearchSummary
+): {
+  manifestSummary: OptimisationSearchSummary;
+  chunks: UserOptimisationChunkRecord[];
+  archiveFingerprint: string;
+} {
+  const allRuns = summary.runs || [];
+  const allFingerprints = summary.checkpoint?.testedFingerprints || [];
+  const chunks: UserOptimisationChunkRecord[] = [];
+  let seq = 0;
+
+  for (let i = 0, part = 0; i < allRuns.length; i += OPTIMISATION_RUNS_PER_CHUNK, part++) {
+    const slice = stripUndefinedForFirestore(
+      allRuns.slice(i, i + OPTIMISATION_RUNS_PER_CHUNK)
+    );
+    chunks.push({
+      chunkId: `runs_p${String(part).padStart(3, '0')}`,
+      chunkIndex: seq++,
+      chunkType: 'runs',
+      count: slice.length,
+      runs: slice,
+    });
+  }
+
+  for (let i = 0, part = 0; i < allFingerprints.length; i += OPTIMISATION_FINGERPRINTS_PER_CHUNK, part++) {
+    const slice = allFingerprints.slice(i, i + OPTIMISATION_FINGERPRINTS_PER_CHUNK);
+    chunks.push({
+      chunkId: `fp_p${String(part).padStart(3, '0')}`,
+      chunkIndex: seq++,
+      chunkType: 'fingerprints',
+      count: slice.length,
+      fingerprints: slice,
+    });
+  }
+
+  const archiveFingerprint = computeOptimisationArchiveFingerprint(
+    summary,
+    allRuns.length,
+    allFingerprints.length
+  );
+  const compactManifest = compactOptimisationForCloud(summary);
+  const manifestSummary: OptimisationSearchSummary = stripUndefinedForFirestore({
+    ...compactManifest,
+    archiveChunkCount: chunks.length,
+    archiveComplete: true,
+    archiveFingerprint,
+  });
+
+  return {
+    manifestSummary,
+    chunks,
+    archiveFingerprint,
+  };
+}
+
+export function reassembleOptimisationFromCloud(params: {
+  manifestSummary: OptimisationSearchSummary;
+  chunks: UserOptimisationChunkRecord[];
+  expectedChunkIds?: string[];
+  archiveComplete?: boolean;
+}): {
+  summary: OptimisationSearchSummary;
+  complete: boolean;
+  missingChunkIds: string[];
+} {
+  const { manifestSummary, chunks, expectedChunkIds = [], archiveComplete = true } = params;
+  const byId = new Map<string, UserOptimisationChunkRecord>();
+  for (const ch of chunks) {
+    if (ch && ch.chunkId) byId.set(ch.chunkId, ch);
+  }
+
+  const missingChunkIds = expectedChunkIds.filter((id) => !byId.has(id));
+  const sortedChunks = Array.from(byId.values()).sort(
+    (a, b) => a.chunkIndex - b.chunkIndex || a.chunkId.localeCompare(b.chunkId)
+  );
+
+  const restoredRuns: OptimisationRun[] = [];
+  const restoredFingerprints: string[] = [];
+
+  for (const ch of sortedChunks) {
+    if (ch.chunkType === 'runs' && Array.isArray(ch.runs)) {
+      restoredRuns.push(...ch.runs);
+    } else if (ch.chunkType === 'fingerprints' && Array.isArray(ch.fingerprints)) {
+      restoredFingerprints.push(...ch.fingerprints);
+    }
+  }
+
+  const complete = Boolean(archiveComplete && missingChunkIds.length === 0);
+  const runs = restoredRuns.length > 0 ? restoredRuns : manifestSummary.runs || [];
+  const checkpoint = manifestSummary.checkpoint
+    ? {
+        ...manifestSummary.checkpoint,
+        testedFingerprints:
+          restoredFingerprints.length > 0
+            ? restoredFingerprints
+            : manifestSummary.checkpoint.testedFingerprints || [],
+      }
+    : undefined;
+
+  return {
+    summary: {
+      ...manifestSummary,
+      runs,
+      ...(checkpoint ? { checkpoint } : {}),
+      archiveComplete: complete,
+      archiveChunkCount: sortedChunks.length,
+    },
+    complete,
+    missingChunkIds,
+  };
 }

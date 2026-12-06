@@ -62,11 +62,17 @@ import {
 import { computeConfigFingerprint } from './workspaceHelpers';
 import {
   attachRunTraceability,
+  clampBigIntToNumber,
+  computeBigIntCombinationSpace,
   computeConfigSpaceHash,
   createTestRunId,
+  decodeMixedRadixCandidate,
+  finalizeCheckpoint,
+  resolveAlgorithmSearchMode,
   resolveDatasetId,
   resolveDatasetVersion,
   resolveLoopTerminalStatus,
+  validateAndMigrateCheckpoint,
 } from './testingLoop';
 
 interface OpenPosition {
@@ -2056,6 +2062,7 @@ export async function runOptimisationSearchAsync(
   const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const algorithm: OptimizationAlgorithm = options.algorithm ?? 'slow_complete';
   const criterion: OptimizationCriterion = options.criterion ?? 'complex_max';
+  const searchMode = resolveAlgorithmSearchMode(algorithm);
 
   const cleanBaseParams = sanitizeParamsToStrategy(strategy, baseConfig.params);
   const cleanConfig: BacktestConfig = { ...baseConfig, params: cleanBaseParams };
@@ -2064,13 +2071,59 @@ export async function runOptimisationSearchAsync(
     (a) => a.key && allowedKeys.has(a.key) && a.values.length > 0
   );
 
-  const testRunId =
-    options.resumeCheckpoint?.testRunId || options.testRunId || createTestRunId('loop');
   const datasetId = resolveDatasetId(dataset);
   const datasetVersion = resolveDatasetVersion(dataset);
   const spaceHash =
     options.configSpaceHash ||
     computeConfigSpaceHash(strategy.id, cleanConfig, algorithm, validAxes);
+
+  let validatedCheckpoint: TestingLoopCheckpoint | null = null;
+  if (options.resumeCheckpoint) {
+    const cpValidation = validateAndMigrateCheckpoint(options.resumeCheckpoint);
+    if (!cpValidation.valid || !cpValidation.checkpoint) {
+      const failedRunId = options.resumeCheckpoint.testRunId || options.testRunId || createTestRunId('loop');
+      return {
+        runs: [],
+        top10ByProfitToDrawdown: [],
+        algorithm,
+        criterion,
+        searchMode,
+        totalPlanned: 0,
+        totalExecuted: 0,
+        profitableCount: 0,
+        stoppedEarly: true,
+        foundProfitable: false,
+        elapsedMs: 1,
+        testRunId: failedRunId,
+        loopStatus: 'failed',
+        terminationReason: cpValidation.reason || 'Checkpoint failed schema or integrity validation.',
+        totalConfigurationSpace: 0,
+        totalConfigurationSpaceBig: '0',
+        remainingCombinations: 0,
+        appVersion: MEVO_APP_VERSION,
+        datasetId,
+        datasetVersion,
+        strategyId: strategy.id,
+        strategyName: strategy.name,
+        symbol: cleanConfig.symbol,
+        timeframe: cleanConfig.timeframe,
+        dateFrom: cleanConfig.dateFrom,
+        dateTo: cleanConfig.dateTo,
+        initialCapital: cleanConfig.initialCapital,
+        modellingMode: resolveModellingMode(cleanConfig),
+        provider: dataset.provider,
+        provenanceType: dataset.provenanceType,
+        quoteProvenance: dataset.quoteProvenance,
+        isSyntheticData: dataset.isSynthetic,
+        datasetFingerprint: dataset.dataQualityReport?.fingerprint ?? dataset.cloudFingerprint,
+        createdAt: new Date().toISOString(),
+      };
+    }
+    validatedCheckpoint = cpValidation.checkpoint;
+  }
+
+  const testRunId =
+    validatedCheckpoint?.testRunId || options.testRunId || createTestRunId('loop');
 
   // Strict non-synthetic empty-ticks guard
   if (!dataset.isSynthetic && ticks.length === 0) {
@@ -2080,6 +2133,7 @@ export async function runOptimisationSearchAsync(
       top10ByProfitToDrawdown: [],
       algorithm,
       criterion,
+      searchMode,
       totalPlanned: 0,
       totalExecuted: 0,
       profitableCount: 0,
@@ -2090,6 +2144,7 @@ export async function runOptimisationSearchAsync(
       loopStatus: 'failed',
       terminationReason: emptyErrReason,
       totalConfigurationSpace: 0,
+      totalConfigurationSpaceBig: '0',
       remainingCombinations: 0,
       appVersion: MEVO_APP_VERSION,
       datasetId,
@@ -2118,6 +2173,7 @@ export async function runOptimisationSearchAsync(
       top10ByProfitToDrawdown: [],
       algorithm,
       criterion,
+      searchMode,
       totalPlanned: 0,
       totalExecuted: 0,
       profitableCount: 0,
@@ -2129,6 +2185,7 @@ export async function runOptimisationSearchAsync(
       terminationReason:
         'Configuration space is empty: enable at least one parameter axis before running the testing loop.',
       totalConfigurationSpace: 0,
+      totalConfigurationSpaceBig: '0',
       remainingCombinations: 0,
       appVersion: MEVO_APP_VERSION,
       datasetId,
@@ -2160,8 +2217,8 @@ export async function runOptimisationSearchAsync(
   const indicatorCache = createIndicatorCache();
 
   const matchingCheckpoint =
-    options.resumeCheckpoint && options.resumeCheckpoint.configSpaceHash === spaceHash
-      ? options.resumeCheckpoint
+    validatedCheckpoint && validatedCheckpoint.configSpaceHash === spaceHash
+      ? validatedCheckpoint
       : null;
 
   const seenFingerprints = new Set<string>(matchingCheckpoint?.testedFingerprints || []);
@@ -2199,16 +2256,45 @@ export async function runOptimisationSearchAsync(
     }
   }
 
-  const totalSpace =
-    algorithm === 'disabled'
-      ? 1
-      : options.totalConfigurationSpace ??
-        validAxes.reduce((acc, a) => Math.min(10_000_000, acc * a.values.length), 1);
+  const totalSpaceBig: bigint = (() => {
+    if (algorithm === 'disabled') return 1n;
+    if (options.totalConfigurationSpaceBig) {
+      try {
+        const parsed = BigInt(options.totalConfigurationSpaceBig);
+        if (parsed > 0n) return parsed;
+      } catch {
+        // Fallback to exact BigInt calculation from axes
+      }
+    }
+    if (typeof options.totalConfigurationSpace === 'number' && options.totalConfigurationSpace > 0) {
+      const computed = computeBigIntCombinationSpace(validAxes);
+      return computed > BigInt(options.totalConfigurationSpace)
+        ? computed
+        : BigInt(Math.floor(options.totalConfigurationSpace));
+    }
+    return computeBigIntCombinationSpace(validAxes);
+  })();
+  const totalSpace = clampBigIntToNumber(totalSpaceBig);
 
+  const requestedBatch = Math.max(1, Math.floor(options.maxCombinations || 1));
   let totalPlanned =
-    algorithm === 'disabled' ? 1 : Math.min(Math.max(1, options.maxCombinations), totalSpace);
+    algorithm === 'disabled' ? 1 : Math.min(requestedBatch, totalSpace);
   let generationsCompleted = matchingCheckpoint?.generation ?? 1;
-  let cursorIndex = matchingCheckpoint?.cursorIndex ?? 0;
+  let cursorBig: bigint = (() => {
+    if (!matchingCheckpoint) return 0n;
+    try {
+      const parsed = BigInt(
+        matchingCheckpoint.cursorIndexBig ?? String(matchingCheckpoint.cursorIndex)
+      );
+      return parsed >= 0n ? parsed : 0n;
+    } catch {
+      return BigInt(Math.max(0, matchingCheckpoint.cursorIndex));
+    }
+  })();
+  let cursorIndex = clampBigIntToNumber(cursorBig);
+  let priorityCursor = matchingCheckpoint?.priorityCursor ?? 0;
+  let drawAttemptCursor = matchingCheckpoint?.drawAttemptCursor ?? 0;
+  let exhaustivelyTraversed = Boolean(matchingCheckpoint?.exhaustivelyTraversed);
   let pausedRequested = false;
   let cancelledRequested = false;
   let savedPopulationGenomes: number[][] | undefined = matchingCheckpoint?.populationGenomes;
@@ -2287,8 +2373,10 @@ export async function runOptimisationSearchAsync(
       );
       const run = buildOptimisationRun(runs.length + 1, { ...cleanBaseParams }, res, criterion, 1);
       recordRun(run);
+      cursorBig = 1n;
       cursorIndex = 1;
     }
+    exhaustivelyTraversed = cursorBig >= totalSpaceBig;
     onProgress?.({
       executed: runs.length,
       totalPlanned: 1,
@@ -2298,10 +2386,20 @@ export async function runOptimisationSearchAsync(
       generation: 1,
     });
   } else if (algorithm === 'genetic') {
-    const budget = Math.min(runs.length + Math.max(1, options.maxCombinations), totalSpace);
+    const remainingBig =
+      totalSpaceBig > BigInt(seenFingerprints.size)
+        ? totalSpaceBig - BigInt(seenFingerprints.size)
+        : 0n;
+    const batchBudget = Math.min(requestedBatch, clampBigIntToNumber(remainingBig));
+    const budget = runs.length + Math.max(0, batchBudget);
     totalPlanned = budget;
-    const popSize = Math.min(budget, Math.max(16, Math.min(72, Math.round(Math.sqrt(budget) * 1.5))));
-    const prng = createStatefulPrng(savedRngState ?? validAxes.length * 997 + totalSpace);
+    const popSize = Math.min(
+      Math.max(1, budget),
+      Math.max(16, Math.min(72, Math.round(Math.sqrt(Math.max(1, budget)) * 1.5)))
+    );
+    const prng = createStatefulPrng(
+      savedRngState ?? ((validAxes.length * 997 + clampBigIntToNumber(totalSpaceBig)) >>> 0 || 997)
+    );
     const rng = prng.next;
     const seenGenomes = new Set<string>();
 
@@ -2312,6 +2410,7 @@ export async function runOptimisationSearchAsync(
 
     const randomValidGenome = (): number[] | null => {
       for (let attempt = 0; attempt < 60; attempt++) {
+        drawAttemptCursor++;
         const g = validAxes.map((a) => Math.floor(rng() * a.values.length));
         const gKey = genomeKey(g);
         if (seenGenomes.has(gKey)) continue;
@@ -2369,7 +2468,8 @@ export async function runOptimisationSearchAsync(
       if (seenFingerprints.has(fp)) continue;
 
       passCounter++;
-      cursorIndex = passCounter;
+      cursorBig += 1n;
+      cursorIndex = clampBigIntToNumber(cursorBig);
       const res = runBacktest(
         strategy,
         dataset,
@@ -2427,7 +2527,8 @@ export async function runOptimisationSearchAsync(
 
         seenGenomes.add(key);
         passCounter++;
-        cursorIndex = passCounter;
+        cursorBig += 1n;
+        cursorIndex = clampBigIntToNumber(cursorBig);
         const res = runBacktest(
           strategy,
           dataset,
@@ -2456,7 +2557,8 @@ export async function runOptimisationSearchAsync(
         if (seenFingerprints.has(fp)) continue;
 
         passCounter++;
-        cursorIndex = passCounter;
+        cursorBig += 1n;
+        cursorIndex = clampBigIntToNumber(cursorBig);
         const res = runBacktest(
           strategy,
           dataset,
@@ -2476,13 +2578,13 @@ export async function runOptimisationSearchAsync(
       const addedSinceLastGen = nextPop.length > eliteCount;
       population = nextPop;
       if (!addedSinceLastGen && !stoppedEarly) {
-        // Space exhausted: no unique valid offspring or random genomes remain
         break;
       }
     }
 
     savedPopulationGenomes = population.map((p) => p.genome);
     savedRngState = prng.getState();
+    exhaustivelyTraversed = false;
 
     onProgress?.({
       executed: runs.length,
@@ -2492,44 +2594,128 @@ export async function runOptimisationSearchAsync(
       bestScore,
       generation: generationsCompleted,
     });
-  } else {
-    const useMonteCarlo = algorithm === 'monte_carlo' || algorithm === 'gemini_ai';
+  } else if (algorithm === 'monte_carlo' || algorithm === 'gemini_ai') {
     const sanitizedPriority =
       algorithm === 'gemini_ai' && Array.isArray(options.priorityCombinations)
         ? options.priorityCombinations.map((p) => sanitizeParamsToStrategy(strategy, p))
-        : undefined;
-    const requestedBatch = Math.max(1, options.maxCombinations);
-    const targetTotalRuns = Math.min(runs.length + requestedBatch, totalSpace);
-    const desiredPoolSize = Math.max(
-      2048,
-      targetTotalRuns + requestedBatch + 128,
-      cursorIndex + requestedBatch * 2 + 128
+        : [];
+    const remainingSpaceNum = clampBigIntToNumber(
+      totalSpaceBig > BigInt(seenFingerprints.size)
+        ? totalSpaceBig - BigInt(seenFingerprints.size)
+        : 0n
     );
-    const candidateCap = Math.min(totalSpace, desiredPoolSize, 50_000);
-    const combos = useMonteCarlo
-      ? generateMonteCarloCombinations(
-          validAxes,
-          cleanBaseParams,
-          candidateCap,
-          options.seed ?? (algorithm === 'gemini_ai' ? 88421 : 777123),
-          sanitizedPriority
-        )
-      : generateParameterCombinations(validAxes, cleanBaseParams, candidateCap);
+    const batchTarget = Math.min(requestedBatch, remainingSpaceNum);
+    totalPlanned = runs.length + batchTarget;
 
-    totalPlanned = Math.min(targetTotalRuns, combos.length);
-
+    const baseSeed =
+      (options.seed ?? (algorithm === 'gemini_ai' ? 88421 : 777123)) + validAxes.length * 131;
+    const prng = createStatefulPrng(savedRngState ?? baseSeed);
     let passCounter = runs.length;
-    const startIdx = matchingCheckpoint ? Math.min(cursorIndex, combos.length) : 0;
+    let batchEvaluated = 0;
 
-    for (let i = startIdx; i < combos.length && runs.length < targetTotalRuns; i++) {
+    // 1) Replay any untested Gemini AI priority hypotheses from persisted cursor
+    while (
+      priorityCursor < sanitizedPriority.length &&
+      batchEvaluated < batchTarget &&
+      !stoppedEarly
+    ) {
       if (checkStopSignals()) break;
-      cursorIndex = i + 1;
-
-      const params = combos[i];
+      const params = sanitizedPriority[priorityCursor];
+      priorityCursor++;
+      if (isInvalidFastSlowPair(params)) continue;
       const fp = computeConfigFingerprint({ ...cleanConfig, params }, strategy.id);
       if (seenFingerprints.has(fp)) continue;
 
       passCounter++;
+      batchEvaluated++;
+      cursorBig += 1n;
+      cursorIndex = clampBigIntToNumber(cursorBig);
+      const res = runBacktest(
+        strategy,
+        dataset,
+        ticks,
+        { ...cleanConfig, params },
+        precomputedBars,
+        precomputedTicksByBar,
+        precomputedAskBounds,
+        true,
+        indicatorCache
+      );
+      recordRun(buildOptimisationRun(passCounter, params, res, criterion));
+      if (stoppedEarly) break;
+      await maybeYield(runs.length, totalPlanned);
+    }
+
+    // 2) Incremental bounded random draws from stateful PRNG (never truncated at 50,000)
+    const maxStalledDraws = Math.max(batchTarget * 12, 2000);
+    let drawAttempts = 0;
+    while (batchEvaluated < batchTarget && drawAttempts < maxStalledDraws && !stoppedEarly) {
+      if (checkStopSignals()) break;
+      drawAttempts++;
+      drawAttemptCursor++;
+      const candidate: Record<string, StrategyParamValue> = { ...cleanBaseParams };
+      for (let d = 0; d < validAxes.length; d++) {
+        const vals = validAxes[d].values;
+        const idx = Math.floor(prng.next() * vals.length);
+        candidate[validAxes[d].key] = vals[idx];
+      }
+      savedRngState = prng.getState();
+
+      if (isInvalidFastSlowPair(candidate)) continue;
+      const fp = computeConfigFingerprint({ ...cleanConfig, params: candidate }, strategy.id);
+      if (seenFingerprints.has(fp)) continue;
+
+      passCounter++;
+      batchEvaluated++;
+      cursorBig += 1n;
+      cursorIndex = clampBigIntToNumber(cursorBig);
+      const res = runBacktest(
+        strategy,
+        dataset,
+        ticks,
+        { ...cleanConfig, params: candidate },
+        precomputedBars,
+        precomputedTicksByBar,
+        precomputedAskBounds,
+        true,
+        indicatorCache
+      );
+      recordRun(buildOptimisationRun(passCounter, candidate, res, criterion));
+      if (stoppedEarly) break;
+      await maybeYield(runs.length, totalPlanned);
+    }
+
+    savedRngState = prng.getState();
+    exhaustivelyTraversed = false;
+    onProgress?.({
+      executed: runs.length,
+      totalPlanned,
+      profitableCount,
+      bestNetProfit,
+      bestScore,
+    });
+  } else {
+    // Exhaustive Grid (slow_complete): O(axes.length) mixed-radix streaming beyond 50,000
+    const remainingGridBig = totalSpaceBig > cursorBig ? totalSpaceBig - cursorBig : 0n;
+    const remainingGridCap = clampBigIntToNumber(remainingGridBig);
+    const batchTarget = Math.min(requestedBatch, remainingGridCap);
+    totalPlanned = runs.length + batchTarget;
+
+    let passCounter = runs.length;
+    let batchEvaluated = 0;
+
+    while (cursorBig < totalSpaceBig && batchEvaluated < batchTarget && !stoppedEarly) {
+      if (checkStopSignals()) break;
+      const params = decodeMixedRadixCandidate(cursorBig, validAxes, cleanBaseParams);
+      cursorBig += 1n;
+      cursorIndex = clampBigIntToNumber(cursorBig);
+
+      if (isInvalidFastSlowPair(params)) continue;
+      const fp = computeConfigFingerprint({ ...cleanConfig, params }, strategy.id);
+      if (seenFingerprints.has(fp)) continue;
+
+      passCounter++;
+      batchEvaluated++;
       const res = runBacktest(
         strategy,
         dataset,
@@ -2558,6 +2744,7 @@ export async function runOptimisationSearchAsync(
       await maybeYield(runs.length, totalPlanned);
     }
 
+    exhaustivelyTraversed = cursorBig >= totalSpaceBig;
     onProgress?.({
       executed: runs.length,
       totalPlanned,
@@ -2608,26 +2795,38 @@ export async function runOptimisationSearchAsync(
 
   const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const nowIso = new Date().toISOString();
+  const effectiveTestedCount =
+    searchMode === 'exhaustive' && exhaustivelyTraversed
+      ? totalSpace
+      : seenFingerprints.size;
   const terminal = resolveLoopTerminalStatus({
-    testedCount: seenFingerprints.size,
+    testedCount: effectiveTestedCount,
     totalConfigurationSpace: totalSpace,
     paused: pausedRequested,
     cancelled: cancelledRequested,
     failed: false,
+    searchMode,
+    exhaustivelyTraversed,
   });
 
-  const checkpoint: TestingLoopCheckpoint = {
+  const checkpoint = finalizeCheckpoint({
     testRunId,
     strategyId: strategy.id,
     symbol: cleanConfig.symbol,
     timeframe: cleanConfig.timeframe,
     algorithm,
     criterion,
+    searchMode,
     configSpaceHash: spaceHash,
     totalConfigurationSpace: totalSpace,
+    totalConfigurationSpaceBig: totalSpaceBig.toString(),
     remainingCombinations: terminal.remainingCombinations,
     testedFingerprints: Array.from(seenFingerprints),
     cursorIndex,
+    cursorIndexBig: cursorBig.toString(),
+    priorityCursor,
+    drawAttemptCursor,
+    exhaustivelyTraversed,
     ...(algorithm === 'genetic' ? { generation: generationsCompleted } : {}),
     ...(savedPopulationGenomes ? { populationGenomes: savedPopulationGenomes } : {}),
     ...(savedRngState !== undefined ? { rngState: savedRngState } : {}),
@@ -2635,13 +2834,14 @@ export async function runOptimisationSearchAsync(
     terminationReason: terminal.terminationReason,
     ...(pausedRequested ? { pausedAtUtc: nowIso } : {}),
     updatedAtUtc: nowIso,
-  };
+  });
 
   return {
     runs,
     top10ByProfitToDrawdown,
     algorithm,
     criterion,
+    searchMode,
     totalPlanned,
     totalExecuted: runs.length,
     ...(algorithm === 'genetic' ? { generationsCompleted } : {}),
@@ -2654,6 +2854,7 @@ export async function runOptimisationSearchAsync(
     loopStatus: terminal.status,
     terminationReason: terminal.terminationReason,
     totalConfigurationSpace: totalSpace,
+    totalConfigurationSpaceBig: totalSpaceBig.toString(),
     remainingCombinations: terminal.remainingCombinations,
     appVersion: MEVO_APP_VERSION,
     datasetId,

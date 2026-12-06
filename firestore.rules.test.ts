@@ -98,6 +98,24 @@ function canUserAccess(opts: {
     return { allowed: true, reason: 'owner private dataset access' };
   }
 
+  if (collection === 'user_optimisation_chunks') {
+    if (!targetUserId || (auth.uid !== targetUserId && !isAdmin)) {
+      return { allowed: false, reason: 'PERMISSION_DENIED: cross-user optimisation chunk access denied' };
+    }
+    if ((op === 'create' || op === 'update') && incoming) {
+      if (incoming.chunkType === 'runs' && Array.isArray(incoming.runs) && incoming.runs.length > 500) {
+        return { allowed: false, reason: 'PERMISSION_DENIED: oversized optimisation run chunk' };
+      }
+      if (incoming.chunkType === 'fingerprints' && Array.isArray(incoming.fingerprints) && incoming.fingerprints.length > 5000) {
+        return { allowed: false, reason: 'PERMISSION_DENIED: oversized optimisation fingerprint chunk' };
+      }
+      if (incoming.chunkType === 'runs' && 'fingerprints' in incoming) {
+        return { allowed: false, reason: 'PERMISSION_DENIED: mixed runs and fingerprints fields' };
+      }
+    }
+    return { allowed: true, reason: 'owner/admin optimisation chunk access' };
+  }
+
   if (collection === 'admin_config' || collection === 'supervisor_logs') {
     return isAdmin ? { allowed: true, reason: 'admin' } : { allowed: false, reason: 'PERMISSION_DENIED: admin-only resource' };
   }
@@ -250,6 +268,43 @@ test('Firestore Rules Structure & Dirty Dozen Security TDD', () => {
   );
   assert.equal(
     canUserAccess({ collection: 'user_datasets', op: 'get', auth: trader, targetUserId: 'trader_1', docId: 'CUSTOM_EUR' }).allowed,
+    true
+  );
+
+  // User optimisation chunk protections
+  assert.ok(rulesContent.includes('match /chunks/{chunkId}'));
+  assert.ok(rulesContent.includes('isValidUserOptimisationChunk'));
+  assert.equal(
+    canUserAccess({
+      collection: 'user_optimisation_chunks',
+      op: 'create',
+      auth: trader,
+      targetUserId: 'trader_2',
+      docId: 'runs_p000',
+      incoming: { chunkType: 'runs', runs: [] },
+    }).allowed,
+    false
+  );
+  assert.equal(
+    canUserAccess({
+      collection: 'user_optimisation_chunks',
+      op: 'create',
+      auth: trader,
+      targetUserId: 'trader_1',
+      docId: 'runs_p000',
+      incoming: { chunkType: 'runs', runs: new Array(501).fill({}) },
+    }).allowed,
+    false
+  );
+  assert.equal(
+    canUserAccess({
+      collection: 'user_optimisation_chunks',
+      op: 'create',
+      auth: trader,
+      targetUserId: 'trader_1',
+      docId: 'runs_p000',
+      incoming: { chunkType: 'runs', runs: [{ id: 'OPT-0001' }] },
+    }).allowed,
     true
   );
 });
