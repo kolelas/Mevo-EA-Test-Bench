@@ -10,12 +10,20 @@ import {
   estimateFirestoreChunkBytes,
   MAX_TICKS_PER_ARCHIVE_CHUNK,
   mergeArchiveChunkIndex,
+  OptimisationArchiveIntegrityError,
+  OptimisationArchiveLimitError,
   reassembleOptimisationFromCloud,
   selectChunksForRange,
   stripUndefinedForFirestore,
   unpackColumnarChunk,
   validateArchiveChunkRecord,
 } from './tickArchive';
+import {
+  canonicalJsonStringify,
+  computeOptimisationArchiveSha256,
+  computeOptimisationChunkSha256,
+} from './contentHash';
+import { finalizeCheckpoint } from './testingLoop';
 import {
   buildBinanceVisionDailyAggTradesUrl,
   buildBinanceVisionMonthlyAggTradesUrl,
@@ -221,7 +229,7 @@ test('tickArchive: daily partitioning prevents intra-month overwrite collisions 
   assert.ok(badRes.errors.length > 0);
 });
 
-test('tickArchive: compactBacktestForCloud and compactOptimisationForCloud cap oversized arrays', () => {
+test('tickArchive: compactBacktestForCloud bounds preview docs and compactOptimisationForCloud refuses silent truncation', () => {
   const manyPoints = Array.from({ length: 2000 }, (_, i) => ({
     time: 1_700_000_000_000 + i * 3600_000,
     balance: 10_000 + i,
@@ -244,22 +252,33 @@ test('tickArchive: compactBacktestForCloud and compactOptimisationForCloud cap o
   assert.equal(compacted.indicators[0].values.length, 300);
   assert.equal(compacted.equityCurve[349].time, manyPoints[1999].time);
 
+  // Small optimisation summary preserves all 250 entries without truncating to 100
   const summary = {
-    runs: new Array(250).fill({ id: 'r', passNumber: 1 }),
-    top10ByProfitToDrawdown: new Array(20).fill({ id: 'top', passNumber: 1 }),
+    runs: Array.from({ length: 250 }, (_, i) => ({ id: `r_${i}`, passNumber: i + 1 })),
+    top10ByProfitToDrawdown: Array.from({ length: 10 }, (_, i) => ({ id: `top_${i}`, passNumber: i + 1 })),
   } as unknown as OptimisationSearchSummary;
-  const compactedSummary = compactOptimisationForCloud(summary);
-  assert.equal(compactedSummary.runs.length, 100);
-  assert.equal(compactedSummary.top10ByProfitToDrawdown.length, 10);
+  const losslessSummary = compactOptimisationForCloud(summary);
+  assert.equal(losslessSummary.runs.length, 250);
+
+  // When exceeding single-doc limit, compactOptimisationForCloud throws an actionable limit error instead of silently dropping entries
+  assert.throws(
+    () => compactOptimisationForCloud(summary, 512),
+    OptimisationArchiveLimitError
+  );
 });
 
-test('tickArchive: chunkOptimisationForCloud + reassembleOptimisationFromCloud preserve >200 runs and >4,000 fingerprints losslessly', () => {
-  const totalRuns = 260;
-  const totalFps = 4_550;
+test('tickArchive: canonicalJsonStringify + chunkOptimisationForCloud retain >100 runs and >4,000 fingerprints losslessly with SHA-256 verification', () => {
+  assert.equal(
+    canonicalJsonStringify({ b: 2, a: { z: -0, y: undefined, x: 1 } }),
+    canonicalJsonStringify({ a: { x: 1, z: 0 }, b: 2 })
+  );
+
+  const totalRuns = 450;
+  const totalFps = 8_350;
   const runs = Array.from({ length: totalRuns }, (_, i) => ({
     id: `OPT-${String(i + 1).padStart(4, '0')}`,
     passNumber: i + 1,
-    params: { fast: 10 + (i % 5) },
+    params: { fast: 10 + (i % 5), slow: 20 + (i % 7) },
     netProfit: 100 + i,
     netProfitPct: 1 + i * 0.01,
     maxDrawdown: 50,
@@ -281,6 +300,24 @@ test('tickArchive: chunkOptimisationForCloud + reassembleOptimisationFromCloud p
   }));
   const testedFingerprints = Array.from({ length: totalFps }, (_, i) => `fp_${i}`);
 
+  const checkpoint = finalizeCheckpoint({
+    testRunId: 'loop_chunk_test',
+    strategyId: 'strat_chunk',
+    symbol: 'EURUSD',
+    timeframe: 'H1',
+    algorithm: 'slow_complete',
+    criterion: 'profit_to_drawdown_max',
+    configSpaceHash: 'spc_chunk1',
+    totalConfigurationSpace: 25_000,
+    remainingCombinations: 25_000 - totalFps,
+    testedFingerprints,
+    cursorIndex: totalFps,
+    cursorIndexBig: String(totalFps),
+    status: 'paused',
+    terminationReason: 'Paused by user',
+    updatedAtUtc: '2026-01-01T00:00:00.000Z',
+  });
+
   const fullSummary = {
     runs,
     top10ByProfitToDrawdown: runs.slice(0, 10),
@@ -293,57 +330,274 @@ test('tickArchive: chunkOptimisationForCloud + reassembleOptimisationFromCloud p
     foundProfitable: true,
     elapsedMs: 500,
     testRunId: 'loop_chunk_test',
-    totalConfigurationSpace: 10_000,
-    remainingCombinations: 10_000 - totalFps,
-    checkpoint: {
-      testRunId: 'loop_chunk_test',
-      strategyId: 'strat_chunk',
-      symbol: 'EURUSD',
-      timeframe: 'H1',
-      algorithm: 'slow_complete',
-      criterion: 'profit_to_drawdown_max',
-      configSpaceHash: 'spc_chunk1',
-      totalConfigurationSpace: 10_000,
-      remainingCombinations: 10_000 - totalFps,
-      testedFingerprints,
-      cursorIndex: totalFps,
-      cursorIndexBig: String(totalFps),
-      status: 'paused',
-      terminationReason: 'Paused by user',
-      updatedAtUtc: '2026-01-01T00:00:00.000Z',
-    },
+    strategyId: 'strat_chunk',
+    symbol: 'EURUSD',
+    timeframe: 'H1',
+    totalConfigurationSpace: 25_000,
+    remainingCombinations: 25_000 - totalFps,
+    checkpoint,
   } as OptimisationSearchSummary;
 
   const { manifestSummary, chunks, archiveFingerprint } = chunkOptimisationForCloud(fullSummary);
-  assert.ok(archiveFingerprint.startsWith('optarch_'));
-  // 260 runs -> 2 chunks (200 + 60); 4,550 fingerprints -> 2 chunks (4,000 + 550)
+  assert.match(archiveFingerprint, /^sha256_[0-9a-f]{64}$/);
+  assert.equal(manifestSummary.archiveVersion, 2);
+  assert.equal(manifestSummary.archiveTotalRuns, totalRuns);
+  assert.equal(manifestSummary.archiveTotalFingerprints, totalFps);
+  // Manifest itself does not hold duplicate copies of the full runs/fingerprints arrays
+  assert.equal(manifestSummary.runs.length, 0);
+  assert.equal(manifestSummary.checkpoint?.testedFingerprints.length, 0);
+
+  // 450 runs -> 3 chunks (200 + 200 + 50); 8,350 fps -> 3 chunks (4,000 + 4,000 + 350)
   assert.deepEqual(
     chunks.map((c) => c.chunkId),
-    ['runs_p000', 'runs_p001', 'fp_p000', 'fp_p001']
+    ['runs_p000', 'runs_p001', 'runs_p002', 'fp_p000', 'fp_p001', 'fp_p002']
   );
+  assert.equal(manifestSummary.archiveChunkManifest?.length, 6);
+  assert.equal(manifestSummary.archiveChunkManifest?.[0].startOffset, 0);
+  assert.equal(manifestSummary.archiveChunkManifest?.[0].endOffset, 200);
+  assert.equal(manifestSummary.archiveChunkManifest?.[2].startOffset, 400);
+  assert.equal(manifestSummary.archiveChunkManifest?.[2].endOffset, 450);
+  assert.equal(manifestSummary.archiveChunkManifest?.[5].startOffset, 8000);
+  assert.equal(manifestSummary.archiveChunkManifest?.[5].endOffset, 8350);
 
   const restored = reassembleOptimisationFromCloud({
     manifestSummary,
     chunks,
     expectedChunkIds: chunks.map((c) => c.chunkId),
+    archiveFingerprint,
     archiveComplete: true,
+    strict: true,
   });
   assert.equal(restored.complete, true);
+  assert.equal(restored.verified, true);
+  assert.equal(restored.verificationStatus, 'verified');
   assert.deepEqual(restored.missingChunkIds, []);
   assert.equal(restored.summary.runs.length, totalRuns);
+  assert.equal(restored.summary.runs[0].id, 'OPT-0001');
+  assert.equal(restored.summary.runs[totalRuns - 1].id, `OPT-${String(totalRuns).padStart(4, '0')}`);
   assert.equal(restored.summary.checkpoint?.testedFingerprints.length, totalFps);
   assert.equal(restored.summary.checkpoint?.testedFingerprints[0], 'fp_0');
   assert.equal(restored.summary.checkpoint?.testedFingerprints[totalFps - 1], `fp_${totalFps - 1}`);
+  assert.equal(restored.summary.checkpoint?.integrityHash, checkpoint.integrityHash);
 
-  // Dropping a chunk is flagged honestly
-  const partial = reassembleOptimisationFromCloud({
+  // Storage limit exceeded throws actionable OptimisationArchiveLimitError instead of truncating
+  assert.throws(
+    () => chunkOptimisationForCloud(fullSummary, { maxChunks: 4 }),
+    OptimisationArchiveLimitError
+  );
+});
+
+test('tickArchive: SHA-256 verification rejects missing, duplicated, reordered, and corrupted chunks and marks legacy unverified', () => {
+  const runs = Array.from({ length: 220 }, (_, i) => ({
+    id: `OPT-${String(i + 1).padStart(4, '0')}`,
+    passNumber: i + 1,
+    params: { fast: 10 + (i % 5) },
+    netProfit: 100 + i,
+    netProfitPct: 1,
+    maxDrawdown: 50,
+    maxDrawdownPct: 0.5,
+    profitToDrawdownRatio: 2,
+    profitFactor: 1.5,
+    winRate: 55,
+    sharpeRatio: 1.1,
+    recoveryFactor: 2,
+    expectedPayoff: 10,
+    complexScore: 12,
+    criterionScore: 100 + i,
+    totalTrades: 20,
+    winningTrades: 11,
+    bestTradePnl: 30,
+    configFingerprint: `fp_${i}`,
+  }));
+  const testedFingerprints = Array.from({ length: 4_150 }, (_, i) => `fp_${i}`);
+  const summary = {
+    runs,
+    top10ByProfitToDrawdown: runs.slice(0, 10),
+    algorithm: 'slow_complete',
+    criterion: 'profit_to_drawdown_max',
+    totalPlanned: 220,
+    totalExecuted: 220,
+    profitableCount: 220,
+    stoppedEarly: true,
+    foundProfitable: true,
+    elapsedMs: 250,
+    testRunId: 'loop_sec_test',
+    strategyId: 'strat_sec',
+    symbol: 'EURUSD',
+    timeframe: 'H1',
+    checkpoint: finalizeCheckpoint({
+      testRunId: 'loop_sec_test',
+      strategyId: 'strat_sec',
+      symbol: 'EURUSD',
+      timeframe: 'H1',
+      algorithm: 'slow_complete',
+      criterion: 'profit_to_drawdown_max',
+      configSpaceHash: 'spc_sec',
+      totalConfigurationSpace: 5_000,
+      remainingCombinations: 850,
+      testedFingerprints,
+      cursorIndex: 4_150,
+      cursorIndexBig: '4150',
+      status: 'paused',
+      updatedAtUtc: '2026-01-01T00:00:00.000Z',
+    }),
+  } as OptimisationSearchSummary;
+
+  const { manifestSummary, chunks, archiveFingerprint } = chunkOptimisationForCloud(summary);
+  const expectedIds = chunks.map((c) => c.chunkId);
+
+  // 1) Missing chunk
+  const missing = reassembleOptimisationFromCloud({
     manifestSummary,
     chunks: chunks.slice(0, 3),
-    expectedChunkIds: chunks.map((c) => c.chunkId),
+    expectedChunkIds: expectedIds,
+    archiveFingerprint,
     archiveComplete: true,
   });
-  assert.equal(partial.complete, false);
-  assert.deepEqual(partial.missingChunkIds, ['fp_p001']);
+  assert.equal(missing.complete, false);
+  assert.equal(missing.verified, false);
+  assert.equal(missing.verificationStatus, 'corrupt');
+  assert.deepEqual(missing.missingChunkIds, ['fp_p001']);
+  assert.equal(missing.summary.runs.length, 0);
+  assert.throws(
+    () =>
+      reassembleOptimisationFromCloud({
+        manifestSummary,
+        chunks: chunks.slice(0, 3),
+        expectedChunkIds: expectedIds,
+        archiveFingerprint,
+        strict: true,
+      }),
+    OptimisationArchiveIntegrityError
+  );
+
+  // 2) Duplicated chunk
+  const duplicated = reassembleOptimisationFromCloud({
+    manifestSummary,
+    chunks: [...chunks, { ...chunks[0] }],
+    expectedChunkIds: expectedIds,
+    archiveFingerprint,
+  });
+  assert.equal(duplicated.verified, false);
+  assert.equal(duplicated.verificationStatus, 'corrupt');
+  assert.deepEqual(duplicated.duplicateChunkIds, ['runs_p000']);
+
+  // 3) Reordered chunks / chunkIndex tampering
+  const swappedChunks = chunks.map((ch, idx) =>
+    idx === 0 ? { ...ch, chunkIndex: 1 } : idx === 1 ? { ...ch, chunkIndex: 0 } : ch
+  );
+  const reordered = reassembleOptimisationFromCloud({
+    manifestSummary,
+    chunks: swappedChunks,
+    expectedChunkIds: expectedIds,
+    archiveFingerprint,
+  });
+  assert.equal(reordered.verified, false);
+  assert.equal(reordered.verificationStatus, 'corrupt');
+  assert.ok(reordered.reorderedChunkIds.length >= 2);
+
+  // 4) Corrupted internal chunk content (1 run netProfit altered + 1 middle fingerprint altered)
+  const tamperedRunChunks = chunks.map((ch) =>
+    ch.chunkId === 'runs_p001'
+      ? {
+          ...ch,
+          runs: ch.runs!.map((r, idx) => (idx === 5 ? { ...r, netProfit: r.netProfit + 999 } : r)),
+        }
+      : ch
+  );
+  const tamperedRunRes = reassembleOptimisationFromCloud({
+    manifestSummary,
+    chunks: tamperedRunChunks,
+    expectedChunkIds: expectedIds,
+    archiveFingerprint,
+  });
+  assert.equal(tamperedRunRes.verified, false);
+  assert.equal(tamperedRunRes.verificationStatus, 'corrupt');
+  assert.deepEqual(tamperedRunRes.corruptedChunkIds, ['runs_p001']);
+
+  const tamperedFpChunks = chunks.map((ch) =>
+    ch.chunkId === 'fp_p000'
+      ? {
+          ...ch,
+          fingerprints: ch.fingerprints!.map((f, idx) => (idx === 1500 ? 'fp_tampered' : f)),
+        }
+      : ch
+  );
+  const tamperedFpRes = reassembleOptimisationFromCloud({
+    manifestSummary,
+    chunks: tamperedFpChunks,
+    expectedChunkIds: expectedIds,
+    archiveFingerprint,
+  });
+  assert.equal(tamperedFpRes.verified, false);
+  assert.equal(tamperedFpRes.verificationStatus, 'corrupt');
+  assert.deepEqual(tamperedFpRes.corruptedChunkIds, ['fp_p000']);
+
+  // 5) Corrupted manifest metadata without updating digest
+  const tamperedMeta = { ...manifestSummary, totalExecuted: 9999 };
+  const tamperedMetaRes = reassembleOptimisationFromCloud({
+    manifestSummary: tamperedMeta,
+    chunks,
+    expectedChunkIds: expectedIds,
+    archiveFingerprint,
+  });
+  assert.equal(tamperedMetaRes.verified, false);
+  assert.equal(tamperedMetaRes.verificationStatus, 'corrupt');
+  assert.match(tamperedMetaRes.error || '', /digest mismatch/i);
+
+  // Verify low-level SHA helper sensitivity
+  const baseChunkSha = computeOptimisationChunkSha256({
+    chunkId: 'runs_p000',
+    chunkIndex: 0,
+    chunkType: 'runs',
+    count: 1,
+    runs: [runs[0]],
+  });
+  const modArchiveSha = computeOptimisationArchiveSha256({
+    archiveVersion: 2,
+    algorithm: 'slow_complete',
+    criterion: 'profit_to_drawdown_max',
+    totalPlanned: 1,
+    totalExecuted: 1,
+    totalRuns: 1,
+    totalFingerprints: 1,
+    chunkManifest: [
+      {
+        chunkId: 'runs_p000',
+        chunkIndex: 0,
+        chunkType: 'runs',
+        startOffset: 0,
+        endOffset: 1,
+        count: 1,
+        contentSha256: baseChunkSha,
+      },
+    ],
+  });
+  assert.match(modArchiveSha, /^sha256_[0-9a-f]{64}$/);
+
+  // 6) Legacy unverified archive compatibility without falsely marking verified
+  const legacyManifest = {
+    ...manifestSummary,
+    archiveFingerprint: 'optarch_legacy1',
+  };
+  delete legacyManifest.archiveVersion;
+  delete legacyManifest.archiveChunkManifest;
+  delete legacyManifest.archiveVerified;
+  delete legacyManifest.archiveVerificationStatus;
+
+  const legacyChunks = chunks.map(({ startOffset: _s, endOffset: _e, contentSha256: _h, ...rest }) => rest);
+  const legacyRestored = reassembleOptimisationFromCloud({
+    manifestSummary: legacyManifest,
+    chunks: legacyChunks,
+    expectedChunkIds: expectedIds,
+    archiveFingerprint: 'optarch_legacy1',
+    archiveComplete: true,
+  });
+  assert.equal(legacyRestored.complete, true);
+  assert.equal(legacyRestored.verified, false);
+  assert.equal(legacyRestored.verificationStatus, 'unverified_legacy');
+  assert.equal(legacyRestored.summary.archiveVerified, false);
+  assert.equal(legacyRestored.summary.runs.length, 220);
 });
 
 test('archiveImporters: decodeDukascopyRawBytes & decodeDukascopyBi5 decompress binary 20-byte big-endian ticks losslessly', () => {

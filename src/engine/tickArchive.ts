@@ -4,13 +4,20 @@ import type {
   EquityPoint,
   MarketArchiveChunkIndexEntry,
   MarketArchiveChunkRecord,
+  OptimisationArchiveChunkBoundary,
+  OptimisationArchiveVerificationStatus,
   OptimisationRun,
   OptimisationSearchSummary,
   TickQuoteProvenance,
   TickRecord,
   UserOptimisationChunkRecord,
 } from '../types/quant';
+import {
+  computeOptimisationArchiveSha256,
+  computeOptimisationChunkSha256,
+} from './contentHash';
 import { inferTickQuoteProvenance } from './marketData';
+import { validateAndMigrateCheckpoint } from './testingLoop';
 
 export const MAX_TICKS_PER_ARCHIVE_CHUNK = 5_000;
 export const SAFE_ARCHIVE_CHUNK_BYTES = 750_000; // Safe margin inside Firestore's 1 MiB (1,048,576 B) limit
@@ -486,104 +493,286 @@ export function compactBacktestForCloud(result: BacktestResult): BacktestResult 
   });
 }
 
-export function compactOptimisationForCloud(
-  summary: OptimisationSearchSummary
-): OptimisationSearchSummary {
-  const compactedCheckpoint = summary.checkpoint
-    ? {
-        ...summary.checkpoint,
-        testedFingerprints: (summary.checkpoint.testedFingerprints || []).slice(-4000),
-        ...(Array.isArray(summary.checkpoint.populationGenomes)
-          ? { populationGenomes: summary.checkpoint.populationGenomes.slice(0, 72) }
-          : {}),
-      }
-    : undefined;
-
-  return stripUndefinedForFirestore({
-    ...summary,
-    runs: (summary.runs || []).slice(0, 100),
-    top10ByProfitToDrawdown: (summary.top10ByProfitToDrawdown || []).slice(0, 10),
-    ...(compactedCheckpoint ? { checkpoint: compactedCheckpoint } : {}),
-  });
-}
-
+export const OPTIMISATION_ARCHIVE_VERSION = 2;
 export const OPTIMISATION_RUNS_PER_CHUNK = 200;
 export const OPTIMISATION_FINGERPRINTS_PER_CHUNK = 4_000;
+export const MAX_OPTIMISATION_ARCHIVE_CHUNKS = 5_000;
+export const SAFE_OPTIMISATION_CHUNK_BYTES = 750_000;
+export const MAX_OPTIMISATION_ARCHIVE_DOC_BYTES = 950_000;
 
-function computeOptimisationArchiveFingerprint(
+export class OptimisationArchiveLimitError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'OptimisationArchiveLimitError';
+  }
+}
+
+export class OptimisationArchiveIntegrityError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'OptimisationArchiveIntegrityError';
+  }
+}
+
+function measureUtf8JsonBytes(value: unknown): number {
+  return new TextEncoder().encode(JSON.stringify(value)).length;
+}
+
+/**
+ * Losslessly sanitizes an OptimisationSearchSummary for single-document persistence
+ * without silently truncating runs, fingerprints, or checkpoint state.
+ * Rejects oversized summaries that require chunkOptimisationForCloud().
+ */
+export function compactOptimisationForCloud(
   summary: OptimisationSearchSummary,
-  runCount: number,
-  fpCount: number
+  maxBytes = MAX_OPTIMISATION_ARCHIVE_DOC_BYTES
+): OptimisationSearchSummary {
+  const sanitized = stripUndefinedForFirestore(summary);
+  const bytes = measureUtf8JsonBytes(sanitized);
+  if (bytes > maxBytes) {
+    throw new OptimisationArchiveLimitError(
+      `Optimisation summary (${bytes.toLocaleString()} B) exceeds the single-document limit (${maxBytes.toLocaleString()} B). Use chunkOptimisationForCloud() for multi-chunk archival instead of truncating history.`
+    );
+  }
+  return sanitized;
+}
+
+function buildArchiveSha256ForSummary(
+  summary: OptimisationSearchSummary,
+  chunkManifest: OptimisationArchiveChunkBoundary[],
+  totalRuns: number,
+  totalFingerprints: number
 ): string {
-  const payload = JSON.stringify({
-    testRunId: summary.testRunId || '',
+  return computeOptimisationArchiveSha256({
+    archiveVersion: OPTIMISATION_ARCHIVE_VERSION,
+    testRunId: summary.testRunId,
+    strategyId: summary.strategyId ?? summary.checkpoint?.strategyId,
+    strategyName: summary.strategyName,
+    symbol: summary.symbol ?? summary.checkpoint?.symbol,
+    timeframe: summary.timeframe ?? summary.checkpoint?.timeframe,
+    dateFrom: summary.dateFrom,
+    dateTo: summary.dateTo,
     algorithm: summary.algorithm,
-    loopStatus: summary.loopStatus || '',
-    runCount,
-    fpCount,
-    firstRunId: summary.runs?.[0]?.id || '',
-    lastRunId: summary.runs?.[Math.max(0, runCount - 1)]?.id || '',
-    firstFp: summary.checkpoint?.testedFingerprints?.[0] || '',
-    lastFp: summary.checkpoint?.testedFingerprints?.[Math.max(0, fpCount - 1)] || '',
+    criterion: summary.criterion,
+    searchMode: summary.searchMode ?? summary.checkpoint?.searchMode,
+    loopStatus: summary.loopStatus ?? summary.checkpoint?.status,
+    totalPlanned: summary.totalPlanned,
+    totalExecuted: summary.totalExecuted,
+    totalConfigurationSpaceBig:
+      summary.totalConfigurationSpaceBig ??
+      summary.checkpoint?.totalConfigurationSpaceBig ??
+      (typeof summary.totalConfigurationSpace === 'number'
+        ? String(summary.totalConfigurationSpace)
+        : ''),
+    remainingCombinations: summary.remainingCombinations ?? summary.checkpoint?.remainingCombinations ?? 0,
     cursorIndexBig:
       summary.checkpoint?.cursorIndexBig ?? String(summary.checkpoint?.cursorIndex ?? 0),
+    checkpointIntegrityHash: summary.checkpoint?.integrityHash,
+    totalRuns,
+    totalFingerprints,
+    chunkManifest,
   });
-  let h = 2166136261;
-  for (let i = 0; i < payload.length; i++) {
-    h ^= payload.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return `optarch_${(h >>> 0).toString(36).padStart(7, '0')}`;
 }
 
 export function chunkOptimisationForCloud(
-  summary: OptimisationSearchSummary
+  summary: OptimisationSearchSummary,
+  options?: {
+    maxRunsPerChunk?: number;
+    maxFingerprintsPerChunk?: number;
+    maxChunkBytes?: number;
+    maxDocBytes?: number;
+    maxChunks?: number;
+  }
 ): {
   manifestSummary: OptimisationSearchSummary;
   chunks: UserOptimisationChunkRecord[];
   archiveFingerprint: string;
 } {
+  const maxRunsPerChunk = Math.max(
+    1,
+    Math.floor(options?.maxRunsPerChunk ?? OPTIMISATION_RUNS_PER_CHUNK)
+  );
+  const maxFingerprintsPerChunk = Math.max(
+    1,
+    Math.floor(options?.maxFingerprintsPerChunk ?? OPTIMISATION_FINGERPRINTS_PER_CHUNK)
+  );
+  const maxChunkBytes = Math.max(2048, options?.maxChunkBytes ?? SAFE_OPTIMISATION_CHUNK_BYTES);
+  const maxDocBytes = Math.max(4096, options?.maxDocBytes ?? MAX_OPTIMISATION_ARCHIVE_DOC_BYTES);
+  const maxChunks = Math.max(1, Math.floor(options?.maxChunks ?? MAX_OPTIMISATION_ARCHIVE_CHUNKS));
+
   const allRuns = summary.runs || [];
   const allFingerprints = summary.checkpoint?.testedFingerprints || [];
   const chunks: UserOptimisationChunkRecord[] = [];
+  const chunkManifest: OptimisationArchiveChunkBoundary[] = [];
   let seq = 0;
 
-  for (let i = 0, part = 0; i < allRuns.length; i += OPTIMISATION_RUNS_PER_CHUNK, part++) {
-    const slice = stripUndefinedForFirestore(
-      allRuns.slice(i, i + OPTIMISATION_RUNS_PER_CHUNK)
-    );
-    chunks.push({
-      chunkId: `runs_p${String(part).padStart(3, '0')}`,
-      chunkIndex: seq++,
+  const assertChunkBudget = () => {
+    if (chunks.length >= maxChunks) {
+      throw new OptimisationArchiveLimitError(
+        `Optimisation archive requires more than the maximum allowed ${maxChunks.toLocaleString()} chunks (${allRuns.length.toLocaleString()} runs, ${allFingerprints.length.toLocaleString()} fingerprints). Split the run or export offline JSON.`
+      );
+    }
+  };
+
+  // Stream runs into byte-bounded chunks without duplicating the full runs array
+  for (let offset = 0, part = 0; offset < allRuns.length; part++) {
+    assertChunkBudget();
+    let take = Math.min(maxRunsPerChunk, allRuns.length - offset);
+    let chosenSlice: OptimisationRun[] | null = null;
+    const chunkId = `runs_p${String(part).padStart(3, '0')}`;
+
+    while (take >= 1) {
+      const candidateSlice = stripUndefinedForFirestore(allRuns.slice(offset, offset + take));
+      const estBytes = measureUtf8JsonBytes({
+        chunkId,
+        chunkIndex: seq,
+        chunkType: 'runs',
+        count: candidateSlice.length,
+        runs: candidateSlice,
+      });
+      if (estBytes <= maxChunkBytes) {
+        chosenSlice = candidateSlice;
+        break;
+      }
+      if (take === 1) {
+        throw new OptimisationArchiveLimitError(
+          `Single optimisation run at index ${offset} (${estBytes.toLocaleString()} B) exceeds the ${maxChunkBytes.toLocaleString()} B chunk storage limit.`
+        );
+      }
+      take = Math.max(1, Math.floor(take / 2));
+    }
+
+    const slice = chosenSlice!;
+    const startOffset = offset;
+    const endOffset = offset + slice.length;
+    const contentSha256 = computeOptimisationChunkSha256({
+      chunkId,
+      chunkIndex: seq,
       chunkType: 'runs',
       count: slice.length,
       runs: slice,
     });
+    chunks.push({
+      chunkId,
+      chunkIndex: seq,
+      chunkType: 'runs',
+      startOffset,
+      endOffset,
+      count: slice.length,
+      contentSha256,
+      runs: slice,
+    });
+    chunkManifest.push({
+      chunkId,
+      chunkIndex: seq,
+      chunkType: 'runs',
+      startOffset,
+      endOffset,
+      count: slice.length,
+      contentSha256,
+    });
+    seq += 1;
+    offset = endOffset;
   }
 
-  for (let i = 0, part = 0; i < allFingerprints.length; i += OPTIMISATION_FINGERPRINTS_PER_CHUNK, part++) {
-    const slice = allFingerprints.slice(i, i + OPTIMISATION_FINGERPRINTS_PER_CHUNK);
-    chunks.push({
-      chunkId: `fp_p${String(part).padStart(3, '0')}`,
-      chunkIndex: seq++,
+  // Stream fingerprints into byte-bounded chunks without copying the whole array
+  for (let offset = 0, part = 0; offset < allFingerprints.length; part++) {
+    assertChunkBudget();
+    let take = Math.min(maxFingerprintsPerChunk, allFingerprints.length - offset);
+    let chosenSlice: string[] | null = null;
+    const chunkId = `fp_p${String(part).padStart(3, '0')}`;
+
+    while (take >= 1) {
+      const candidateSlice = allFingerprints.slice(offset, offset + take);
+      const estBytes = measureUtf8JsonBytes({
+        chunkId,
+        chunkIndex: seq,
+        chunkType: 'fingerprints',
+        count: candidateSlice.length,
+        fingerprints: candidateSlice,
+      });
+      if (estBytes <= maxChunkBytes) {
+        chosenSlice = candidateSlice;
+        break;
+      }
+      if (take === 1) {
+        throw new OptimisationArchiveLimitError(
+          `Fingerprint entry at index ${offset} (${estBytes.toLocaleString()} B) exceeds the ${maxChunkBytes.toLocaleString()} B chunk storage limit.`
+        );
+      }
+      take = Math.max(1, Math.floor(take / 2));
+    }
+
+    const slice = chosenSlice!;
+    const startOffset = offset;
+    const endOffset = offset + slice.length;
+    const contentSha256 = computeOptimisationChunkSha256({
+      chunkId,
+      chunkIndex: seq,
       chunkType: 'fingerprints',
       count: slice.length,
       fingerprints: slice,
     });
+    chunks.push({
+      chunkId,
+      chunkIndex: seq,
+      chunkType: 'fingerprints',
+      startOffset,
+      endOffset,
+      count: slice.length,
+      contentSha256,
+      fingerprints: slice,
+    });
+    chunkManifest.push({
+      chunkId,
+      chunkIndex: seq,
+      chunkType: 'fingerprints',
+      startOffset,
+      endOffset,
+      count: slice.length,
+      contentSha256,
+    });
+    seq += 1;
+    offset = endOffset;
   }
 
-  const archiveFingerprint = computeOptimisationArchiveFingerprint(
+  const archiveFingerprint = buildArchiveSha256ForSummary(
     summary,
+    chunkManifest,
     allRuns.length,
     allFingerprints.length
   );
-  const compactManifest = compactOptimisationForCloud(summary);
+
+  // Build manifestSummary without duplicating runs[] or testedFingerprints[] in memory/manifest
+  const lightweightCheckpoint = summary.checkpoint
+    ? stripUndefinedForFirestore({
+        ...summary.checkpoint,
+        testedFingerprints: [],
+      })
+    : undefined;
+
   const manifestSummary: OptimisationSearchSummary = stripUndefinedForFirestore({
-    ...compactManifest,
+    ...summary,
+    runs: [],
+    top10ByProfitToDrawdown: (summary.top10ByProfitToDrawdown || []).slice(0, 10),
+    ...(lightweightCheckpoint ? { checkpoint: lightweightCheckpoint } : {}),
+    archiveVersion: OPTIMISATION_ARCHIVE_VERSION,
     archiveChunkCount: chunks.length,
+    archiveTotalRuns: allRuns.length,
+    archiveTotalFingerprints: allFingerprints.length,
+    archiveChunkManifest: chunkManifest,
     archiveComplete: true,
     archiveFingerprint,
+    archiveVerified: true,
+    archiveVerificationStatus: 'verified',
   });
+
+  const manifestBytes = measureUtf8JsonBytes(manifestSummary);
+  if (manifestBytes > maxDocBytes) {
+    throw new OptimisationArchiveLimitError(
+      `Optimisation archive manifest (${manifestBytes.toLocaleString()} B) exceeds the ${maxDocBytes.toLocaleString()} B document storage limit (${chunks.length} chunks).`
+    );
+  }
 
   return {
     manifestSummary,
@@ -592,30 +781,347 @@ export function chunkOptimisationForCloud(
   };
 }
 
+export interface ReassembleOptimisationResult {
+  summary: OptimisationSearchSummary;
+  complete: boolean;
+  verified: boolean;
+  verificationStatus: OptimisationArchiveVerificationStatus;
+  error?: string;
+  missingChunkIds: string[];
+  duplicateChunkIds: string[];
+  corruptedChunkIds: string[];
+  reorderedChunkIds: string[];
+}
+
 export function reassembleOptimisationFromCloud(params: {
   manifestSummary: OptimisationSearchSummary;
   chunks: UserOptimisationChunkRecord[];
   expectedChunkIds?: string[];
+  archiveFingerprint?: string;
   archiveComplete?: boolean;
-}): {
-  summary: OptimisationSearchSummary;
-  complete: boolean;
-  missingChunkIds: string[];
-} {
-  const { manifestSummary, chunks, expectedChunkIds = [], archiveComplete = true } = params;
+  strict?: boolean;
+}): ReassembleOptimisationResult {
+  const {
+    manifestSummary,
+    chunks,
+    expectedChunkIds = [],
+    archiveFingerprint,
+    archiveComplete = true,
+    strict = false,
+  } = params;
+
+  const duplicateChunkIds: string[] = [];
+  const seenChunkIds = new Set<string>();
+  const seenChunkIndices = new Set<number>();
+  const duplicateIndexChunkIds: string[] = [];
   const byId = new Map<string, UserOptimisationChunkRecord>();
+
   for (const ch of chunks) {
-    if (ch && ch.chunkId) byId.set(ch.chunkId, ch);
+    if (!ch || typeof ch.chunkId !== 'string' || !ch.chunkId) {
+      duplicateChunkIds.push('(invalid_chunk_id)');
+      continue;
+    }
+    if (seenChunkIds.has(ch.chunkId)) {
+      duplicateChunkIds.push(ch.chunkId);
+      continue;
+    }
+    seenChunkIds.add(ch.chunkId);
+    if (typeof ch.chunkIndex === 'number') {
+      if (seenChunkIndices.has(ch.chunkIndex)) {
+        duplicateIndexChunkIds.push(ch.chunkId);
+      }
+      seenChunkIndices.add(ch.chunkIndex);
+    }
+    byId.set(ch.chunkId, ch);
   }
 
+  const effectiveDigest = archiveFingerprint ?? manifestSummary.archiveFingerprint;
+  const isV2Signed =
+    (typeof manifestSummary.archiveVersion === 'number' && manifestSummary.archiveVersion >= 2) ||
+    Array.isArray(manifestSummary.archiveChunkManifest) ||
+    (typeof effectiveDigest === 'string' && effectiveDigest.startsWith('sha256_'));
+
+  // Handle interrupted partial uploads honestly
+  if (!archiveComplete) {
+    const missingFromExpected = expectedChunkIds.filter((id) => !byId.has(id));
+    const msg = 'Archive upload or commit did not complete (archiveComplete=false).';
+    if (strict) {
+      throw new OptimisationArchiveIntegrityError(msg);
+    }
+    return {
+      summary: {
+        ...manifestSummary,
+        runs: [],
+        archiveComplete: false,
+        archiveVerified: false,
+        archiveVerificationStatus: 'incomplete',
+        archiveVerificationError: msg,
+        archiveChunkCount: byId.size,
+      },
+      complete: false,
+      verified: false,
+      verificationStatus: 'incomplete',
+      error: msg,
+      missingChunkIds: missingFromExpected,
+      duplicateChunkIds: Array.from(new Set([...duplicateChunkIds, ...duplicateIndexChunkIds])),
+      corruptedChunkIds: [],
+      reorderedChunkIds: [],
+    };
+  }
+
+  // Strict SHA-256 verification path for v2 archives
+  if (isV2Signed) {
+    const chunkManifest = manifestSummary.archiveChunkManifest;
+    const corruptedChunkIds: string[] = [];
+    const reorderedChunkIds: string[] = [];
+    const missingChunkIds: string[] = [];
+    const issues: string[] = [];
+
+    if (!Array.isArray(chunkManifest) || typeof effectiveDigest !== 'string' || !effectiveDigest.startsWith('sha256_')) {
+      issues.push('Archive v2 metadata is missing archiveChunkManifest or SHA-256 digest.');
+    }
+
+    if (duplicateChunkIds.length > 0) {
+      issues.push(`Duplicate chunk ID(s) detected: ${duplicateChunkIds.join(', ')}.`);
+    }
+    if (duplicateIndexChunkIds.length > 0) {
+      issues.push(`Duplicate chunkIndex sequence detected on chunk(s): ${duplicateIndexChunkIds.join(', ')}.`);
+    }
+
+    const restoredRuns: OptimisationRun[] = [];
+    const restoredFingerprints: string[] = [];
+
+    if (Array.isArray(chunkManifest)) {
+      if (
+        typeof manifestSummary.archiveChunkCount === 'number' &&
+        manifestSummary.archiveChunkCount !== chunkManifest.length
+      ) {
+        issues.push(
+          `Manifest chunkCount (${manifestSummary.archiveChunkCount}) does not match archiveChunkManifest length (${chunkManifest.length}).`
+        );
+      }
+
+      if (expectedChunkIds.length > 0) {
+        if (
+          expectedChunkIds.length !== chunkManifest.length ||
+          expectedChunkIds.some((id, idx) => chunkManifest[idx]?.chunkId !== id)
+        ) {
+          reorderedChunkIds.push(
+            ...expectedChunkIds.filter((id, idx) => chunkManifest[idx]?.chunkId !== id)
+          );
+          issues.push('Top-level chunkIds list does not match manifest chunk ordering.');
+        }
+      }
+
+      const expectedIdSet = new Set(chunkManifest.map((m) => m.chunkId));
+      for (const id of byId.keys()) {
+        if (!expectedIdSet.has(id)) {
+          corruptedChunkIds.push(id);
+          issues.push(`Unexpected extra chunk "${id}" not declared in archive manifest.`);
+        }
+      }
+
+      let expectedRunOffset = 0;
+      let expectedFpOffset = 0;
+
+      for (let idx = 0; idx < chunkManifest.length; idx++) {
+        const entry = chunkManifest[idx];
+        const ch = byId.get(entry.chunkId);
+        if (!ch) {
+          missingChunkIds.push(entry.chunkId);
+          continue;
+        }
+
+        if (entry.chunkIndex !== idx || ch.chunkIndex !== entry.chunkIndex) {
+          reorderedChunkIds.push(entry.chunkId);
+        }
+
+        if (ch.chunkType !== entry.chunkType || ch.count !== entry.count) {
+          corruptedChunkIds.push(entry.chunkId);
+          continue;
+        }
+
+        if (entry.chunkType === 'runs') {
+          if (
+            entry.startOffset !== expectedRunOffset ||
+            entry.endOffset !== expectedRunOffset + entry.count ||
+            !Array.isArray(ch.runs) ||
+            ch.runs.length !== entry.count
+          ) {
+            corruptedChunkIds.push(entry.chunkId);
+            continue;
+          }
+          expectedRunOffset = entry.endOffset;
+        } else {
+          if (
+            entry.startOffset !== expectedFpOffset ||
+            entry.endOffset !== expectedFpOffset + entry.count ||
+            !Array.isArray(ch.fingerprints) ||
+            ch.fingerprints.length !== entry.count
+          ) {
+            corruptedChunkIds.push(entry.chunkId);
+            continue;
+          }
+          expectedFpOffset = entry.endOffset;
+        }
+
+        const computedChunkHash = computeOptimisationChunkSha256({
+          chunkId: ch.chunkId,
+          chunkIndex: ch.chunkIndex,
+          chunkType: ch.chunkType,
+          count: ch.count,
+          runs: ch.runs,
+          fingerprints: ch.fingerprints,
+        });
+
+        if (
+          computedChunkHash !== entry.contentSha256 ||
+          (typeof ch.contentSha256 === 'string' && ch.contentSha256 !== entry.contentSha256)
+        ) {
+          corruptedChunkIds.push(entry.chunkId);
+          continue;
+        }
+
+        if (ch.chunkType === 'runs' && ch.runs) {
+          restoredRuns.push(...ch.runs);
+        } else if (ch.chunkType === 'fingerprints' && ch.fingerprints) {
+          restoredFingerprints.push(...ch.fingerprints);
+        }
+      }
+
+      if (missingChunkIds.length > 0) {
+        issues.push(`Missing archive chunk(s): ${missingChunkIds.join(', ')}.`);
+      }
+      if (reorderedChunkIds.length > 0) {
+        issues.push(`Reordered or out-of-sequence chunk(s): ${Array.from(new Set(reorderedChunkIds)).join(', ')}.`);
+      }
+      if (corruptedChunkIds.length > 0) {
+        issues.push(`Corrupted chunk payload(s): ${Array.from(new Set(corruptedChunkIds)).join(', ')}.`);
+      }
+
+      if (
+        typeof manifestSummary.archiveTotalRuns === 'number' &&
+        expectedRunOffset !== manifestSummary.archiveTotalRuns
+      ) {
+        issues.push(
+          `Reconstructed runs count (${expectedRunOffset}) does not match archiveTotalRuns (${manifestSummary.archiveTotalRuns}).`
+        );
+      }
+      if (
+        typeof manifestSummary.archiveTotalFingerprints === 'number' &&
+        expectedFpOffset !== manifestSummary.archiveTotalFingerprints
+      ) {
+        issues.push(
+          `Reconstructed fingerprint count (${expectedFpOffset}) does not match archiveTotalFingerprints (${manifestSummary.archiveTotalFingerprints}).`
+        );
+      }
+
+      if (issues.length === 0 && typeof effectiveDigest === 'string') {
+        const expectedArchiveSha = buildArchiveSha256ForSummary(
+          manifestSummary,
+          chunkManifest,
+          restoredRuns.length,
+          restoredFingerprints.length
+        );
+        if (expectedArchiveSha !== effectiveDigest) {
+          issues.push(
+            `Archive SHA-256 manifest digest mismatch (expected ${effectiveDigest}, computed ${expectedArchiveSha}).`
+          );
+        }
+      }
+    }
+
+    let restoredCheckpoint = manifestSummary.checkpoint
+      ? {
+          ...manifestSummary.checkpoint,
+          testedFingerprints: restoredFingerprints,
+        }
+      : undefined;
+
+    if (issues.length === 0 && restoredCheckpoint) {
+      const cpCheck = validateAndMigrateCheckpoint(restoredCheckpoint);
+      if (!cpCheck.valid || !cpCheck.checkpoint) {
+        issues.push(cpCheck.reason || 'Reassembled checkpoint failed integrity validation.');
+      } else {
+        restoredCheckpoint = cpCheck.checkpoint;
+      }
+    }
+
+    const dedupedDupes = Array.from(new Set([...duplicateChunkIds, ...duplicateIndexChunkIds]));
+    const dedupedCorrupt = Array.from(new Set(corruptedChunkIds));
+    const dedupedReordered = Array.from(new Set(reorderedChunkIds));
+
+    if (issues.length > 0) {
+      const error = issues.join(' ');
+      if (strict) {
+        throw new OptimisationArchiveIntegrityError(error);
+      }
+      return {
+        summary: {
+          ...manifestSummary,
+          runs: [],
+          ...(restoredCheckpoint
+            ? { checkpoint: { ...restoredCheckpoint, testedFingerprints: [] } }
+            : {}),
+          archiveComplete: false,
+          archiveVerified: false,
+          archiveVerificationStatus: 'corrupt',
+          archiveVerificationError: error,
+          archiveChunkCount: byId.size,
+        },
+        complete: false,
+        verified: false,
+        verificationStatus: 'corrupt',
+        error,
+        missingChunkIds,
+        duplicateChunkIds: dedupedDupes,
+        corruptedChunkIds: dedupedCorrupt,
+        reorderedChunkIds: dedupedReordered,
+      };
+    }
+
+    return {
+      summary: {
+        ...manifestSummary,
+        runs: restoredRuns,
+        ...(restoredCheckpoint ? { checkpoint: restoredCheckpoint } : {}),
+        archiveComplete: true,
+        archiveVerified: true,
+        archiveVerificationStatus: 'verified',
+        archiveChunkCount: chunkManifest!.length,
+      },
+      complete: true,
+      verified: true,
+      verificationStatus: 'verified',
+      missingChunkIds: [],
+      duplicateChunkIds: [],
+      corruptedChunkIds: [],
+      reorderedChunkIds: [],
+    };
+  }
+
+  // Legacy unverified archive compatibility path (NEVER falsely marked verified)
   const missingChunkIds = expectedChunkIds.filter((id) => !byId.has(id));
   const sortedChunks = Array.from(byId.values()).sort(
     (a, b) => a.chunkIndex - b.chunkIndex || a.chunkId.localeCompare(b.chunkId)
   );
 
+  const reorderedChunkIds: string[] = [];
+  for (let i = 0; i < sortedChunks.length; i++) {
+    if (sortedChunks[i].chunkIndex !== i) {
+      reorderedChunkIds.push(sortedChunks[i].chunkId);
+    }
+  }
+  if (expectedChunkIds.length > 0 && sortedChunks.length === expectedChunkIds.length) {
+    for (let i = 0; i < expectedChunkIds.length; i++) {
+      if (sortedChunks[i].chunkId !== expectedChunkIds[i]) {
+        reorderedChunkIds.push(sortedChunks[i].chunkId);
+      }
+    }
+  }
+
   const restoredRuns: OptimisationRun[] = [];
   const restoredFingerprints: string[] = [];
-
   for (const ch of sortedChunks) {
     if (ch.chunkType === 'runs' && Array.isArray(ch.runs)) {
       restoredRuns.push(...ch.runs);
@@ -624,7 +1130,43 @@ export function reassembleOptimisationFromCloud(params: {
     }
   }
 
-  const complete = Boolean(archiveComplete && missingChunkIds.length === 0);
+  const dedupedDupes = Array.from(new Set([...duplicateChunkIds, ...duplicateIndexChunkIds]));
+  const dedupedReordered = Array.from(new Set(reorderedChunkIds));
+  const hasDefect =
+    missingChunkIds.length > 0 || dedupedDupes.length > 0 || dedupedReordered.length > 0;
+
+  if (hasDefect) {
+    const msg = [
+      missingChunkIds.length > 0 ? `Missing legacy chunk(s): ${missingChunkIds.join(', ')}.` : '',
+      dedupedDupes.length > 0 ? `Duplicate legacy chunk(s): ${dedupedDupes.join(', ')}.` : '',
+      dedupedReordered.length > 0 ? `Reordered legacy chunk(s): ${dedupedReordered.join(', ')}.` : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+    if (strict) {
+      throw new OptimisationArchiveIntegrityError(msg);
+    }
+    return {
+      summary: {
+        ...manifestSummary,
+        runs: [],
+        archiveComplete: false,
+        archiveVerified: false,
+        archiveVerificationStatus: 'corrupt',
+        archiveVerificationError: msg,
+        archiveChunkCount: sortedChunks.length,
+      },
+      complete: false,
+      verified: false,
+      verificationStatus: 'corrupt',
+      error: msg,
+      missingChunkIds,
+      duplicateChunkIds: dedupedDupes,
+      corruptedChunkIds: [],
+      reorderedChunkIds: dedupedReordered,
+    };
+  }
+
   const runs = restoredRuns.length > 0 ? restoredRuns : manifestSummary.runs || [];
   const checkpoint = manifestSummary.checkpoint
     ? {
@@ -641,10 +1183,18 @@ export function reassembleOptimisationFromCloud(params: {
       ...manifestSummary,
       runs,
       ...(checkpoint ? { checkpoint } : {}),
-      archiveComplete: complete,
+      archiveComplete: true,
+      archiveVerified: false,
+      archiveVerificationStatus: 'unverified_legacy',
       archiveChunkCount: sortedChunks.length,
     },
-    complete,
-    missingChunkIds,
+    complete: true,
+    verified: false,
+    verificationStatus: 'unverified_legacy',
+    missingChunkIds: [],
+    duplicateChunkIds: [],
+    corruptedChunkIds: [],
+    reorderedChunkIds: [],
   };
 }
+

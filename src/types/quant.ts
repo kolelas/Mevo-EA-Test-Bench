@@ -659,9 +659,16 @@ export interface OptimisationSearchSummary {
   datasetId?: string;
   datasetVersion?: string;
   checkpoint?: TestingLoopCheckpoint;
+  archiveVersion?: number;
   archiveChunkCount?: number;
+  archiveTotalRuns?: number;
+  archiveTotalFingerprints?: number;
+  archiveChunkManifest?: OptimisationArchiveChunkBoundary[];
   archiveComplete?: boolean;
   archiveFingerprint?: string;
+  archiveVerified?: boolean;
+  archiveVerificationStatus?: OptimisationArchiveVerificationStatus;
+  archiveVerificationError?: string;
   strategyId?: string;
   strategyName?: string;
   symbol?: string;
@@ -676,6 +683,22 @@ export interface OptimisationSearchSummary {
   isSyntheticData?: boolean;
   datasetFingerprint?: string;
   createdAt?: string;
+}
+
+export type OptimisationArchiveVerificationStatus =
+  | 'verified'
+  | 'unverified_legacy'
+  | 'incomplete'
+  | 'corrupt';
+
+export interface OptimisationArchiveChunkBoundary {
+  chunkId: string;
+  chunkIndex: number;
+  chunkType: 'runs' | 'fingerprints';
+  startOffset: number;
+  endOffset: number;
+  count: number;
+  contentSha256: string;
 }
 
 export interface UserOptimisationArchiveManifest {
@@ -695,7 +718,10 @@ export interface UserOptimisationChunkRecord {
   chunkId: string;
   chunkIndex: number;
   chunkType: 'runs' | 'fingerprints';
+  startOffset?: number;
+  endOffset?: number;
   count: number;
+  contentSha256?: string;
   runs?: OptimisationRun[];
   fingerprints?: string[];
 }

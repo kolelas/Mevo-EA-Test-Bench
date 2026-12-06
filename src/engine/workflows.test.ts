@@ -30,6 +30,7 @@ import {
 import { buildGenericAxesConfig, axesConfigToOptimisationAxes } from './genericOptimiser';
 import { resolveAuthorizedSection } from './accessControl';
 import { readSectionFromSearch, syncBrowserSectionHistory } from './navigation';
+import { createE2eFixtureUser, isE2eAuthFixtureAllowed } from '../utils/e2eAuthFixture';
 
 function buildTestConfig(
   strategy: StrategyDefinition,
@@ -403,3 +404,87 @@ test('Navigation & access isolation workflow: restores history state and blocks 
   assert.ok(pushed.some((u) => u.includes('section=admin-archive')));
   assert.equal(readSectionFromSearch('?section=optimisation'), 'optimisation');
 });
+
+test('E2E Auth Fixture guard: active strictly in dev + localhost + explicit flag, never in production', () => {
+  assert.equal(
+    isE2eAuthFixtureAllowed({
+      flagValue: '1',
+      isProd: false,
+      mode: 'development',
+      hostname: '127.0.0.1',
+    }),
+    true
+  );
+  assert.equal(
+    isE2eAuthFixtureAllowed({
+      flagValue: '1',
+      isProd: false,
+      mode: 'development',
+      hostname: 'localhost',
+    }),
+    true
+  );
+
+  // Must NEVER activate in production builds or production mode
+  assert.equal(
+    isE2eAuthFixtureAllowed({
+      flagValue: '1',
+      isProd: true,
+      mode: 'development',
+      hostname: '127.0.0.1',
+    }),
+    false
+  );
+  assert.equal(
+    isE2eAuthFixtureAllowed({
+      flagValue: '1',
+      isProd: false,
+      mode: 'production',
+      hostname: 'localhost',
+    }),
+    false
+  );
+
+  // Must NEVER activate on non-loopback hosts or without flag === '1'
+  assert.equal(
+    isE2eAuthFixtureAllowed({
+      flagValue: '1',
+      isProd: false,
+      mode: 'development',
+      hostname: 'mevo-quant-lab.web.app',
+    }),
+    false
+  );
+  assert.equal(
+    isE2eAuthFixtureAllowed({
+      flagValue: '1',
+      isProd: false,
+      mode: 'development',
+      hostname: '192.168.1.20',
+    }),
+    false
+  );
+  assert.equal(
+    isE2eAuthFixtureAllowed({
+      flagValue: undefined,
+      isProd: false,
+      mode: 'development',
+      hostname: 'localhost',
+    }),
+    false
+  );
+  assert.equal(
+    isE2eAuthFixtureAllowed({
+      flagValue: 'true',
+      isProd: false,
+      mode: 'development',
+      hostname: 'localhost',
+    }),
+    false
+  );
+
+  const fixture = createE2eFixtureUser();
+  assert.equal(fixture.firebaseUser.uid, 'e2e_trader_1');
+  assert.equal(fixture.profile.role, 'user');
+});
+

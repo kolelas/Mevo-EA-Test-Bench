@@ -784,17 +784,33 @@ test('Cloud Optimisation Archive: saveUserOptimisation & loadUserOptimisations r
   const midLoad = await loadUserOptimisations(TRADER1_UID, { firestoreDb: t1Db });
   assert.equal(midLoad.strat_emu_1.archiveComplete, false);
 
-  // Full write succeeds cleanly and retains all 245 runs and all 4,520 fingerprints
+  // Full write succeeds cleanly and retains all 245 runs and all 4,520 fingerprints with SHA-256 verification
   await saveUserOptimisation(TRADER1_UID, 'strat_emu_1', summary, { firestoreDb: t1Db });
   const loaded = await loadUserOptimisations(TRADER1_UID, { firestoreDb: t1Db });
   const restored = loaded.strat_emu_1;
   assert.ok(restored);
   assert.equal(restored.archiveComplete, true);
+  assert.equal(restored.archiveVerified, true);
+  assert.equal(restored.archiveVerificationStatus, 'verified');
+  assert.match(restored.archiveFingerprint ?? '', /^sha256_[0-9a-f]{64}$/);
   assert.equal(restored.runs.length, 245);
   assert.equal(restored.checkpoint?.testedFingerprints.length, 4520);
   assert.equal(restored.runs[244].id, 'OPT-0245');
 
+  // Tampering a stored chunk triggers SHA-256 integrity rejection during loadUserOptimisations
+  const chunkRef = doc(t1Db, 'users', TRADER1_UID, 'optimisations', 'strat_emu_1', 'chunks', 'runs_p000');
+  const chunkSnap = await getDoc(chunkRef);
+  const tamperedRuns = (chunkSnap.data()?.runs as OptimisationRun[]).map((r, i) =>
+    i === 0 ? { ...r, netProfit: r.netProfit + 12345 } : r
+  );
+  await setDoc(chunkRef, { ...chunkSnap.data(), runs: tamperedRuns });
+  await assert.rejects(
+    () => loadUserOptimisations(TRADER1_UID, { firestoreDb: t1Db }),
+    /Corrupted chunk payload|SHA-256/i
+  );
+
   // Cross-user read on optimisation chunks is blocked by rules
   await assert.rejects(() => loadUserOptimisations(TRADER1_UID, { firestoreDb: t2Db }));
 });
+
 

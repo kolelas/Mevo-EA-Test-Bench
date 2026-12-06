@@ -74,6 +74,7 @@ import {
 } from './utils/userDatasetStore';
 import { TopHeader, ShellTheme } from './components/TopHeader';
 import { AuthGate } from './components/AuthGate';
+import { createE2eFixtureUser, isE2eAuthFixtureAllowed } from './utils/e2eAuthFixture';
 
 const AdminArchiveView = lazy(() =>
   import('./components/AdminArchiveView').then((m) => ({ default: m.AdminArchiveView }))
@@ -153,9 +154,14 @@ function readSectionFromLocation(): AppSection {
 }
 
 const IS_E2E_AUTH_FIXTURE =
-  import.meta.env.VITE_E2E_AUTH_FIXTURE === '1' &&
-  typeof window !== 'undefined' &&
-  (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost');
+  !import.meta.env.PROD &&
+  import.meta.env.MODE !== 'production' &&
+  isE2eAuthFixtureAllowed({
+    flagValue: import.meta.env.VITE_E2E_AUTH_FIXTURE,
+    isProd: import.meta.env.PROD,
+    mode: import.meta.env.MODE,
+    hostname: typeof window !== 'undefined' ? window.location.hostname : '',
+  });
 
 export default function App() {
   const initialSection: AppSection = useMemo(() => readSectionFromLocation(), []);
@@ -709,20 +715,10 @@ export default function App() {
   }, [isAdmin, applyCloudArchiveList]);
 
   useEffect(() => {
-    if (IS_E2E_AUTH_FIXTURE) {
-      const e2eUser = {
-        uid: 'e2e_trader_1',
-        email: 'e2e@mevo.local',
-        displayName: 'E2E Quant Trader',
-        emailVerified: true,
-      } as unknown as User;
+    if (!import.meta.env.PROD && import.meta.env.MODE !== 'production' && IS_E2E_AUTH_FIXTURE) {
+      const { firebaseUser: e2eUser, profile } = createE2eFixtureUser();
       setFirebaseUser(e2eUser);
-      setUserProfile({
-        uid: 'e2e_trader_1',
-        email: 'e2e@mevo.local',
-        displayName: 'E2E Quant Trader',
-        role: 'user',
-      });
+      setUserProfile(profile);
       setAuthError(null);
       setDatasets(PRESET_DATASETS);
       if (!didApplyInitialRouteRef.current) {

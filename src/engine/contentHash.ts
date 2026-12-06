@@ -150,3 +150,153 @@ export function computeCloudChunksSha256(params: {
   }
   return sha256HexSync(parts.join('\n'));
 }
+
+/**
+ * Deterministic canonical JSON serialization:
+ * - Recursively sorts plain-object keys lexicographically.
+ * - Omits `undefined` object properties and normalizes `undefined`/non-finite array slots to `null`.
+ * - Normalizes `-0` to `0` so equivalent structures always yield identical bytes.
+ */
+export function canonicalJsonStringify(value: unknown, seen = new Set<object>()): string {
+  if (value === null || value === undefined) return 'null';
+  const t = typeof value;
+  if (t === 'boolean') return value ? 'true' : 'false';
+  if (t === 'number') {
+    if (!Number.isFinite(value as number)) return 'null';
+    return Object.is(value, -0) ? '0' : String(value);
+  }
+  if (t === 'bigint') return JSON.stringify(String(value));
+  if (t === 'string') return JSON.stringify(value);
+  if (t === 'function' || t === 'symbol') return 'null';
+
+  if (Array.isArray(value)) {
+    if (seen.has(value)) {
+      throw new Error('Cannot canonicalize circular array structure.');
+    }
+    seen.add(value);
+    const items = value.map((item) =>
+      item === undefined || typeof item === 'function' || typeof item === 'symbol'
+        ? 'null'
+        : canonicalJsonStringify(item, seen)
+    );
+    seen.delete(value);
+    return `[${items.join(',')}]`;
+  }
+
+  if (value instanceof Date) {
+    return Number.isFinite(value.getTime()) ? JSON.stringify(value.toISOString()) : 'null';
+  }
+
+  const obj = value as Record<string, unknown>;
+  if (seen.has(obj)) {
+    throw new Error('Cannot canonicalize circular object structure.');
+  }
+  seen.add(obj);
+  const keys = Object.keys(obj).sort();
+  const entries: string[] = [];
+  for (const key of keys) {
+    const val = obj[key];
+    if (val === undefined || typeof val === 'function' || typeof val === 'symbol') {
+      continue;
+    }
+    entries.push(`${JSON.stringify(key)}:${canonicalJsonStringify(val, seen)}`);
+  }
+  seen.delete(obj);
+  return `{${entries.join(',')}}`;
+}
+
+export interface OptimisationArchiveDigestChunkEntry {
+  chunkId: string;
+  chunkIndex: number;
+  chunkType: 'runs' | 'fingerprints';
+  startOffset: number;
+  endOffset: number;
+  count: number;
+  contentSha256: string;
+}
+
+export function computeOptimisationChunkSha256(params: {
+  chunkId: string;
+  chunkIndex: number;
+  chunkType: 'runs' | 'fingerprints';
+  count: number;
+  runs?: unknown[];
+  fingerprints?: string[];
+}): string {
+  const payload = canonicalJsonStringify({
+    schema: 'mevo_opt_chunk_v2',
+    chunkId: params.chunkId,
+    chunkIndex: params.chunkIndex,
+    chunkType: params.chunkType,
+    count: params.count,
+    data: params.chunkType === 'runs' ? params.runs || [] : params.fingerprints || [],
+  });
+  return sha256HexSync(payload);
+}
+
+export interface OptimisationArchiveSha256Input {
+  archiveVersion: number;
+  testRunId?: string;
+  strategyId?: string;
+  strategyName?: string;
+  symbol?: string;
+  timeframe?: string;
+  dateFrom?: string;
+  dateTo?: string;
+  algorithm: string;
+  criterion: string;
+  searchMode?: string;
+  loopStatus?: string;
+  totalPlanned: number;
+  totalExecuted: number;
+  totalConfigurationSpaceBig?: string;
+  remainingCombinations?: number;
+  cursorIndexBig?: string;
+  checkpointIntegrityHash?: string;
+  totalRuns: number;
+  totalFingerprints: number;
+  chunkManifest: OptimisationArchiveDigestChunkEntry[];
+}
+
+export function computeOptimisationArchiveSha256(
+  input: OptimisationArchiveSha256Input
+): string {
+  const canonical = canonicalJsonStringify({
+    schema: 'mevo_opt_archive_manifest_v2',
+    archiveVersion: input.archiveVersion,
+    metadata: {
+      testRunId: input.testRunId || '',
+      strategyId: input.strategyId || '',
+      strategyName: input.strategyName || '',
+      symbol: input.symbol || '',
+      timeframe: input.timeframe || '',
+      dateFrom: input.dateFrom || '',
+      dateTo: input.dateTo || '',
+      algorithm: input.algorithm,
+      criterion: input.criterion,
+      searchMode: input.searchMode || '',
+      loopStatus: input.loopStatus || '',
+      totalPlanned: input.totalPlanned,
+      totalExecuted: input.totalExecuted,
+      totalConfigurationSpaceBig: input.totalConfigurationSpaceBig || '',
+      remainingCombinations: input.remainingCombinations ?? 0,
+      cursorIndexBig: input.cursorIndexBig || '0',
+      checkpointIntegrityHash: input.checkpointIntegrityHash || '',
+      totalRuns: input.totalRuns,
+      totalFingerprints: input.totalFingerprints,
+    },
+    chunkCount: input.chunkManifest.length,
+    chunkOrder: input.chunkManifest.map((c) => c.chunkId),
+    chunks: input.chunkManifest.map((c) => ({
+      chunkId: c.chunkId,
+      chunkIndex: c.chunkIndex,
+      chunkType: c.chunkType,
+      startOffset: c.startOffset,
+      endOffset: c.endOffset,
+      count: c.count,
+      contentSha256: c.contentSha256,
+    })),
+  });
+  return `sha256_${sha256HexSync(canonical)}`;
+}
+

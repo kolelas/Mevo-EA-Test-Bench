@@ -2673,7 +2673,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                     >
                       {resultsViewMode === 'top10'
                         ? 'Top 10'
-                        : `All (${Math.min(200, optimisationSummary.runs.length)})`}
+                        : `All (${optimisationSummary.runs.length})`}
                     </button>
                     <button
                       type="button"

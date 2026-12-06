@@ -838,7 +838,10 @@ export async function loadUserOptimisations(
       if (!data.strategyId || !data.summaryPayload) continue;
 
       const chunkIds = Array.isArray(data.chunkIds) ? data.chunkIds : [];
-      if (chunkIds.length > 0 || (typeof data.chunkCount === 'number' && data.chunkCount > 0)) {
+      const isV2Manifest =
+        data.summaryPayload.archiveVersion === 2 ||
+        (typeof data.archiveFingerprint === 'string' && data.archiveFingerprint.startsWith('sha256_'));
+      if (chunkIds.length > 0 || (typeof data.chunkCount === 'number' && data.chunkCount > 0) || isV2Manifest) {
         const chunksPath = `users/${uid}/optimisations/${data.strategyId}/chunks`;
         const chunkSnap = await getDocs(
           query(collection(targetDb, chunksPath), where('ownerId', '==', uid))
@@ -848,11 +851,22 @@ export async function loadUserOptimisations(
           manifestSummary: data.summaryPayload,
           chunks,
           expectedChunkIds: chunkIds,
+          archiveFingerprint: data.archiveFingerprint,
           archiveComplete: data.archiveComplete ?? true,
         });
+        if (reassembled.verificationStatus === 'corrupt') {
+          throw new Error(
+            reassembled.error ||
+              `Cloud optimisation archive for "${data.strategyId}" failed SHA-256 integrity verification.`
+          );
+        }
         out[data.strategyId] = reassembled.summary;
       } else {
-        out[data.strategyId] = data.summaryPayload;
+        out[data.strategyId] = {
+          ...data.summaryPayload,
+          archiveVerified: false,
+          archiveVerificationStatus: 'unverified_legacy',
+        };
       }
     }
     return out;
