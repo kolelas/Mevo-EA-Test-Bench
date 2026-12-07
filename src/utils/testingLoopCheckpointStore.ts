@@ -7,6 +7,8 @@ import type {
 import type { GenericScaleMode } from '../engine/genericOptimiser';
 import {
   CHECKPOINT_SCHEMA_VERSION,
+  DEFAULT_TIME_BUDGET_MS,
+  MIN_TIME_BUDGET_MS,
   validateAndMigrateCheckpoint,
 } from '../engine/testingLoop';
 
@@ -20,7 +22,7 @@ export interface WorkspaceLoopSettingsSnapshot {
   optAlgorithm: OptimizationAlgorithm;
   optCriterion: OptimizationCriterion;
   scaleMode: GenericScaleMode;
-  runCap: number;
+  timeBudgetMs: number;
   minNetProfit: number;
   minWinningTrades: number;
   sampleSplitPct: number;
@@ -86,15 +88,31 @@ export function buildLegacyCheckpointStorageKey(userKey: string, strategyId: str
   return `${STORAGE_PREFIX_V1}::${safeUser}::${safeStrat}`;
 }
 
-function isValidSettingsSnapshot(val: unknown): val is WorkspaceLoopSettingsSnapshot {
-  if (!val || typeof val !== 'object' || Array.isArray(val)) return false;
-  const s = val as Partial<WorkspaceLoopSettingsSnapshot>;
-  return (
-    typeof s.optAlgorithm === 'string' &&
-    typeof s.optCriterion === 'string' &&
-    typeof s.runCap === 'number' &&
-    Array.isArray(s.genericAxes)
-  );
+function normalizeSettingsSnapshot(val: unknown): WorkspaceLoopSettingsSnapshot | undefined {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) return undefined;
+  const s = val as Partial<WorkspaceLoopSettingsSnapshot> & { runCap?: unknown };
+  if (
+    typeof s.optAlgorithm !== 'string' ||
+    typeof s.optCriterion !== 'string' ||
+    !Array.isArray(s.genericAxes)
+  ) {
+    return undefined;
+  }
+  const hasTimeBudget = typeof s.timeBudgetMs === 'number' && Number.isFinite(s.timeBudgetMs);
+  const hasLegacyRunCap = typeof s.runCap === 'number' && Number.isFinite(s.runCap);
+  if (!hasTimeBudget && !hasLegacyRunCap) {
+    return undefined;
+  }
+  const timeBudgetMs = hasTimeBudget
+    ? (s.timeBudgetMs as number) >= MIN_TIME_BUDGET_MS
+      ? Math.round(s.timeBudgetMs as number)
+      : 0
+    : DEFAULT_TIME_BUDGET_MS;
+  const { runCap: _legacyRunCap, ...rest } = s;
+  return {
+    ...(rest as Omit<WorkspaceLoopSettingsSnapshot, 'timeBudgetMs'>),
+    timeBudgetMs,
+  };
 }
 
 export function saveLocalOptimisationCheckpoint(
@@ -128,9 +146,7 @@ export function saveLocalOptimisationCheckpoint(
     if (prevRaw) {
       try {
         const prevParsed = JSON.parse(prevRaw) as Partial<LocalCheckpointEnvelope>;
-        if (isValidSettingsSnapshot(prevParsed?.settings)) {
-          preservedSettings = prevParsed.settings;
-        }
+        preservedSettings = normalizeSettingsSnapshot(prevParsed?.settings);
       } catch {
         // Ignore corrupted prior JSON during fresh save
       }
@@ -197,7 +213,7 @@ export function loadLocalOptimisationCheckpoint(
   const record = parsed as Record<string, unknown>;
   let envelopeVersion = 1;
   let candidateSummary: OptimisationSearchSummary | null = null;
-  const savedSettings = isValidSettingsSnapshot(record.settings) ? record.settings : undefined;
+  const savedSettings = normalizeSettingsSnapshot(record.settings);
 
   if ('summary' in record) {
     const envVer = record.envelopeVersion;

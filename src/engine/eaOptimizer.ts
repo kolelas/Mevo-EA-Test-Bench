@@ -49,8 +49,7 @@ export function buildNumericRange(
   min: number,
   max: number,
   step: number,
-  isInt = false,
-  maxPerAxis = 60
+  isInt = false
 ): number[] {
   if (!Number.isFinite(min)) return [1];
   if (!Number.isFinite(max) || max < min || !Number.isFinite(step) || step <= 0) {
@@ -58,7 +57,7 @@ export function buildNumericRange(
   }
   const out: number[] = [];
   const seen = new Set<number>();
-  for (let v = min; v <= max + 1e-9 && out.length < maxPerAxis; v += step) {
+  for (let v = min; v <= max + 1e-9; v += step) {
     const rounded = isInt ? Math.round(v) : Number(v.toFixed(4));
     if (!seen.has(rounded)) {
       seen.add(rounded);
@@ -201,10 +200,11 @@ export function buildAxesFromSweepConfigs(
 export function computeTotalCombinationSpace(axes: OptimisationAxis[]): number {
   const valid = axes.filter((a) => a.values.length > 0);
   if (valid.length === 0) return 1;
-  let prod = 1;
+  let prod = 1n;
+  const maxSafe = BigInt(Number.MAX_SAFE_INTEGER);
   for (const a of valid) {
-    prod *= a.values.length;
-    if (prod >= 10_000_000) return 10_000_000;
+    prod *= BigInt(a.values.length);
+    if (prod >= maxSafe) return Number.MAX_SAFE_INTEGER;
   }
-  return prod;
+  return Number(prod);
 }

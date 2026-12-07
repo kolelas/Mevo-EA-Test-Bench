@@ -546,10 +546,18 @@ export type TestingLoopStatus =
   | 'pausing'
   | 'paused'
   | 'resuming'
+  | 'time_expired'
   | 'completed'
   | 'exhausted'
   | 'cancelled'
   | 'failed';
+
+export interface BestRunsByCriteria {
+  bestProfitFactor: OptimisationRun | null;
+  bestBalance: OptimisationRun | null;
+  lowestDrawdown: OptimisationRun | null;
+  bestNetProfit: OptimisationRun | null;
+}
 
 export interface TestingLoopCheckpoint {
   checkpointVersion?: number;
@@ -568,12 +576,15 @@ export interface TestingLoopCheckpoint {
   testedFingerprints: string[];
   cursorIndex: number;
   cursorIndexBig?: string;
+  fallbackCursorBig?: string;
   priorityCursor?: number;
   drawAttemptCursor?: number;
   exhaustivelyTraversed?: boolean;
   generation?: number;
   populationGenomes?: number[][];
   rngState?: number;
+  timeBudgetMs?: number;
+  elapsedActiveMs?: number;
   status: TestingLoopStatus;
   terminationReason?: string;
   pausedAtUtc?: string;
@@ -621,7 +632,9 @@ export interface OptimisationSearchOptions {
   stopOnProfitable: boolean;
   minNetProfit: number;
   minWinningTrades: number;
-  maxCombinations: number;
+  maxCombinations?: number;
+  timeBudgetMs?: number;
+  nowMs?: () => number;
   priorityCombinations?: Record<string, StrategyParamValue>[];
   seed?: number;
   testRunId?: string;
@@ -637,6 +650,7 @@ export interface OptimisationSearchOptions {
 export interface OptimisationSearchSummary {
   runs: OptimisationRun[];
   top10ByProfitToDrawdown: OptimisationRun[];
+  bestByCriteria?: BestRunsByCriteria;
   algorithm: OptimizationAlgorithm;
   searchMode?: TestingLoopSearchMode;
   criterion: OptimizationCriterion;
@@ -648,6 +662,9 @@ export interface OptimisationSearchSummary {
   foundProfitable: boolean;
   pboEstimatePct?: number | null;
   elapsedMs: number;
+  timeBudgetMs?: number;
+  elapsedActiveMs?: number;
+  spaceExhausted?: boolean;
   // Traceability metadata linking optimisation results to exact inputs & dataset provenance
   testRunId?: string;
   loopStatus?: TestingLoopStatus;

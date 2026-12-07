@@ -495,7 +495,7 @@ export function compactBacktestForCloud(result: BacktestResult): BacktestResult 
 
 export const OPTIMISATION_ARCHIVE_VERSION = 2;
 export const OPTIMISATION_RUNS_PER_CHUNK = 200;
-export const OPTIMISATION_FINGERPRINTS_PER_CHUNK = 4_000;
+export const MAX_OPTIMISATION_FP_CHUNK_ITEMS = 5_000;
 export const MAX_OPTIMISATION_ARCHIVE_CHUNKS = 5_000;
 export const SAFE_OPTIMISATION_CHUNK_BYTES = 750_000;
 export const MAX_OPTIMISATION_ARCHIVE_DOC_BYTES = 950_000;
@@ -594,7 +594,7 @@ export function chunkOptimisationForCloud(
   );
   const maxFingerprintsPerChunk = Math.max(
     1,
-    Math.floor(options?.maxFingerprintsPerChunk ?? OPTIMISATION_FINGERPRINTS_PER_CHUNK)
+    Math.floor(options?.maxFingerprintsPerChunk ?? MAX_OPTIMISATION_FP_CHUNK_ITEMS)
   );
   const maxChunkBytes = Math.max(2048, options?.maxChunkBytes ?? SAFE_OPTIMISATION_CHUNK_BYTES);
   const maxDocBytes = Math.max(4096, options?.maxDocBytes ?? MAX_OPTIMISATION_ARCHIVE_DOC_BYTES);

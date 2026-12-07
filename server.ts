@@ -665,6 +665,7 @@ export async function createApp(options?: {
     '/api/mt5/parse-report',
     '/api/data/parse-csv',
     '/api/market/datasets',
+    '/api/optimisations',
     '/api/mt5/agent/submit-result',
     '/api/admin/archive/validate-csv',
   ]);
@@ -1328,7 +1329,7 @@ export async function createApp(options?: {
     res.json({ byStrategy: readStoredOptimisations() });
   });
 
-  app.post('/api/optimisations', (req, res) => {
+  app.post('/api/optimisations', uploadJson, (req, res) => {
     const body = req.body || {};
     const strategyId = typeof body.strategyId === 'string' ? body.strategyId.trim() : '';
     const summary = body.summary as Partial<OptimisationSearchSummary> | undefined;
@@ -1351,8 +1352,25 @@ export async function createApp(options?: {
       foundProfitable: Boolean(summary.foundProfitable),
       pboEstimatePct: summary.pboEstimatePct ?? null,
       elapsedMs: Number(summary.elapsedMs) || 0,
+      ...(typeof summary.timeBudgetMs === 'number' ? { timeBudgetMs: summary.timeBudgetMs } : {}),
+      ...(typeof summary.elapsedActiveMs === 'number' ? { elapsedActiveMs: summary.elapsedActiveMs } : {}),
+      ...(typeof summary.spaceExhausted === 'boolean' ? { spaceExhausted: summary.spaceExhausted } : {}),
+      ...(summary.loopStatus ? { loopStatus: summary.loopStatus } : {}),
+      ...(summary.terminationReason ? { terminationReason: summary.terminationReason } : {}),
+      ...(typeof summary.totalConfigurationSpace === 'number'
+        ? { totalConfigurationSpace: summary.totalConfigurationSpace }
+        : {}),
+      ...(summary.totalConfigurationSpaceBig
+        ? { totalConfigurationSpaceBig: summary.totalConfigurationSpaceBig }
+        : {}),
+      ...(typeof summary.remainingCombinations === 'number'
+        ? { remainingCombinations: summary.remainingCombinations }
+        : {}),
+      ...(summary.testRunId ? { testRunId: summary.testRunId } : {}),
+      ...(summary.checkpoint ? { checkpoint: summary.checkpoint } : {}),
+      ...(summary.bestByCriteria ? { bestByCriteria: summary.bestByCriteria } : {}),
       top10ByProfitToDrawdown: summary.top10ByProfitToDrawdown.slice(0, 10),
-      runs: Array.isArray(summary.runs) ? summary.runs.slice(0, 150) : [],
+      runs: Array.isArray(summary.runs) ? summary.runs : [],
     };
     try {
       const existing = readStoredOptimisations();
@@ -2537,7 +2555,7 @@ export async function createApp(options?: {
     const dateFrom = String(body.dateFrom || '').slice(0, 20);
     const dateTo = String(body.dateTo || '').slice(0, 20);
     const criterion = String(body.criterion || 'profit_to_drawdown_max').slice(0, 40);
-    const budget = Math.min(25000, Math.max(20, Number(body.budget) || 2000));
+    const timeBudgetMs = Number(body.timeBudgetMs) || 600_000;
     const codeExcerpt = String(body.codeExcerpt || '').slice(0, 3500);
     const rawParams = Array.isArray(body.params) ? (body.params as StrategyParam[]) : [];
     const topRunsFeedback = Array.isArray(body.topRunsFeedback) ? body.topRunsFeedback.slice(0, 8) : [];
@@ -2593,7 +2611,7 @@ export async function createApp(options?: {
     const untrustedBlock = [
       `Active EA: ${strategyName} (${engine.toUpperCase()})`,
       `Market & Window: ${symbol} ${timeframe} from ${dateFrom} to ${dateTo}`,
-      `Optimization Target Criterion: ${criterion} (Total Sweep Budget: ${budget} passes)`,
+      `Optimization Target Criterion: ${criterion} (Time-Bounded Continuous Search: ${Math.round(timeBudgetMs / 1000)}s budget until deadline or space exhaustion)`,
       `Declared Tunable EA Inputs (${tunableParams.length} of ${sanitizedParams.length}):`,
       paramSummaryLines,
       codeExcerpt ? `\nEA Source Code Excerpt:\n${codeExcerpt.slice(0, 1800)}` : '',

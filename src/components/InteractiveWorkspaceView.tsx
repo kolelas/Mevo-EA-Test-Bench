@@ -60,10 +60,13 @@ import {
   setAllTunableAxesEnabled,
 } from '../engine/genericOptimiser';
 import {
-  TESTING_LOOP_SAFETY_CAP,
+  MIN_TIME_BUDGET_MS,
+  TIME_BUDGET_PRESETS_MS,
   canResumeCheckpoint,
   computeConfigSpaceHash,
   createTestRunId,
+  extractBestRunsByCriteria,
+  formatDurationMs,
   resolveAlgorithmSearchMode,
   validateTestingLoopConfiguration,
 } from '../engine/testingLoop';
@@ -146,18 +149,22 @@ const CHART_RANGE_PRESETS = [
 
 function resolveInitialLoopState(summary: OptimisationSearchSummary | null | undefined): TestingLoopStatus {
   if (!summary) return 'idle';
-  const mode = summary.searchMode ?? resolveAlgorithmSearchMode(summary.algorithm);
-  if (summary.loopStatus && summary.loopStatus !== 'running' && summary.loopStatus !== 'pausing' && summary.loopStatus !== 'resuming') {
-    if (mode === 'heuristic' && summary.loopStatus === 'exhausted') return 'completed';
+  if (
+    summary.loopStatus &&
+    summary.loopStatus !== 'running' &&
+    summary.loopStatus !== 'pausing' &&
+    summary.loopStatus !== 'resuming'
+  ) {
     return summary.loopStatus;
   }
   if (summary.checkpoint && summary.checkpoint.remainingCombinations > 0) {
-    if (mode === 'heuristic' && summary.checkpoint.status === 'exhausted') return 'completed';
     return summary.checkpoint.status;
   }
   if (summary.totalExecuted > 0) {
-    if (mode === 'heuristic') return 'completed';
-    return (summary.remainingCombinations ?? 0) === 0 ? 'exhausted' : 'completed';
+    if (summary.spaceExhausted) return 'exhausted';
+    return (summary.remainingCombinations ?? 0) === 0 && summary.searchMode === 'exhaustive'
+      ? 'exhausted'
+      : 'completed';
   }
   return 'idle';
 }
@@ -213,11 +220,14 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
     sanitizeParamsToStrategy(strategy, config.params)
   );
 
-  // Testing Loop configuration
+  // Testing Loop configuration (User-Defined Time-Bounded Continuous Search)
   const [optAlgorithm, setOptAlgorithm] = useState<OptimizationAlgorithm>('genetic');
   const [optCriterion, setOptCriterion] = useState<OptimizationCriterion>('profit_to_drawdown_max');
   const [scaleMode, setScaleMode] = useState<GenericScaleMode>('deep');
-  const [runCap, setRunCap] = useState<number>(250);
+  const [timeBudgetMs, setTimeBudgetMs] = useState<number>(0);
+  const [timeUnit, setTimeUnit] = useState<'sec' | 'min' | 'hr'>('min');
+  const [timeBudgetTouched, setTimeBudgetTouched] = useState<boolean>(false);
+  const [durationDraftRaw, setDurationDraftRaw] = useState<string>('');
   const [minNetProfit, setMinNetProfit] = useState<number>(1);
   const [minWinningTrades, setMinWinningTrades] = useState<number>(1);
   const [genericAxes, setGenericAxes] = useState<GenericAxisConfig[]>(() =>
@@ -247,6 +257,10 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
     bestNetProfit: number;
     bestScore: number;
     generation?: number;
+    elapsedActiveMs: number;
+    remainingTimeMs: number;
+    timeBudgetMs: number;
+    evaluationsPerSec: number;
   }>({
     executed: savedSummary?.totalExecuted ?? 0,
     totalPlanned: savedSummary?.totalPlanned ?? 0,
@@ -254,12 +268,23 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
     bestNetProfit: savedSummary?.top10ByProfitToDrawdown?.[0]?.netProfit ?? -Infinity,
     bestScore: savedSummary?.top10ByProfitToDrawdown?.[0]?.criterionScore ?? -Infinity,
     generation: savedSummary?.generationsCompleted,
+    elapsedActiveMs: savedSummary?.elapsedActiveMs ?? savedSummary?.checkpoint?.elapsedActiveMs ?? 0,
+    remainingTimeMs: Math.max(
+      0,
+      (savedSummary?.timeBudgetMs ?? savedSummary?.checkpoint?.timeBudgetMs ?? 0) -
+        (savedSummary?.elapsedActiveMs ?? savedSummary?.checkpoint?.elapsedActiveMs ?? 0)
+    ),
+    timeBudgetMs: savedSummary?.timeBudgetMs ?? savedSummary?.checkpoint?.timeBudgetMs ?? 0,
+    evaluationsPerSec: 0,
   });
+  const [liveWallClockTick, setLiveWallClockTick] = useState<number>(0);
   const [statusMessage, setStatusMessage] = useState<{ text: string; ok: boolean } | null>(null);
   const [checkpointRecoveryError, setCheckpointRecoveryError] = useState<{
     status: 'corrupt' | 'incompatible_version';
     reason: string;
   } | null>(null);
+
+  const timeBudgetInputRef = useRef<HTMLInputElement | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const pauseRequestedRef = useRef<boolean>(false);
@@ -268,9 +293,22 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
   const lastSyncedSavedSummaryRef = useRef<OptimisationSearchSummary | null>(savedSummary);
   const settingsHydratedRef = useRef<boolean>(false);
   const hydratedStrategyKeyRef = useRef<string | null>(null);
+  const activeClockAnchorRef = useRef<{
+    sessionStartMono: number;
+    priorElapsedMs: number;
+    sessionBudgetMs: number;
+  } | null>(null);
 
   const isLoopBusy =
     loopState === 'running' || loopState === 'pausing' || loopState === 'resuming';
+
+  useEffect(() => {
+    if (!isLoopBusy) return;
+    const timer = window.setInterval(() => {
+      setLiveWallClockTick((t) => t + 1);
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [isLoopBusy]);
 
   // Sync draft state when parent config changes
   useEffect(() => {
@@ -321,7 +359,16 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
         setOptAlgorithm(restoredSettings.optAlgorithm);
         setOptCriterion(restoredSettings.optCriterion);
         setScaleMode(nextScale);
-        setRunCap(restoredSettings.runCap);
+        setTimeBudgetMs(restoredSettings.timeBudgetMs);
+        setTimeBudgetTouched(restoredSettings.timeBudgetMs > 0);
+        setDurationDraftRaw(restoredSettings.timeBudgetMs <= 0 ? '' : 'valid');
+        if (restoredSettings.timeBudgetMs > 0 && restoredSettings.timeBudgetMs % 3_600_000 === 0) {
+          setTimeUnit('hr');
+        } else if (restoredSettings.timeBudgetMs > 0 && restoredSettings.timeBudgetMs % 60_000 !== 0) {
+          setTimeUnit('sec');
+        } else {
+          setTimeUnit('min');
+        }
         setMinNetProfit(restoredSettings.minNetProfit);
         setMinWinningTrades(restoredSettings.minWinningTrades);
         if (Number.isFinite(restoredSettings.sampleSplitPct)) {
@@ -389,6 +436,32 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
     setGeminiPlan(null);
     setGeminiError(null);
     setLoopState(resolveInitialLoopState(effectiveSummary));
+    const hydratedElapsed =
+      effectiveSummary?.elapsedActiveMs ?? effectiveSummary?.checkpoint?.elapsedActiveMs ?? 0;
+    const hydratedBudget =
+      effectiveSummary?.timeBudgetMs ??
+      effectiveSummary?.checkpoint?.timeBudgetMs ??
+      ('settings' in localLoad ? localLoad.settings?.timeBudgetMs : undefined) ??
+      0;
+    if (
+      !('settings' in localLoad && localLoad.settings) &&
+      hydratedBudget > 0
+    ) {
+      setTimeBudgetMs(hydratedBudget);
+      setTimeBudgetTouched(true);
+      setDurationDraftRaw('valid');
+      if (hydratedBudget % 3_600_000 === 0) {
+        setTimeUnit('hr');
+      } else if (hydratedBudget % 60_000 !== 0) {
+        setTimeUnit('sec');
+      } else {
+        setTimeUnit('min');
+      }
+    } else if (!('settings' in localLoad && localLoad.settings) && hydratedBudget <= 0) {
+      setTimeBudgetMs(0);
+      setTimeBudgetTouched(false);
+      setDurationDraftRaw('');
+    }
     setLoopProgress({
       executed: effectiveSummary?.totalExecuted ?? 0,
       totalPlanned: effectiveSummary?.totalPlanned ?? 0,
@@ -396,6 +469,10 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
       bestNetProfit: effectiveSummary?.top10ByProfitToDrawdown?.[0]?.netProfit ?? -Infinity,
       bestScore: effectiveSummary?.top10ByProfitToDrawdown?.[0]?.criterionScore ?? -Infinity,
       generation: effectiveSummary?.generationsCompleted,
+      elapsedActiveMs: hydratedElapsed,
+      remainingTimeMs: Math.max(0, hydratedBudget - hydratedElapsed),
+      timeBudgetMs: hydratedBudget,
+      evaluationsPerSec: 0,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [strategy.id, paramSchemaSignature, persistenceUserKey]);
@@ -416,7 +493,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
       optAlgorithm,
       optCriterion,
       scaleMode,
-      runCap,
+      timeBudgetMs,
       minNetProfit,
       minWinningTrades,
       sampleSplitPct,
@@ -435,7 +512,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
       optAlgorithm,
       optCriterion,
       scaleMode,
-      runCap,
+      timeBudgetMs,
       minNetProfit,
       minWinningTrades,
       sampleSplitPct,
@@ -531,11 +608,31 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
   }, [activeResultFingerprint, currentFingerprint]);
 
   const spaceValidation = useMemo(
-    () => validateTestingLoopConfiguration(strategy, genericAxes, optAlgorithm, runCap),
-    [strategy, genericAxes, optAlgorithm, runCap]
+    () => validateTestingLoopConfiguration(strategy, genericAxes, optAlgorithm, timeBudgetMs),
+    [strategy, genericAxes, optAlgorithm, timeBudgetMs]
   );
 
-  const activeAxes = spaceValidation.axes;
+  const nonDurationSpaceValidation = useMemo(
+    () => validateTestingLoopConfiguration(strategy, genericAxes, optAlgorithm, MIN_TIME_BUDGET_MS),
+    [strategy, genericAxes, optAlgorithm]
+  );
+
+  const showValidationError =
+    !spaceValidation.valid &&
+    Boolean(spaceValidation.error) &&
+    (!nonDurationSpaceValidation.valid || timeBudgetTouched);
+
+  const isRunButtonBlocked =
+    !nonDurationSpaceValidation.valid || (timeBudgetTouched && !spaceValidation.valid);
+
+  const testPeriodDays = useMemo(() => {
+    const fromMs = Date.parse(`${draftDateFrom}T00:00:00.000Z`);
+    const toMs = Date.parse(`${draftDateTo}T00:00:00.000Z`);
+    if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || toMs < fromMs) return 0;
+    return Math.max(1, Math.round((toMs - fromMs) / 86_400_000));
+  }, [draftDateFrom, draftDateTo]);
+
+  const activeAxes = nonDurationSpaceValidation.axes;
   const tunableCount = useMemo(
     () => genericAxes.filter((a) => a.type !== 'string').length,
     [genericAxes]
@@ -546,8 +643,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
   );
   const allTunableSelected = tunableCount > 0 && enabledCount === tunableCount;
 
-  const totalConfigurationSpace = spaceValidation.totalConfigurationSpace;
-  const effectiveRunCap = spaceValidation.effectivePlannedLimit;
+  const totalConfigurationSpace = nonDurationSpaceValidation.totalConfigurationSpace;
 
   const currentSpaceHash = useMemo(
     () => computeConfigSpaceHash(strategy.id, draftConfig, optAlgorithm, activeAxes),
@@ -761,7 +857,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
           dateFrom: draftDateFrom,
           dateTo: draftDateTo,
           criterion: optCriterion,
-          budget: Math.max(1, effectiveRunCap || runCap),
+          timeBudgetMs,
           params: strategy.params,
           codeExcerpt: strategy.code.slice(0, 3500),
           topRunsFeedback: feedback,
@@ -817,17 +913,28 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
       activeAlg = 'gemini_ai';
     }
 
+    if (timeBudgetMs < MIN_TIME_BUDGET_MS) {
+      setTimeBudgetTouched(true);
+      setStatusMessage({
+        ok: false,
+        text: 'Define the time-based length of the testing period (at least 1 second) before running the testing loop.',
+      });
+      window.requestAnimationFrame(() => timeBudgetInputRef.current?.focus());
+      return;
+    }
+
     const validation = validateTestingLoopConfiguration(
       strategy,
       workingAxes,
       activeAlg,
-      runCap
+      timeBudgetMs
     );
     if (!validation.valid) {
+      setTimeBudgetTouched(true);
       setLoopState('failed');
       setStatusMessage({
         ok: false,
-        text: validation.error || 'Configuration space is invalid or empty.',
+        text: validation.error || 'Configuration space or time duration is invalid.',
       });
       return;
     }
@@ -861,6 +968,13 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
       ? checkpointToUse.testRunId
       : createTestRunId('loop');
 
+    const priorElapsedMs = shouldResume ? checkpointToUse?.elapsedActiveMs ?? 0 : 0;
+    const effectiveSessionBudgetMs = shouldResume
+      ? checkpointToUse?.status === 'time_expired' || timeBudgetMs <= priorElapsedMs
+        ? priorElapsedMs + timeBudgetMs
+        : timeBudgetMs
+      : timeBudgetMs;
+
     pauseRequestedRef.current = false;
     cancelRequestedRef.current = false;
     const controller = new AbortController();
@@ -872,13 +986,16 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
     const alreadyTestedCount = shouldResume && checkpointToUse
       ? checkpointToUse.testedFingerprints.length
       : 0;
-    const remainingToTest = Math.max(0, validation.totalConfigurationSpace - alreadyTestedCount);
-    const nextBatchCap = Math.min(validation.effectivePlannedLimit, Math.max(1, remainingToTest));
-    const targetCumulativePlanned = alreadyTestedCount + nextBatchCap;
+    const initialRemainingTimeMs = Math.max(0, effectiveSessionBudgetMs - priorElapsedMs);
+    activeClockAnchorRef.current = {
+      sessionStartMono: typeof performance !== 'undefined' ? performance.now() : Date.now(),
+      priorElapsedMs,
+      sessionBudgetMs: effectiveSessionBudgetMs,
+    };
 
     setLoopProgress({
       executed: alreadyTestedCount,
-      totalPlanned: targetCumulativePlanned,
+      totalPlanned: validation.totalConfigurationSpace,
       profitableCount: shouldResume ? optimisationSummary?.profitableCount ?? 0 : 0,
       bestNetProfit: shouldResume
         ? optimisationSummary?.top10ByProfitToDrawdown?.[0]?.netProfit ?? -Infinity
@@ -891,13 +1008,17 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
         : activeAlg === 'genetic'
           ? 1
           : undefined,
+      elapsedActiveMs: priorElapsedMs,
+      remainingTimeMs: initialRemainingTimeMs,
+      timeBudgetMs: effectiveSessionBudgetMs,
+      evaluationsPerSec: 0,
     });
 
     setStatusMessage({
       ok: true,
       text: shouldResume
-        ? `Resuming loop ${testRunId}: testing up to ${nextBatchCap.toLocaleString()} remaining configs on ${draftSymbol}...`
-        : `Starting testing loop ${testRunId}: evaluating up to ${nextBatchCap.toLocaleString()} of ${validation.totalConfigurationSpace.toLocaleString()} configs on ${draftSymbol}...`,
+        ? `Resuming loop ${testRunId}: ${formatDurationMs(initialRemainingTimeMs)} time budget remaining on ${draftSymbol}...`
+        : `Starting testing loop ${testRunId}: running for ${formatDurationMs(effectiveSessionBudgetMs)} across ${validation.totalConfigurationSpace.toLocaleString()} configs on ${draftSymbol}...`,
     });
 
     onUpdateConfig({
@@ -914,7 +1035,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
       params: draftConfig.params,
     });
 
-    // Ensure 'running' state renders visibly before cooperative batch execution begins
+    // Ensure 'running' state renders visibly before cooperative execution begins
     setLoopState('running');
     await new Promise((resolve) => setTimeout(resolve, 0));
 
@@ -931,7 +1052,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
           stopOnProfitable: false,
           minNetProfit,
           minWinningTrades,
-          maxCombinations: nextBatchCap,
+          timeBudgetMs: effectiveSessionBudgetMs,
           totalConfigurationSpace: validation.totalConfigurationSpace,
           totalConfigurationSpaceBig: validation.totalConfigurationSpaceBig,
           configSpaceHash: spaceHash,
@@ -945,7 +1066,15 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
               ? workingPlan.priorityCombinations.map((p) => p.params)
               : undefined,
         },
-        (prog) => setLoopProgress(prog),
+        (prog) =>
+          setLoopProgress((prev) => ({
+            ...prev,
+            ...prog,
+            elapsedActiveMs: prog.elapsedActiveMs ?? prev.elapsedActiveMs,
+            remainingTimeMs: prog.remainingTimeMs ?? prev.remainingTimeMs,
+            timeBudgetMs: prog.timeBudgetMs ?? prev.timeBudgetMs,
+            evaluationsPerSec: prog.evaluationsPerSec ?? prev.evaluationsPerSec,
+          })),
         controller.signal
       );
 
@@ -968,24 +1097,44 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
         evaluateFullWithIsOos(topRun.params, resolved.ticks);
       }
 
+      const finalElapsed = summary.elapsedActiveMs ?? summary.elapsedMs;
+      const finalBudget = summary.timeBudgetMs ?? effectiveSessionBudgetMs;
+      setLoopProgress({
+        executed: summary.totalExecuted,
+        totalPlanned: summary.totalPlanned,
+        profitableCount: summary.profitableCount,
+        bestNetProfit: summary.top10ByProfitToDrawdown?.[0]?.netProfit ?? -Infinity,
+        bestScore: summary.top10ByProfitToDrawdown?.[0]?.criterionScore ?? -Infinity,
+        generation: summary.generationsCompleted,
+        elapsedActiveMs: finalElapsed,
+        remainingTimeMs: Math.max(0, finalBudget - finalElapsed),
+        timeBudgetMs: finalBudget,
+        evaluationsPerSec:
+          summary.elapsedMs > 0
+            ? Number(((summary.totalExecuted * 1000) / summary.elapsedMs).toFixed(2))
+            : 0,
+      });
+
       const terminalState: TestingLoopStatus =
         summary.loopStatus ??
         (pauseRequestedRef.current
           ? 'paused'
           : cancelRequestedRef.current || controller.signal.aborted
             ? 'cancelled'
-            : resolveAlgorithmSearchMode(activeAlg) === 'heuristic'
-              ? 'completed'
-              : (summary.remainingCombinations ?? 0) === 0
-                ? 'exhausted'
-                : 'completed');
+            : summary.spaceExhausted
+              ? 'exhausted'
+              : 'completed');
 
       setLoopState(terminalState);
       setStatusMessage({
-        ok: terminalState === 'completed' || terminalState === 'exhausted' || terminalState === 'paused',
+        ok:
+          terminalState === 'completed' ||
+          terminalState === 'exhausted' ||
+          terminalState === 'time_expired' ||
+          terminalState === 'paused',
         text:
           summary.terminationReason ||
-          `Loop ${terminalState}: ${summary.totalExecuted.toLocaleString()} configs evaluated in ${(summary.elapsedMs / 1000).toFixed(2)}s (${summary.profitableCount} profitable).`,
+          `Loop ${terminalState}: ${summary.totalExecuted.toLocaleString()} configs evaluated in ${(finalElapsed / 1000).toFixed(2)}s (${summary.profitableCount} profitable).`,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -997,6 +1146,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
         setStatusMessage({ ok: false, text: `Testing loop failed: ${msg}` });
       }
     } finally {
+      activeClockAnchorRef.current = null;
       abortRef.current = null;
       pauseRequestedRef.current = false;
       cancelRequestedRef.current = false;
@@ -1046,6 +1196,10 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
       bestNetProfit: -Infinity,
       bestScore: -Infinity,
       generation: undefined,
+      elapsedActiveMs: 0,
+      remainingTimeMs: timeBudgetMs,
+      timeBudgetMs,
+      evaluationsPerSec: 0,
     });
     onResetCheckpoint?.();
     setStatusMessage({
@@ -1194,8 +1348,16 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
     const filtered = filterProfitableOnly
       ? base.filter((r) => r.netProfit > 0 && r.winningTrades >= minWinningTrades)
       : base;
-    return filtered.slice(0, resultsViewMode === 'top10' ? 10 : 200);
+    return resultsViewMode === 'top10' ? filtered.slice(0, 10) : filtered;
   }, [optimisationSummary, resultsViewMode, filterProfitableOnly, minWinningTrades]);
+
+  const bestByCriteria = useMemo(() => {
+    if (!optimisationSummary || optimisationSummary.runs.length === 0) return null;
+    return (
+      optimisationSummary.bestByCriteria ??
+      extractBestRunsByCriteria(optimisationSummary.runs, draftCapital)
+    );
+  }, [optimisationSummary, draftCapital]);
 
   const sweptParamColumns = useMemo(
     () => activeAxes.filter((a) => a.values.length > 1).slice(0, 4),
@@ -1273,6 +1435,8 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
         return 'PAUSED';
       case 'resuming':
         return 'RESUMING...';
+      case 'time_expired':
+        return 'TIME EXPIRED';
       case 'exhausted':
         return 'EXHAUSTED';
       case 'completed':
@@ -1284,6 +1448,35 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
       default:
         return 'IDLE';
     }
+  })();
+
+  const liveClockValues = (() => {
+    void liveWallClockTick;
+    if (isLoopBusy && activeClockAnchorRef.current) {
+      const anchor = activeClockAnchorRef.current;
+      const nowMono = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const elapsed = Math.max(0, Math.round(anchor.priorElapsedMs + Math.max(0, nowMono - anchor.sessionStartMono)));
+      const remaining = Math.max(0, anchor.sessionBudgetMs - elapsed);
+      return {
+        elapsedMs: elapsed,
+        remainingMs: remaining,
+        budgetMs: anchor.sessionBudgetMs,
+      };
+    }
+    if (loopState === 'idle' && !optimisationSummary) {
+      return {
+        elapsedMs: 0,
+        remainingMs: timeBudgetMs,
+        budgetMs: timeBudgetMs,
+      };
+    }
+    const budget = loopProgress.timeBudgetMs || timeBudgetMs;
+    const elapsed = loopProgress.elapsedActiveMs;
+    return {
+      elapsedMs: elapsed,
+      remainingMs: Math.max(0, budget - elapsed),
+      budgetMs: budget,
+    };
   })();
 
   const displayedWindowLabel =
@@ -1357,19 +1550,22 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
               <button
                 type="button"
                 onClick={() => void handleStartTestingLoop({ resume: true })}
-                disabled={isGeminiLoading}
+                disabled={isGeminiLoading || isRunButtonBlocked}
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold bg-gradient-to-r from-violet-500 to-purple-500 hover:from-violet-400 hover:to-purple-400 text-white shadow-[0_6px_18px_rgba(168,85,247,0.35)] cursor-pointer disabled:opacity-50"
               >
                 <Play className="w-3.5 h-3.5 fill-current" />
                 <span>
-                  {loopState === 'completed' ? 'Continue Remaining' : 'Resume Loop'} (
-                  {remainingCombinations.toLocaleString()} left)
+                  {loopState === 'paused'
+                    ? 'Resume Loop'
+                    : loopState === 'time_expired'
+                      ? 'Continue Loop'
+                      : 'Continue Remaining'}
                 </span>
               </button>
               <button
                 type="button"
                 onClick={() => void handleStartTestingLoop({ resume: false })}
-                disabled={isGeminiLoading || !spaceValidation.valid}
+                disabled={isGeminiLoading || isRunButtonBlocked}
                 className="inline-flex items-center gap-1 px-3 py-2 rounded-full text-xs font-medium bg-white/[0.06] hover:bg-white/[0.12] border border-white/15 text-slate-200 cursor-pointer disabled:opacity-40"
               >
                 <RefreshCw className="w-3 h-3" />
@@ -1380,14 +1576,12 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
             <button
               type="button"
               onClick={() => void handleStartTestingLoop({ resume: false })}
-              disabled={isGeminiLoading || !spaceValidation.valid}
+              disabled={isGeminiLoading || isRunButtonBlocked}
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold bg-gradient-to-r from-violet-500 to-purple-500 hover:from-violet-400 hover:to-purple-400 text-white shadow-[0_6px_18px_rgba(168,85,247,0.35)] cursor-pointer disabled:opacity-50"
             >
               <Sparkles className="w-3.5 h-3.5" />
               <span>
-                {optAlgorithm === 'disabled'
-                  ? 'Run Single Loop Check'
-                  : `Run Testing Loop (${effectiveRunCap.toLocaleString()})`}
+                {optAlgorithm === 'disabled' ? 'Run Single Loop Check' : 'Run Testing Loop'}
               </span>
             </button>
           )}
@@ -1502,7 +1696,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                 className={
                   loopState === 'running' || loopState === 'resuming'
                     ? 'text-emerald-300'
-                    : loopState === 'pausing' || loopState === 'paused'
+                    : loopState === 'pausing' || loopState === 'paused' || loopState === 'time_expired'
                       ? 'text-amber-300'
                       : loopState === 'exhausted' || loopState === 'completed'
                         ? 'text-violet-300'
@@ -1518,45 +1712,201 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
               data-testid="loop-progress-counter"
               className="font-mono text-violet-300 tabular-nums shrink-0"
             >
-              {loopProgress.executed.toLocaleString()}/
-              {(optimisationSummary?.totalConfigurationSpace || totalConfigurationSpace || 1).toLocaleString()}
+              {loopProgress.executed.toLocaleString()} evaluated
             </span>
           </div>
 
           {assistantTab === 'loop' ? (
             <div className="space-y-3.5">
-              {/* Progress Bar */}
-              <div className="space-y-1">
-                <div className="flex justify-between text-[11px] text-slate-400">
-                  <span>
-                    {isLoopBusy
-                      ? `Evaluating Gen ${loopProgress.generation ?? 1}`
+              {/* Session Time Budget Telemetry & Search Space Status (No fake search % progress bar) */}
+              <div className="space-y-1.5">
+                <div className="flex justify-between text-[11px] font-mono tabular-nums text-slate-300">
+                  <span data-testid="loop-time-telemetry">
+                    {liveClockValues.budgetMs > 0
+                      ? `Elapsed ${formatDurationMs(liveClockValues.elapsedMs)} / ${formatDurationMs(liveClockValues.budgetMs)}`
+                      : 'Duration not set'}
+                  </span>
+                  <span className="text-violet-300">
+                    {liveClockValues.budgetMs > 0
+                      ? `${formatDurationMs(liveClockValues.remainingMs)} left`
+                      : 'Set length below'}
+                  </span>
+                </div>
+                <div
+                  className="w-full h-1.5 bg-violet-500/15 rounded-full overflow-hidden"
+                  aria-label="Session time budget elapsed"
+                >
+                  <div
+                    className="h-full bg-gradient-to-r from-violet-500 via-purple-400 to-fuchsia-400 transition-all duration-300"
+                    style={{
+                      width:
+                        liveClockValues.budgetMs > 0
+                          ? `${Math.min(
+                              100,
+                              (liveClockValues.elapsedMs / Math.max(1, liveClockValues.budgetMs)) * 100
+                            )}%`
+                          : '0%',
+                    }}
+                  />
+                </div>
+                <div className="flex justify-between text-[10px] text-slate-400">
+                  <span data-testid="loop-space-status">
+                    {loopState === 'exhausted' || optimisationSummary?.spaceExhausted
+                      ? `Space exhausted (${totalConfigurationSpace.toLocaleString()})`
                       : optimisationSummary
-                        ? `Found ${optimisationSummary.profitableCount} profitable (${remainingCombinations.toLocaleString()} left)`
-                        : spaceValidation.valid
-                          ? `Space ready: ${totalConfigurationSpace.toLocaleString()} configs`
-                          : 'Configure valid inputs in Plan'}
+                        ? `${optimisationSummary.profitableCount} profitable · ${remainingCombinations.toLocaleString()} untested`
+                        : nonDurationSpaceValidation.valid
+                          ? `Space: ${totalConfigurationSpace.toLocaleString()} configs`
+                          : 'Fix configuration in Plan'}
                   </span>
                   <span className="font-mono text-slate-200">
                     {loopProgress.bestNetProfit > -Infinity
                       ? `Best $${loopProgress.bestNetProfit.toFixed(0)}`
-                      : '--'}
+                      : loopProgress.evaluationsPerSec > 0
+                        ? `${loopProgress.evaluationsPerSec.toFixed(1)}/s`
+                        : '--'}
                   </span>
                 </div>
-                <div className="w-full h-1.5 bg-violet-500/15 rounded-full overflow-hidden">
-                  <div
-                    className="h-full bg-gradient-to-r from-violet-500 via-purple-400 to-fuchsia-400 transition-all duration-300"
-                    style={{
-                      width: `${Math.min(
-                        100,
-                        (loopProgress.executed /
-                          Math.max(1, loopProgress.totalPlanned || effectiveRunCap || 1)) *
-                          100
-                      )}%`,
-                    }}
-                  />
-                </div>
               </div>
+
+              {/* User-Defined Time Duration & Test Period Length (Directly editable on Loop tab) */}
+              {!isLoopBusy && (
+                <div className="bg-[#100C22] border border-violet-400/20 rounded-xl p-2.5 space-y-2.5">
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[10px] text-slate-300">
+                      <span className="font-semibold text-white">Loop Duration</span>
+                      <span
+                        className={`font-mono ${
+                          timeBudgetMs >= MIN_TIME_BUDGET_MS ? 'text-violet-300' : 'text-amber-300'
+                        }`}
+                      >
+                        {timeBudgetMs >= MIN_TIME_BUDGET_MS
+                          ? formatDurationMs(timeBudgetMs)
+                          : 'Required'}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-4 gap-1">
+                      {TIME_BUDGET_PRESETS_MS.map((preset) => (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          onClick={() => {
+                            setTimeBudgetTouched(true);
+                            setDurationDraftRaw('valid');
+                            if (preset.ms >= 3_600_000 && preset.ms % 3_600_000 === 0) {
+                              setTimeUnit('hr');
+                            } else {
+                              setTimeUnit('min');
+                            }
+                            setTimeBudgetMs(preset.ms);
+                          }}
+                          className={`py-1 rounded text-[10px] font-mono font-semibold cursor-pointer border ${
+                            timeBudgetMs === preset.ms
+                              ? 'bg-violet-500 text-white border-violet-400'
+                              : 'bg-white/[0.04] text-slate-300 border-white/10 hover:border-violet-400/35'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="grid grid-cols-[1fr_72px] gap-1.5">
+                      <input
+                        ref={timeBudgetInputRef}
+                        id="ws-time-budget"
+                        aria-label="Custom time budget"
+                        type="number"
+                        min={0}
+                        step={timeUnit === 'sec' ? 5 : 1}
+                        placeholder="Enter duration"
+                        value={
+                          timeBudgetMs <= 0
+                            ? durationDraftRaw === '0'
+                              ? '0'
+                              : ''
+                            : timeUnit === 'hr'
+                              ? String(Number((timeBudgetMs / 3_600_000).toFixed(2)))
+                              : timeUnit === 'min'
+                                ? String(Number((timeBudgetMs / 60_000).toFixed(2)))
+                                : String(Math.round(timeBudgetMs / 1_000))
+                        }
+                        onChange={(e) => {
+                          setTimeBudgetTouched(true);
+                          const rawVal = e.target.value;
+                          setDurationDraftRaw(rawVal);
+                          if (rawVal === '') {
+                            setTimeBudgetMs(0);
+                            return;
+                          }
+                          const parsed = Number(rawVal);
+                          if (!Number.isFinite(parsed) || parsed <= 0) {
+                            setTimeBudgetMs(0);
+                            return;
+                          }
+                          const mult =
+                            timeUnit === 'hr' ? 3_600_000 : timeUnit === 'min' ? 60_000 : 1_000;
+                          setTimeBudgetMs(Math.round(parsed * mult));
+                        }}
+                        className="w-full bg-[#0A0717] border border-violet-400/20 rounded-lg px-2 py-1 text-white placeholder:text-slate-500 font-mono text-[11px]"
+                      />
+                      <select
+                        id="ws-time-unit"
+                        aria-label="Time budget unit"
+                        value={timeUnit}
+                        onChange={(e) => {
+                          const nextUnit = e.target.value as 'sec' | 'min' | 'hr';
+                          setTimeUnit(nextUnit);
+                          if (timeBudgetMs > 0) {
+                            setDurationDraftRaw('valid');
+                          }
+                        }}
+                        className="w-full bg-[#0A0717] border border-violet-400/20 rounded-lg px-1.5 py-1 text-white text-[11px]"
+                      >
+                        <option value="sec">sec</option>
+                        <option value="min">min</option>
+                        <option value="hr">hr</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  {/* Test Period Length Selector */}
+                  <div className="pt-2 border-t border-violet-400/15 space-y-1.5">
+                    <div className="flex items-center justify-between text-[10px]">
+                      <span className="font-semibold text-slate-300">Test Period</span>
+                      <span className="font-mono text-violet-300">
+                        {testPeriodDays > 0 ? `${testPeriodDays}D` : 'Invalid'} · {draftDateFrom} → {draftDateTo}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-6 gap-1">
+                      {CHART_RANGE_PRESETS.map((r) => (
+                        <button
+                          key={r.label}
+                          type="button"
+                          onClick={() => applyQuickDateRange(r.days)}
+                          className={`py-0.5 rounded text-[10px] font-mono cursor-pointer border ${
+                            testPeriodDays === r.days
+                              ? 'bg-violet-500 text-white border-violet-400 font-semibold'
+                              : 'bg-white/[0.04] text-slate-300 border-white/10 hover:border-violet-400/35'
+                          }`}
+                        >
+                          {r.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {showValidationError && spaceValidation.error && (
+                    <div
+                      role="alert"
+                      data-testid="testing-loop-validation-error"
+                      className="rounded-lg bg-rose-950/55 border border-rose-500/40 px-2 py-1.5 text-[10px] text-rose-200 flex items-start gap-1.5"
+                    >
+                      <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+                      <span>{spaceValidation.error}</span>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Checkpoint / Reset Bar */}
               {optimisationSummary && !isLoopBusy && (
@@ -1850,6 +2200,34 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                       className="w-full bg-[#0A0717] border border-violet-400/20 rounded-lg px-2 py-1.5 text-white font-mono text-[11px]"
                     />
                   </div>
+                </div>
+
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[10px] text-slate-400">
+                    <span>Test Period</span>
+                    <span className="font-mono text-violet-300">
+                      {testPeriodDays > 0 ? `${testPeriodDays}D` : 'Invalid'}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-6 gap-1">
+                    {CHART_RANGE_PRESETS.map((r) => (
+                      <button
+                        key={r.label}
+                        type="button"
+                        onClick={() => applyQuickDateRange(r.days)}
+                        className={`py-0.5 rounded text-[10px] font-mono cursor-pointer border ${
+                          testPeriodDays === r.days
+                            ? 'bg-violet-500 text-white border-violet-400 font-semibold'
+                            : 'bg-white/[0.04] text-slate-300 border-white/10 hover:border-violet-400/35'
+                        }`}
+                      >
+                        {r.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
                   <div>
                     <label htmlFor="ws-from" className="block text-[10px] text-slate-400 mb-0.5">
                       From Date
@@ -2021,7 +2399,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                   </button>
                 </div>
               ) : (
-                /* Space-Driven Testing Loop Settings & Axis Ranges */
+                /* Time-Bounded Continuous Testing Loop Settings & Axis Ranges */
                 <div className="bg-[#100C22] border border-violet-400/20 rounded-xl p-3 space-y-2.5">
                   <div className="flex items-center justify-between text-[10px] font-mono bg-[#0A0717] border border-violet-400/20 rounded-lg px-2.5 py-1.5">
                     <span className="text-slate-300">
@@ -2030,19 +2408,12 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                         {totalConfigurationSpace.toLocaleString()}
                       </strong>
                     </span>
-                    <button
-                      type="button"
-                      disabled={totalConfigurationSpace <= 0}
-                      onClick={() =>
-                        setRunCap(Math.min(TESTING_LOOP_SAFETY_CAP, Math.max(1, totalConfigurationSpace)))
-                      }
-                      className="text-violet-300 hover:text-violet-200 hover:underline disabled:opacity-40 cursor-pointer"
-                    >
-                      Use Full Space
-                    </button>
+                    <span className="text-slate-400">
+                      Unbounded runs
+                    </span>
                   </div>
 
-                  {!spaceValidation.valid && spaceValidation.error && (
+                  {showValidationError && spaceValidation.error && (
                     <div
                       role="alert"
                       data-testid="testing-loop-validation-error"
@@ -2090,33 +2461,103 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-3 gap-2">
-                    <div>
-                      <label htmlFor="ws-budget" className="block text-[10px] text-slate-400 mb-0.5">
-                        Run Cap (max {TESTING_LOOP_SAFETY_CAP.toLocaleString()})
-                      </label>
+                  {/* Time Budget Controls (Presets + Custom Duration) */}
+                  <div className="space-y-1.5 bg-[#0A0717] border border-violet-400/20 rounded-lg p-2">
+                    <div className="flex items-center justify-between text-[10px] text-slate-300">
+                      <span>Loop Duration</span>
+                      <span
+                        className={`font-mono ${
+                          timeBudgetMs >= MIN_TIME_BUDGET_MS ? 'text-violet-300' : 'text-amber-300'
+                        }`}
+                      >
+                        {timeBudgetMs >= MIN_TIME_BUDGET_MS ? formatDurationMs(timeBudgetMs) : 'Required'}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-4 gap-1">
+                      {TIME_BUDGET_PRESETS_MS.map((preset) => (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          onClick={() => {
+                            setTimeBudgetTouched(true);
+                            setDurationDraftRaw('valid');
+                            if (preset.ms >= 3_600_000 && preset.ms % 3_600_000 === 0) {
+                              setTimeUnit('hr');
+                            } else {
+                              setTimeUnit('min');
+                            }
+                            setTimeBudgetMs(preset.ms);
+                          }}
+                          className={`py-1 rounded text-[10px] font-mono font-semibold cursor-pointer border ${
+                            timeBudgetMs === preset.ms
+                              ? 'bg-violet-500 text-white border-violet-400'
+                              : 'bg-white/[0.04] text-slate-300 border-white/10 hover:border-violet-400/35'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="grid grid-cols-[1fr_72px] gap-1.5 pt-0.5">
                       <input
-                        id="ws-budget"
+                        ref={timeBudgetInputRef}
+                        id="ws-time-budget"
+                        aria-label="Custom time budget"
                         type="number"
-                        min={1}
-                        max={TESTING_LOOP_SAFETY_CAP}
-                        value={runCap}
+                        min={0}
+                        step={timeUnit === 'sec' ? 5 : 1}
+                        placeholder="Enter duration"
+                        value={
+                          timeBudgetMs <= 0
+                            ? durationDraftRaw === '0'
+                              ? '0'
+                              : ''
+                            : timeUnit === 'hr'
+                              ? String(Number((timeBudgetMs / 3_600_000).toFixed(2)))
+                              : timeUnit === 'min'
+                                ? String(Number((timeBudgetMs / 60_000).toFixed(2)))
+                                : String(Math.round(timeBudgetMs / 1_000))
+                        }
                         onChange={(e) => {
+                          setTimeBudgetTouched(true);
                           const rawVal = e.target.value;
+                          setDurationDraftRaw(rawVal);
                           if (rawVal === '') {
-                            setRunCap(0);
+                            setTimeBudgetMs(0);
                             return;
                           }
-                          const parsed = Math.floor(Number(rawVal));
-                          setRunCap(
-                            Number.isFinite(parsed)
-                              ? Math.min(TESTING_LOOP_SAFETY_CAP, parsed)
-                              : 0
-                          );
+                          const parsed = Number(rawVal);
+                          if (!Number.isFinite(parsed) || parsed <= 0) {
+                            setTimeBudgetMs(0);
+                            return;
+                          }
+                          const mult =
+                            timeUnit === 'hr' ? 3_600_000 : timeUnit === 'min' ? 60_000 : 1_000;
+                          setTimeBudgetMs(Math.round(parsed * mult));
                         }}
-                        className="w-full bg-[#0A0717] border border-violet-400/20 rounded-lg px-2 py-1 text-white font-mono text-[11px]"
+                        className="w-full bg-black/45 border border-violet-400/20 rounded-lg px-2 py-1 text-white placeholder:text-slate-500 font-mono text-[11px]"
                       />
+                      <select
+                        id="ws-time-unit"
+                        aria-label="Time budget unit"
+                        value={timeUnit}
+                        onChange={(e) => {
+                          const nextUnit = e.target.value as 'sec' | 'min' | 'hr';
+                          setTimeUnit(nextUnit);
+                          if (timeBudgetMs > 0) {
+                            setDurationDraftRaw('valid');
+                          }
+                        }}
+                        className="w-full bg-black/45 border border-violet-400/20 rounded-lg px-1.5 py-1 text-white text-[11px]"
+                      >
+                        <option value="sec">sec</option>
+                        <option value="min">min</option>
+                        <option value="hr">hr</option>
+                      </select>
                     </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
                     <div>
                       <label htmlFor="ws-min-p" className="block text-[10px] text-slate-400 mb-0.5">
                         Min Profit ($)
@@ -2593,7 +3034,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                   <button
                     type="button"
                     onClick={() => void handleStartTestingLoop({ resume: canResume })}
-                    disabled={!spaceValidation.valid}
+                    disabled={isRunButtonBlocked}
                     className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold bg-gradient-to-r from-violet-500 to-purple-500 text-white cursor-pointer disabled:opacity-40"
                   >
                     <Sparkles className="w-3.5 h-3.5" />
@@ -2722,11 +3163,87 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
 
             {resultsTab === 'passes' ? (
               optimisationSummary && visibleRuns.length > 0 ? (
-                <div className="overflow-x-auto max-h-80">
-                  <table
-                    data-testid="passes-results-table"
-                    className="w-full text-left text-[11px] font-mono tabular-nums"
-                  >
+                <div className="space-y-3">
+                  {bestByCriteria && (
+                    <div
+                      data-testid="best-inputs-breakdown"
+                      className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2"
+                    >
+                      {[
+                        {
+                          key: 'pf',
+                          label: 'Best Profit Factor',
+                          run: bestByCriteria.bestProfitFactor,
+                          headline: bestByCriteria.bestProfitFactor
+                            ? `PF ${bestByCriteria.bestProfitFactor.profitFactor.toFixed(2)}`
+                            : '--',
+                          tone: 'text-violet-300',
+                        },
+                        {
+                          key: 'bal',
+                          label: 'Best Final Balance',
+                          run: bestByCriteria.bestBalance,
+                          headline: bestByCriteria.bestBalance
+                            ? `$${(draftCapital + bestByCriteria.bestBalance.netProfit).toFixed(2)}`
+                            : '--',
+                          tone: 'text-emerald-300',
+                        },
+                        {
+                          key: 'dd',
+                          label: 'Lowest Drawdown',
+                          run: bestByCriteria.lowestDrawdown,
+                          headline: bestByCriteria.lowestDrawdown
+                            ? `${bestByCriteria.lowestDrawdown.maxDrawdownPct.toFixed(2)}% DD`
+                            : '--',
+                          tone: 'text-cyan-300',
+                        },
+                        {
+                          key: 'net',
+                          label: 'Best Net Profit',
+                          run: bestByCriteria.bestNetProfit,
+                          headline: bestByCriteria.bestNetProfit
+                            ? `${bestByCriteria.bestNetProfit.netProfit >= 0 ? '+' : '-'}$${Math.abs(bestByCriteria.bestNetProfit.netProfit).toFixed(2)}`
+                            : '--',
+                          tone:
+                            bestByCriteria.bestNetProfit && bestByCriteria.bestNetProfit.netProfit >= 0
+                              ? 'text-emerald-300'
+                              : 'text-rose-400',
+                        },
+                      ].map((card) => {
+                        const r = card.run;
+                        if (!r) return null;
+                        const inputsText = activeAxes
+                          .slice(0, 3)
+                          .map((ax) => `${ax.key}=${String(r.params[ax.key])}`)
+                          .join(' · ');
+                        return (
+                          <button
+                            key={card.key}
+                            type="button"
+                            onClick={() => void handleSelectCandidateRun(r)}
+                            className="text-left bg-[#100C22] hover:bg-violet-500/15 border border-violet-400/20 rounded-xl p-2.5 space-y-1 transition-colors cursor-pointer"
+                          >
+                            <div className="flex items-center justify-between gap-1 text-[10px] text-slate-400">
+                              <span className="truncate">{card.label}</span>
+                              <span className="font-mono text-slate-500">#{r.passNumber}</span>
+                            </div>
+                            <div className={`text-sm font-bold font-mono tabular-nums ${card.tone}`}>
+                              {card.headline}
+                            </div>
+                            <div className="text-[10px] font-mono text-slate-300 truncate">
+                              {inputsText || 'Default params'}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <div className="overflow-x-auto max-h-80">
+                    <table
+                      data-testid="passes-results-table"
+                      className="w-full text-left text-[11px] font-mono tabular-nums"
+                    >
                     <thead>
                       <tr className="border-b border-violet-400/15 text-slate-400 bg-black/30">
                         <th className="py-2 px-1.5">Attempt</th>
@@ -2870,6 +3387,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                       })}
                     </tbody>
                   </table>
+                  </div>
                 </div>
               ) : (
                 <div className="p-6 text-center text-xs text-slate-400">
@@ -2892,7 +3410,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-white/5">
-                      {displayedResult.trades.slice(0, 200).map((t, i) => (
+                      {displayedResult.trades.map((t, i) => (
                         <tr
                           key={t.id}
                           className={`hover:bg-violet-500/10 ${

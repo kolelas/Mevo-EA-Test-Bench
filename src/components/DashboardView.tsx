@@ -21,6 +21,7 @@ import { PRESET_STRATEGIES } from '../engine/presets';
 import { generateMt5SetFile } from '../engine/strategyImport';
 import { getModellingLabel, resolveModellingMode } from '../engine/mt5Bridge';
 import { doesOptimisationMatchContext, downloadTextFile } from '../engine/reportExports';
+import { formatDurationMs } from '../engine/testingLoop';
 
 interface DashboardViewProps {
   recentResults: BacktestResult[];
@@ -546,7 +547,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <h2 className="text-sm font-semibold text-white">EA Targets &amp; Readiness</h2>
                 <div className="text-[11px] font-mono tabular-nums text-slate-400 mt-0.5">
                   {optimisationSummary
-                    ? `${optimisationSummary.totalExecuted.toLocaleString()} / ${optimisationSummary.totalPlanned.toLocaleString()} swept`
+                    ? `${optimisationSummary.totalExecuted.toLocaleString()} evaluated${
+                        typeof optimisationSummary.elapsedActiveMs === 'number'
+                          ? ` · ${formatDurationMs(optimisationSummary.elapsedActiveMs)}`
+                          : ''
+                      }`
                     : `${activeStrategy.params.length} inputs isolated`}
                 </div>
               </div>
@@ -565,28 +570,27 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <div className="space-y-2.5 text-xs">
               {[
                 {
-                  label: 'Configurations Tested',
+                  label: 'Configurations Evaluated',
                   val: optimisationSummary
-                    ? `${optimisationSummary.totalExecuted.toLocaleString()} / ${(
-                        optimisationSummary.totalConfigurationSpace ||
-                        optimisationSummary.totalPlanned ||
-                        optimisationSummary.totalExecuted
-                      ).toLocaleString()}`
+                    ? `${optimisationSummary.totalExecuted.toLocaleString()} (${
+                        optimisationSummary.spaceExhausted
+                          ? 'exhausted'
+                          : optimisationSummary.loopStatus === 'time_expired'
+                            ? 'time budget reached'
+                            : optimisationSummary.loopStatus || 'completed'
+                      })`
                     : `${recentResults.length} run${recentResults.length === 1 ? '' : 's'}`,
                   pct: optimisationSummary
-                    ? Math.min(
-                        100,
-                        Math.round(
-                          (optimisationSummary.totalExecuted /
-                            Math.max(
-                              1,
-                              optimisationSummary.totalConfigurationSpace ||
-                                optimisationSummary.totalPlanned ||
-                                1
-                            )) *
-                            100
+                    ? optimisationSummary.spaceExhausted
+                      ? 100
+                      : Math.min(
+                          100,
+                          Math.round(
+                            ((optimisationSummary.elapsedActiveMs || optimisationSummary.elapsedMs || 1) /
+                              Math.max(1, optimisationSummary.timeBudgetMs || optimisationSummary.elapsedActiveMs || optimisationSummary.elapsedMs || 1)) *
+                              100
+                          )
                         )
-                      )
                     : recentResults.length > 0
                       ? 18
                       : 0,
@@ -1235,8 +1239,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     Top 10 Optimisation Sets (Best Profit / Drawdown)
                   </h4>
                   <p className="text-[11px] text-slate-400 font-mono tabular-nums mt-0.5">
-                    Tried {optimisationSummary.totalExecuted.toLocaleString()} /{' '}
-                    {optimisationSummary.totalPlanned.toLocaleString()} combinations ·{' '}
+                    Evaluated {optimisationSummary.totalExecuted.toLocaleString()} configurations ·{' '}
                     {optimisationSummary.profitableCount.toLocaleString()} profitable matches
                   </p>
                 </div>

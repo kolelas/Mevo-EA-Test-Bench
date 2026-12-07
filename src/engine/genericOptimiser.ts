@@ -56,11 +56,10 @@ export function buildAxisValuesFromConfig(axis: GenericAxisConfig): StrategyPara
 
   const min = Math.min(axis.start, axis.end);
   const max = Math.max(axis.start, axis.end);
-  const step = axis.step > 0 ? axis.step : axis.type === 'int' ? 1 : 0.1;
+  const step = Number.isFinite(axis.step) && axis.step > 0 ? axis.step : axis.type === 'int' ? 1 : 0.1;
 
   const vals: number[] = [];
-  const cap = 60;
-  for (let v = min; v <= max + 1e-9 && vals.length < cap; v += step) {
+  for (let v = min; v <= max + 1e-9; v += step) {
     const rounded = axis.type === 'int' ? Math.round(v) : Number(v.toFixed(4));
     if (vals.length === 0 || vals[vals.length - 1] !== rounded) {
       vals.push(rounded);
@@ -238,12 +237,13 @@ export function axesConfigToOptimisationAxes(
 
 export function estimateTotalCombinationSpace(axes: OptimisationAxis[]): number {
   if (axes.length === 0) return 1;
-  let total = 1;
+  let total = 1n;
+  const maxSafe = BigInt(Number.MAX_SAFE_INTEGER);
   for (const a of axes) {
-    total *= Math.max(1, a.values.length);
-    if (total > 10_000_000) return 10_000_000;
+    total *= BigInt(Math.max(1, a.values.length));
+    if (total >= maxSafe) return Number.MAX_SAFE_INTEGER;
   }
-  return total;
+  return Number(total);
 }
 
 export function setAllTunableAxesEnabled(

@@ -273,6 +273,93 @@ test('HTTP API: /api/strategies, /api/optimisations, and /api/mt5/agent/script w
   assert.equal(testMt5Probe.status, 200);
   const probeJson = (await testMt5Probe.json()) as { providerId: string; state: string };
   assert.equal(probeJson.providerId, 'mt5_local_agent');
+
+  // Verify /api/optimisations retains >150 runs and time-budget metadata losslessly
+  const fsMod = await import('node:fs');
+  const osMod = await import('node:os');
+  const pathMod = await import('node:path');
+  const optTmpDir = fsMod.mkdtempSync(pathMod.join(osMod.tmpdir(), 'mevo-opt-srv-'));
+  const prevOptDir = process.env.MEVO_DATA_DIR;
+  process.env.MEVO_DATA_DIR = optTmpDir;
+  try {
+    const optRuns = Array.from({ length: 220 }, (_, i) => ({
+      id: `OPT-${i + 1}`,
+      passNumber: i + 1,
+      params: { fastPeriod: 5 + i },
+      netProfit: 100 + i,
+      netProfitPct: 1 + i * 0.01,
+      maxDrawdown: 50,
+      maxDrawdownPct: 0.5,
+      profitToDrawdownRatio: 2 + i * 0.01,
+      profitFactor: 1.5,
+      winRate: 55,
+      sharpeRatio: 1.1,
+      deflatedSharpeRatio: 0.9,
+      recoveryFactor: 2,
+      expectedPayoff: 10,
+      complexScore: 15,
+      criterionScore: 2 + i * 0.01,
+      totalTrades: 12,
+      winningTrades: 7,
+      bestTradePnl: 30,
+      isOverfitWarning: false,
+      configFingerprint: `fp_srv_${i}`,
+    }));
+    const optStrategyId = `QA-OPT-${Date.now()}`;
+    const postOpt = await fetch(`${baseUrl}/api/optimisations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        strategyId: optStrategyId,
+        summary: {
+          algorithm: 'slow_complete',
+          criterion: 'profit_to_drawdown_max',
+          searchMode: 'exhaustive',
+          totalPlanned: 220,
+          totalExecuted: 220,
+          profitableCount: 220,
+          stoppedEarly: false,
+          foundProfitable: true,
+          elapsedMs: 1200,
+          timeBudgetMs: 600_000,
+          elapsedActiveMs: 1200,
+          spaceExhausted: true,
+          loopStatus: 'exhausted',
+          runs: optRuns,
+          top10ByProfitToDrawdown: optRuns.slice(0, 10),
+        },
+      }),
+    });
+    assert.equal(postOpt.status, 201);
+    const listOpts = await fetch(`${baseUrl}/api/optimisations`);
+    assert.equal(listOpts.status, 200);
+    const optsJson = (await listOpts.json()) as {
+      byStrategy: Record<
+        string,
+        {
+          runs: unknown[];
+          timeBudgetMs?: number;
+          elapsedActiveMs?: number;
+          spaceExhausted?: boolean;
+          loopStatus?: string;
+        }
+      >;
+    };
+    const savedOpt = optsJson.byStrategy[optStrategyId];
+    assert.ok(savedOpt, 'Server /api/optimisations must retain the saved strategy summary');
+    assert.equal(savedOpt.runs.length, 220);
+    assert.equal(savedOpt.timeBudgetMs, 600_000);
+    assert.equal(savedOpt.elapsedActiveMs, 1200);
+    assert.equal(savedOpt.spaceExhausted, true);
+    assert.equal(savedOpt.loopStatus, 'exhausted');
+  } finally {
+    if (prevOptDir === undefined) {
+      delete process.env.MEVO_DATA_DIR;
+    } else {
+      process.env.MEVO_DATA_DIR = prevOptDir;
+    }
+    fsMod.rmSync(optTmpDir, { recursive: true, force: true });
+  }
 });
 
 test('HTTP API: authenticated outbound Windows MT5 Agent registration, job poll, and verified report dispatch work end-to-end', async () => {

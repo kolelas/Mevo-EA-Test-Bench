@@ -1,5 +1,6 @@
 import {
   BacktestConfig,
+  BestRunsByCriteria,
   CHECKPOINT_SCHEMA_VERSION,
   DatasetInfo,
   GenericAxisConfig,
@@ -20,7 +21,28 @@ import {
 import { computeConfigFingerprint } from './workspaceHelpers';
 
 export { CHECKPOINT_SCHEMA_VERSION };
-export const TESTING_LOOP_SAFETY_CAP = 50_000;
+export const MIN_TIME_BUDGET_MS = 1_000;
+export const DEFAULT_TIME_BUDGET_MS = 10 * 60 * 1_000;
+
+export const TIME_BUDGET_PRESETS_MS = [
+  { label: '5m', ms: 5 * 60 * 1_000 },
+  { label: '10m', ms: 10 * 60 * 1_000 },
+  { label: '30m', ms: 30 * 60 * 1_000 },
+  { label: '1h', ms: 60 * 60 * 1_000 },
+] as const;
+
+export function formatDurationMs(ms: number): string {
+  const safeMs = Number.isFinite(ms) ? Math.max(0, Math.round(ms)) : 0;
+  const totalSec = Math.floor(safeMs / 1_000);
+  const hours = Math.floor(totalSec / 3_600);
+  const mins = Math.floor((totalSec % 3_600) / 60);
+  const secs = totalSec % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  if (hours > 0) {
+    return `${hours}:${pad(mins)}:${pad(secs)}`;
+  }
+  return `${pad(mins)}:${pad(secs)}`;
+}
 
 export function resolveAlgorithmSearchMode(algorithm: OptimizationAlgorithm): TestingLoopSearchMode {
   if (algorithm === 'genetic' || algorithm === 'monte_carlo' || algorithm === 'gemini_ai') {
@@ -45,8 +67,8 @@ export function clampBigIntToNumber(val: bigint): number {
 
 /**
  * Decodes an exact mixed-radix candidate at `indexBig` in O(axes.length) memory,
- * supporting arbitrarily large configuration spaces well beyond 50,000 without
- * materializing an in-memory combos array.
+ * supporting arbitrarily large configuration spaces without materializing
+ * an in-memory combinations array.
  */
 export function decodeMixedRadixCandidate(
   indexBig: bigint,
@@ -63,6 +85,55 @@ export function decodeMixedRadixCandidate(
     candidate[axes[d].key] = axes[d].values[idx];
   }
   return candidate;
+}
+
+export function extractBestRunsByCriteria(
+  runs: OptimisationRun[],
+  initialCapital = 10_000
+): BestRunsByCriteria {
+  if (!Array.isArray(runs) || runs.length === 0) {
+    return {
+      bestProfitFactor: null,
+      bestBalance: null,
+      lowestDrawdown: null,
+      bestNetProfit: null,
+    };
+  }
+
+  const activeRuns = runs.filter((r) => r.totalTrades > 0);
+  const pfPool = activeRuns.length > 0 ? activeRuns : runs;
+  const ddPool = activeRuns.length > 0 ? activeRuns : runs;
+
+  const bestProfitFactor = [...pfPool].sort((a, b) => {
+    if (b.profitFactor !== a.profitFactor) return b.profitFactor - a.profitFactor;
+    if (b.netProfit !== a.netProfit) return b.netProfit - a.netProfit;
+    return a.maxDrawdownPct - b.maxDrawdownPct;
+  })[0] ?? null;
+
+  const bestNetProfit = [...runs].sort((a, b) => {
+    if (b.netProfit !== a.netProfit) return b.netProfit - a.netProfit;
+    if (b.profitFactor !== a.profitFactor) return b.profitFactor - a.profitFactor;
+    return a.maxDrawdownPct - b.maxDrawdownPct;
+  })[0] ?? null;
+
+  const bestBalance = [...runs].sort((a, b) => {
+    const balA = initialCapital + a.netProfit;
+    const balB = initialCapital + b.netProfit;
+    if (balB !== balA) return balB - balA;
+    return a.maxDrawdownPct - b.maxDrawdownPct;
+  })[0] ?? null;
+
+  const lowestDrawdown = [...ddPool].sort((a, b) => {
+    if (a.maxDrawdownPct !== b.maxDrawdownPct) return a.maxDrawdownPct - b.maxDrawdownPct;
+    return b.netProfit - a.netProfit;
+  })[0] ?? null;
+
+  return {
+    bestProfitFactor,
+    bestBalance,
+    lowestDrawdown,
+    bestNetProfit,
+  };
 }
 
 function fnv1a32(input: string, seed = 2166136261): string {
@@ -94,12 +165,15 @@ export function computeCheckpointIntegrityHash(
     testedFingerprints: checkpoint.testedFingerprints,
     cursorIndex: checkpoint.cursorIndex,
     cursorIndexBig: checkpoint.cursorIndexBig ?? String(checkpoint.cursorIndex),
+    fallbackCursorBig: checkpoint.fallbackCursorBig ?? '0',
     priorityCursor: checkpoint.priorityCursor ?? 0,
     drawAttemptCursor: checkpoint.drawAttemptCursor ?? 0,
     exhaustivelyTraversed: Boolean(checkpoint.exhaustivelyTraversed),
     generation: checkpoint.generation ?? null,
     populationGenomes: checkpoint.populationGenomes ?? null,
     rngState: checkpoint.rngState ?? null,
+    timeBudgetMs: checkpoint.timeBudgetMs ?? null,
+    elapsedActiveMs: checkpoint.elapsedActiveMs ?? null,
     status: checkpoint.status,
   });
   return `ck2_${fnv1a32(canonical, 2166136261)}${fnv1a32(canonical, 33554467)}`;
@@ -115,6 +189,7 @@ export function finalizeCheckpoint(
     totalConfigurationSpaceBig:
       draft.totalConfigurationSpaceBig ?? String(draft.totalConfigurationSpace),
     cursorIndexBig: draft.cursorIndexBig ?? String(draft.cursorIndex),
+    ...(draft.fallbackCursorBig !== undefined ? { fallbackCursorBig: draft.fallbackCursorBig } : {}),
   };
   return {
     ...withVersion,
@@ -193,6 +268,47 @@ export function validateAndMigrateCheckpoint(
         reason: 'Checkpoint BigInt cursor is not a valid integer.',
       };
     }
+  }
+
+  if (cp.fallbackCursorBig !== undefined) {
+    try {
+      const parsed = BigInt(cp.fallbackCursorBig);
+      if (parsed < 0n) {
+        return {
+          valid: false,
+          status: 'corrupt',
+          reason: 'Checkpoint BigInt fallback cursor cannot be negative.',
+        };
+      }
+    } catch {
+      return {
+        valid: false,
+        status: 'corrupt',
+        reason: 'Checkpoint BigInt fallback cursor is not a valid integer.',
+      };
+    }
+  }
+
+  if (
+    cp.timeBudgetMs !== undefined &&
+    (typeof cp.timeBudgetMs !== 'number' || !Number.isFinite(cp.timeBudgetMs) || cp.timeBudgetMs < 0)
+  ) {
+    return {
+      valid: false,
+      status: 'corrupt',
+      reason: 'Checkpoint time budget is invalid.',
+    };
+  }
+
+  if (
+    cp.elapsedActiveMs !== undefined &&
+    (typeof cp.elapsedActiveMs !== 'number' || !Number.isFinite(cp.elapsedActiveMs) || cp.elapsedActiveMs < 0)
+  ) {
+    return {
+      valid: false,
+      status: 'corrupt',
+      reason: 'Checkpoint elapsed active duration is invalid.',
+    };
   }
 
   const version = cp.checkpointVersion;
@@ -331,14 +447,13 @@ export interface TestingLoopValidationResult {
   axes: OptimisationAxis[];
   totalConfigurationSpace: number;
   totalConfigurationSpaceBig: string;
-  effectivePlannedLimit: number;
 }
 
 export function validateTestingLoopConfiguration(
   strategy: StrategyDefinition | null | undefined,
   axesConfig: GenericAxisConfig[],
   algorithm: OptimizationAlgorithm,
-  requestedCap: number
+  timeBudgetMs = DEFAULT_TIME_BUDGET_MS
 ): TestingLoopValidationResult {
   if (!strategy) {
     return {
@@ -347,7 +462,6 @@ export function validateTestingLoopConfiguration(
       axes: [],
       totalConfigurationSpace: 0,
       totalConfigurationSpaceBig: '0',
-      effectivePlannedLimit: 0,
     };
   }
   if (!strategy.code || strategy.code.trim().length === 0) {
@@ -357,7 +471,6 @@ export function validateTestingLoopConfiguration(
       axes: [],
       totalConfigurationSpace: 0,
       totalConfigurationSpaceBig: '0',
-      effectivePlannedLimit: 0,
     };
   }
   if (!strategy.compiledValid) {
@@ -370,7 +483,16 @@ export function validateTestingLoopConfiguration(
       axes: [],
       totalConfigurationSpace: 0,
       totalConfigurationSpaceBig: '0',
-      effectivePlannedLimit: 0,
+    };
+  }
+
+  if (!Number.isFinite(timeBudgetMs) || timeBudgetMs < MIN_TIME_BUDGET_MS) {
+    return {
+      valid: false,
+      error: 'Time budget must be at least 1 second.',
+      axes: [],
+      totalConfigurationSpace: 0,
+      totalConfigurationSpaceBig: '0',
     };
   }
 
@@ -380,7 +502,6 @@ export function validateTestingLoopConfiguration(
       axes: [],
       totalConfigurationSpace: 1,
       totalConfigurationSpaceBig: '1',
-      effectivePlannedLimit: 1,
     };
   }
 
@@ -395,7 +516,6 @@ export function validateTestingLoopConfiguration(
           axes: [],
           totalConfigurationSpace: 0,
           totalConfigurationSpaceBig: '0',
-          effectivePlannedLimit: 0,
         };
       }
       continue;
@@ -407,7 +527,6 @@ export function validateTestingLoopConfiguration(
         axes: [],
         totalConfigurationSpace: 0,
         totalConfigurationSpaceBig: '0',
-        effectivePlannedLimit: 0,
       };
     }
     if (!Number.isFinite(ax.start) || !Number.isFinite(ax.end) || ax.end < ax.start) {
@@ -417,7 +536,6 @@ export function validateTestingLoopConfiguration(
         axes: [],
         totalConfigurationSpace: 0,
         totalConfigurationSpaceBig: '0',
-        effectivePlannedLimit: 0,
       };
     }
   }
@@ -431,7 +549,6 @@ export function validateTestingLoopConfiguration(
       axes: [],
       totalConfigurationSpace: 0,
       totalConfigurationSpaceBig: '0',
-      effectivePlannedLimit: 0,
     };
   }
 
@@ -444,29 +561,14 @@ export function validateTestingLoopConfiguration(
       axes: [],
       totalConfigurationSpace: 0,
       totalConfigurationSpaceBig: '0',
-      effectivePlannedLimit: 0,
     };
   }
 
-  const safeRequested = Number.isFinite(requestedCap) ? Math.floor(requestedCap) : totalConfigurationSpace;
-  if (safeRequested < 1) {
-    return {
-      valid: false,
-      error: 'Run limit must be at least 1 configuration.',
-      axes,
-      totalConfigurationSpace,
-      totalConfigurationSpaceBig: exactBig.toString(),
-      effectivePlannedLimit: 0,
-    };
-  }
-
-  const boundedLimit = Math.min(totalConfigurationSpace, safeRequested, TESTING_LOOP_SAFETY_CAP);
   return {
     valid: true,
     axes,
     totalConfigurationSpace,
     totalConfigurationSpaceBig: exactBig.toString(),
-    effectivePlannedLimit: boundedLimit,
   };
 }
 
@@ -482,7 +584,7 @@ export function canResumeCheckpoint(
   if (cp.exhaustivelyTraversed) return false;
   const hasBigRemaining = (() => {
     try {
-      if (cp.totalConfigurationSpaceBig && cp.cursorIndexBig && resolveAlgorithmSearchMode(cp.algorithm) === 'exhaustive') {
+      if (cp.totalConfigurationSpaceBig && cp.cursorIndexBig) {
         return BigInt(cp.totalConfigurationSpaceBig) > BigInt(cp.cursorIndexBig);
       }
     } catch {
@@ -491,7 +593,12 @@ export function canResumeCheckpoint(
     return false;
   })();
   if (cp.remainingCombinations <= 0 && !hasBigRemaining) return false;
-  return cp.status === 'paused' || cp.status === 'completed' || cp.status === 'cancelled';
+  return (
+    cp.status === 'paused' ||
+    cp.status === 'time_expired' ||
+    cp.status === 'completed' ||
+    cp.status === 'cancelled'
+  );
 }
 
 export function resolveLoopTerminalStatus(args: {
@@ -500,6 +607,9 @@ export function resolveLoopTerminalStatus(args: {
   paused: boolean;
   cancelled: boolean;
   failed: boolean;
+  timeExpired?: boolean;
+  elapsedActiveMs?: number;
+  timeBudgetMs?: number;
   searchMode?: TestingLoopSearchMode;
   exhaustivelyTraversed?: boolean;
 }): {
@@ -509,6 +619,8 @@ export function resolveLoopTerminalStatus(args: {
 } {
   const remainingCombinations = Math.max(0, args.totalConfigurationSpace - args.testedCount);
   const mode: TestingLoopSearchMode = args.searchMode ?? 'exhaustive';
+  const elapsedStr =
+    typeof args.elapsedActiveMs === 'number' ? formatDurationMs(args.elapsedActiveMs) : null;
 
   if (args.failed) {
     return {
@@ -518,47 +630,67 @@ export function resolveLoopTerminalStatus(args: {
     };
   }
   if (args.paused) {
+    const remBudgetMs =
+      typeof args.timeBudgetMs === 'number' && typeof args.elapsedActiveMs === 'number'
+        ? Math.max(0, args.timeBudgetMs - args.elapsedActiveMs)
+        : null;
     return {
       status: 'paused',
       remainingCombinations,
       terminationReason:
         remainingCombinations > 0
-          ? `Paused by user with ${remainingCombinations.toLocaleString()} untested configuration(s) remaining.`
-          : 'Paused after completing the active testing batch.',
+          ? `Paused by user after ${args.testedCount.toLocaleString()} evaluation(s) (${remainingCombinations.toLocaleString()} remaining${
+              remBudgetMs !== null ? `, ${formatDurationMs(remBudgetMs)} time budget left` : ''
+            }).`
+          : 'Paused after evaluating all configurations in the active space.',
     };
   }
   if (args.cancelled) {
     return {
       status: 'cancelled',
       remainingCombinations,
-      terminationReason: `Stopped early by user (${remainingCombinations.toLocaleString()} untested configuration(s) remaining).`,
+      terminationReason: `Stopped early by user after ${args.testedCount.toLocaleString()} evaluation(s) (${remainingCombinations.toLocaleString()} remaining).`,
     };
   }
+
+  const fullyExhausted =
+    args.exhaustivelyTraversed !== undefined
+      ? args.exhaustivelyTraversed
+      : mode === 'exhaustive' && remainingCombinations === 0;
+
+  if (fullyExhausted) {
+    return {
+      status: 'exhausted',
+      remainingCombinations: 0,
+      terminationReason: `Search space exhausted: all ${args.totalConfigurationSpace.toLocaleString()} configuration(s) explored (${args.testedCount.toLocaleString()} unique evaluated${
+        elapsedStr ? ` in ${elapsedStr}` : ''
+      }).`,
+    };
+  }
+
+  if (args.timeExpired) {
+    return {
+      status: 'time_expired',
+      remainingCombinations,
+      terminationReason: `Time budget expired${elapsedStr ? ` (${elapsedStr})` : ''}: evaluated ${args.testedCount.toLocaleString()} unique configuration(s); ${remainingCombinations.toLocaleString()} remain in space.`,
+    };
+  }
+
   if (mode === 'heuristic') {
     return {
       status: 'completed',
       remainingCombinations,
       terminationReason:
         remainingCombinations > 0
-          ? `Heuristic sampling batch completed (${args.testedCount.toLocaleString()} unique configurations tested; ${remainingCombinations.toLocaleString()} combinations remain in parameter space).`
-          : `Heuristic sampling batch completed (${args.testedCount.toLocaleString()} unique configurations tested).`,
+          ? `Heuristic session completed (${args.testedCount.toLocaleString()} unique configurations tested; ${remainingCombinations.toLocaleString()} combinations remain in parameter space).`
+          : `Heuristic session completed (${args.testedCount.toLocaleString()} unique configurations tested).`,
     };
   }
-  const fullyExhausted =
-    args.exhaustivelyTraversed !== undefined
-      ? args.exhaustivelyTraversed
-      : remainingCombinations === 0;
-  if (fullyExhausted && remainingCombinations === 0) {
-    return {
-      status: 'exhausted',
-      remainingCombinations: 0,
-      terminationReason: `All ${args.totalConfigurationSpace.toLocaleString()} configuration(s) in the defined space have been exhaustively tested.`,
-    };
-  }
+
   return {
     status: 'completed',
     remainingCombinations,
-    terminationReason: `Configured batch completed cleanly; ${remainingCombinations.toLocaleString()} untested configuration(s) remain in space.`,
+    terminationReason: `Evaluation batch completed cleanly (${args.testedCount.toLocaleString()} evaluated; ${remainingCombinations.toLocaleString()} remain in space).`,
   };
 }
 

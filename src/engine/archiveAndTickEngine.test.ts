@@ -347,18 +347,18 @@ test('tickArchive: canonicalJsonStringify + chunkOptimisationForCloud retain >10
   assert.equal(manifestSummary.runs.length, 0);
   assert.equal(manifestSummary.checkpoint?.testedFingerprints.length, 0);
 
-  // 450 runs -> 3 chunks (200 + 200 + 50); 8,350 fps -> 3 chunks (4,000 + 4,000 + 350)
+  // 450 runs -> 3 chunks (200 + 200 + 50); 8,350 fps -> 2 chunks (5,000 + 3,350)
   assert.deepEqual(
     chunks.map((c) => c.chunkId),
-    ['runs_p000', 'runs_p001', 'runs_p002', 'fp_p000', 'fp_p001', 'fp_p002']
+    ['runs_p000', 'runs_p001', 'runs_p002', 'fp_p000', 'fp_p001']
   );
-  assert.equal(manifestSummary.archiveChunkManifest?.length, 6);
+  assert.equal(manifestSummary.archiveChunkManifest?.length, 5);
   assert.equal(manifestSummary.archiveChunkManifest?.[0].startOffset, 0);
   assert.equal(manifestSummary.archiveChunkManifest?.[0].endOffset, 200);
   assert.equal(manifestSummary.archiveChunkManifest?.[2].startOffset, 400);
   assert.equal(manifestSummary.archiveChunkManifest?.[2].endOffset, 450);
-  assert.equal(manifestSummary.archiveChunkManifest?.[5].startOffset, 8000);
-  assert.equal(manifestSummary.archiveChunkManifest?.[5].endOffset, 8350);
+  assert.equal(manifestSummary.archiveChunkManifest?.[4].startOffset, 5000);
+  assert.equal(manifestSummary.archiveChunkManifest?.[4].endOffset, 8350);
 
   const restored = reassembleOptimisationFromCloud({
     manifestSummary,
@@ -409,7 +409,7 @@ test('tickArchive: SHA-256 verification rejects missing, duplicated, reordered, 
     bestTradePnl: 30,
     configFingerprint: `fp_${i}`,
   }));
-  const testedFingerprints = Array.from({ length: 4_150 }, (_, i) => `fp_${i}`);
+  const testedFingerprints = Array.from({ length: 5_250 }, (_, i) => `fp_${i}`);
   const summary = {
     runs,
     top10ByProfitToDrawdown: runs.slice(0, 10),
@@ -433,11 +433,11 @@ test('tickArchive: SHA-256 verification rejects missing, duplicated, reordered, 
       algorithm: 'slow_complete',
       criterion: 'profit_to_drawdown_max',
       configSpaceHash: 'spc_sec',
-      totalConfigurationSpace: 5_000,
-      remainingCombinations: 850,
+      totalConfigurationSpace: 6_000,
+      remainingCombinations: 750,
       testedFingerprints,
-      cursorIndex: 4_150,
-      cursorIndexBig: '4150',
+      cursorIndex: 5_250,
+      cursorIndexBig: '5250',
       status: 'paused',
       updatedAtUtc: '2026-01-01T00:00:00.000Z',
     }),
