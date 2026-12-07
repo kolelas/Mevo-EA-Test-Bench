@@ -221,7 +221,7 @@
     },
     "UserOptimisationChunk": {
       "title": "UserOptimisationChunk",
-      "description": "Lossless bounded chunk storing <=200 optimisation runs or <=4000 candidate fingerprints.",
+      "description": "Lossless bounded chunk storing <=200 optimisation runs or <=5000 candidate fingerprints.",
       "type": "object",
       "properties": {
         "ownerId": {

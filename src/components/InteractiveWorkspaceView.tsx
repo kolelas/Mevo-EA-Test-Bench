@@ -116,7 +116,7 @@ export interface InteractiveWorkspaceViewProps {
     dateFrom: string,
     dateTo: string
   ) => Promise<TickRecord[]>;
-  onOptimisationComplete?: (summary: OptimisationSearchSummary) => void;
+  onOptimisationComplete?: (summary: OptimisationSearchSummary) => void | Promise<void>;
   onResetCheckpoint?: () => void;
   onUpdateConfig: (partial: Partial<BacktestConfig>) => void;
   onApplyParamsToWorkspace: (
@@ -1088,7 +1088,15 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
         undefined,
         buildSettingsSnapshot()
       );
-      onOptimisationComplete?.(summary);
+      let cloudPersistError: string | null = null;
+      if (onOptimisationComplete) {
+        try {
+          await onOptimisationComplete(summary);
+        } catch (persistErr) {
+          cloudPersistError =
+            persistErr instanceof Error ? persistErr.message : 'Cloud archive persistence error';
+        }
+      }
       const topRun = summary.top10ByProfitToDrawdown[0] || summary.runs[0] || null;
       if (topRun) {
         setSelectedRun(topRun);
@@ -1126,16 +1134,23 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
               : 'completed');
 
       setLoopState(terminalState);
-      setStatusMessage({
-        ok:
-          terminalState === 'completed' ||
-          terminalState === 'exhausted' ||
-          terminalState === 'time_expired' ||
-          terminalState === 'paused',
-        text:
-          summary.terminationReason ||
-          `Loop ${terminalState}: ${summary.totalExecuted.toLocaleString()} configs evaluated in ${(finalElapsed / 1000).toFixed(2)}s (${summary.profitableCount} profitable).`,
-      });
+      if (cloudPersistError) {
+        setStatusMessage({
+          ok: false,
+          text: `Loop ${terminalState} (${summary.totalExecuted.toLocaleString()} configs evaluated), but cloud archive persistence failed: ${cloudPersistError}. Results remain cached locally only.`,
+        });
+      } else {
+        setStatusMessage({
+          ok:
+            terminalState === 'completed' ||
+            terminalState === 'exhausted' ||
+            terminalState === 'time_expired' ||
+            terminalState === 'paused',
+          text:
+            summary.terminationReason ||
+            `Loop ${terminalState}: ${summary.totalExecuted.toLocaleString()} configs evaluated in ${(finalElapsed / 1000).toFixed(2)}s (${summary.profitableCount} profitable).`,
+        });
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (cancelRequestedRef.current || controller.signal.aborted || msg.toLowerCase().includes('abort')) {

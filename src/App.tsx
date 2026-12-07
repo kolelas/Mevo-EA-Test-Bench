@@ -1970,16 +1970,19 @@ export default function App() {
               savedSummary={optimisationSummary}
               persistenceUserKey={firebaseUser?.uid || 'local'}
               onEnsureTicksForRange={ensureArchiveTicksForRange}
-              onOptimisationComplete={(optRes) => {
+              onOptimisationComplete={async (optRes) => {
                 setOptimisationSummary(optRes);
                 setUserOptimisationsMap((prev) => ({ ...prev, [activeStrategy.id]: optRes }));
                 if (firebaseUser?.uid && !IS_E2E_AUTH_FIXTURE) {
-                  saveUserOptimisation(firebaseUser.uid, activeStrategy.id, optRes).catch((err) => {
+                  try {
+                    await saveUserOptimisation(firebaseUser.uid, activeStrategy.id, optRes);
+                  } catch (err) {
                     reportPersistenceFailure(
                       'Cloud optimisation summary',
                       err instanceof Error ? err.message : 'Firestore write error'
                     );
-                  });
+                    throw err;
+                  }
                 }
               }}
               onResetCheckpoint={() => {

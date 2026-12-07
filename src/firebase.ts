@@ -875,6 +875,8 @@ export async function loadUserOptimisations(
   }
 }
 
+const FIRESTORE_DOC_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+
 export async function saveUserOptimisation(
   uid: string,
   strategyId: string,
@@ -884,6 +886,14 @@ export async function saveUserOptimisation(
     beforePhase?: (phase: OptimisationArchiveWritePhase) => void | Promise<void>;
   }
 ): Promise<void> {
+  if (!FIRESTORE_DOC_ID_RE.test(uid)) {
+    throw new Error(`Invalid user ID "${uid}" for cloud optimisation persistence.`);
+  }
+  if (!FIRESTORE_DOC_ID_RE.test(strategyId)) {
+    throw new Error(
+      `Invalid strategy ID "${strategyId}" for cloud optimisation persistence (allowed: [a-zA-Z0-9_-], 1..128 chars).`
+    );
+  }
   const targetDb = options?.firestoreDb ?? db;
   const path = `users/${uid}/optimisations/${strategyId}`;
   const ref = doc(targetDb, 'users', uid, 'optimisations', strategyId);
@@ -901,6 +911,9 @@ export async function saveUserOptimisation(
       runWithRetry(() => getDocs(query(collection(targetDb, chunksPath), where('ownerId', '==', uid)))),
     ]);
     const existingChunkIds = new Set<string>(existingChunkSnap.docs.map((d) => d.id));
+    const existingChunkTypeById = new Map<string, string>(
+      existingChunkSnap.docs.map((d) => [d.id, String((d.data() as { chunkType?: string }).chunkType ?? '')])
+    );
     const plannedSet = new Set<string>(chunkIds);
     const staleChunkIds = Array.from(existingChunkIds).filter((id) => !plannedSet.has(id));
 
@@ -958,14 +971,25 @@ export async function saveUserOptimisation(
             ...(ch.chunkType === 'runs' ? { runs: ch.runs || [] } : { fingerprints: ch.fingerprints || [] }),
           });
           if (existingChunkIds.has(ch.chunkId)) {
-            batch.update(chRef, {
+            const prevType = existingChunkTypeById.get(ch.chunkId);
+            const updatePayload: Record<string, unknown> = {
               chunkIndex: body.chunkIndex,
               chunkType: body.chunkType,
               count: body.count,
-              runs: ch.chunkType === 'runs' ? (body.runs || []) : deleteField(),
-              fingerprints: ch.chunkType === 'fingerprints' ? (body.fingerprints || []) : deleteField(),
               updatedAt: serverTimestamp(),
-            });
+            };
+            if (ch.chunkType === 'runs') {
+              updatePayload.runs = body.runs || [];
+              if (prevType !== 'runs') {
+                updatePayload.fingerprints = deleteField();
+              }
+            } else {
+              updatePayload.fingerprints = body.fingerprints || [];
+              if (prevType !== 'fingerprints') {
+                updatePayload.runs = deleteField();
+              }
+            }
+            batch.update(chRef, updatePayload);
           } else {
             batch.set(chRef, {
               ...body,

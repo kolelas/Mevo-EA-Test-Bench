@@ -307,4 +307,9 @@ test('Firestore Rules Structure & Dirty Dozen Security TDD', () => {
     }).allowed,
     true
   );
+
+  // Verify Firestore Rules text contains strict chunk guards (owner/admin, timestamps, parent existence, affectedKeys)
+  assert.ok(rulesContent.includes('exists(/databases/$(database)/documents/users/$(userId)/optimisations/$(strategyId))'));
+  assert.ok(rulesContent.includes("'chunkIndex', 'chunkType', 'count', 'runs', 'fingerprints', 'updatedAt'"));
+  assert.ok(rulesContent.includes('allow get: if isValidId(userId) && isValidId(strategyId) && isValidId(chunkId)'));
 });
