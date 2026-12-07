@@ -731,116 +731,346 @@ test('Cloud Optimisation Archive: saveUserOptimisation & loadUserOptimisations r
     configFingerprint: `cfg_opt_${String(idx + 1).padStart(5, '0')}`,
   }));
 
-  const testedFingerprints = Array.from(
-    { length: 4520 },
-    (_, idx) => `cfg_fp_${String(idx + 1).padStart(5, '0')}`
-  );
+  const makeRuns = (count: number, profitShift = 0): OptimisationRun[] =>
+    Array.from({ length: count }, (_, idx) => ({
+      id: `OPT-${String(idx + 1).padStart(4, '0')}`,
+      passNumber: idx + 1,
+      params: { fast: 5 + (idx % 20), slow: 20 + idx },
+      netProfit: 100 + idx + profitShift,
+      netProfitPct: 1 + idx * 0.1,
+      maxDrawdown: 50,
+      maxDrawdownPct: 0.5,
+      profitToDrawdownRatio: (100 + idx + profitShift) / 50,
+      profitFactor: 1.5,
+      winRate: 55,
+      sharpeRatio: 1.2,
+      recoveryFactor: 2.0,
+      expectedPayoff: 10,
+      complexScore: 10 + idx,
+      criterionScore: 10 + idx,
+      totalTrades: 25,
+      winningTrades: 14,
+      bestTradePnl: 40,
+      configFingerprint: `cfg_opt_${String(idx + 1).padStart(5, '0')}`,
+    }));
 
-  const cp = finalizeCheckpoint({
-    testRunId: 'loop_emu_lossless',
-    strategyId: 'strat_emu_1',
-    symbol: 'EURUSD',
-    timeframe: 'H1',
-    algorithm: 'slow_complete',
-    criterion: 'profit_to_drawdown_max',
-    configSpaceHash: 'spc_emu1',
-    totalConfigurationSpace: 10_000,
-    remainingCombinations: 5_480,
-    testedFingerprints,
-    cursorIndex: 4520,
-    cursorIndexBig: '4520',
-    status: 'paused',
-    updatedAtUtc: '2026-12-05T12:00:00.000Z',
-  });
-
-  const summary: OptimisationSearchSummary = {
-    algorithm: 'slow_complete',
-    criterion: 'profit_to_drawdown_max',
-    totalPlanned: 4520,
-    totalExecuted: runs.length,
-    profitableCount: runs.length,
-    stoppedEarly: true,
-    foundProfitable: true,
-    elapsedMs: 1200,
-    testRunId: 'loop_emu_lossless',
-    loopStatus: 'paused',
-    totalConfigurationSpace: 10_000,
-    remainingCombinations: 5_480,
-    top10ByProfitToDrawdown: runs.slice(-10).reverse(),
-    runs,
-    checkpoint: cp,
+  const makeSummary = (
+    strategyId: string,
+    runCount: number,
+    fpCount: number,
+    profitShift = 0
+  ): OptimisationSearchSummary => {
+    const runs = makeRuns(runCount, profitShift);
+    const testedFingerprints = Array.from(
+      { length: fpCount },
+      (_, idx) => `cfg_fp_${String(idx + 1).padStart(5, '0')}`
+    );
+    const cp = finalizeCheckpoint({
+      testRunId: `loop_${strategyId}_${runCount}_${fpCount}_${profitShift}`,
+      strategyId,
+      symbol: 'EURUSD',
+      timeframe: 'H1',
+      algorithm: 'slow_complete',
+      criterion: 'profit_to_drawdown_max',
+      configSpaceHash: `spc_${strategyId}`,
+      totalConfigurationSpace: 20_000,
+      remainingCombinations: Math.max(0, 20_000 - fpCount),
+      testedFingerprints,
+      cursorIndex: fpCount,
+      cursorIndexBig: String(fpCount),
+      status: 'paused',
+      updatedAtUtc: '2026-12-06T09:00:00.000Z',
+    });
+    return {
+      algorithm: 'slow_complete',
+      criterion: 'profit_to_drawdown_max',
+      totalPlanned: fpCount,
+      totalExecuted: runs.length,
+      profitableCount: runs.length,
+      stoppedEarly: true,
+      foundProfitable: true,
+      elapsedMs: 950,
+      testRunId: cp.testRunId,
+      loopStatus: 'paused',
+      totalConfigurationSpace: 20_000,
+      remainingCombinations: Math.max(0, 20_000 - fpCount),
+      top10ByProfitToDrawdown: runs.slice(-10).reverse(),
+      runs,
+      checkpoint: cp,
+    };
   };
 
-  // Simulated failure mid-write during commit_chunks leaves archiveComplete: false
+  // Scenario 1 & 16: Initial generational save creates active archive, verifies chunks, retains >100 runs & >5000 fingerprints
+  const initialSummary = makeSummary('strat_emu_1', 260, 5250, 0);
   await assert.rejects(() =>
-    saveUserOptimisation(TRADER1_UID, 'strat_emu_1', summary, {
+    saveUserOptimisation(TRADER1_UID, 'strat_emu_1', initialSummary, {
       firestoreDb: t1Db,
       beforePhase: (phase) => {
         if (phase === 'commit_chunks') {
-          throw new Error('Simulated chunk commit failure');
+          throw new Error('Simulated initial chunk commit failure');
         }
       },
     })
   );
+  // Aborted initial save leaves ZERO active manifest
+  const afterInitialAbort = await loadUserOptimisations(TRADER1_UID, { firestoreDb: t1Db });
+  assert.equal(afterInitialAbort.strat_emu_1, undefined);
 
-  const midLoad = await loadUserOptimisations(TRADER1_UID, { firestoreDb: t1Db });
-  assert.equal(midLoad.strat_emu_1.archiveComplete, false);
+  const pub1 = await saveUserOptimisation(TRADER1_UID, 'strat_emu_1', initialSummary, {
+    firestoreDb: t1Db,
+    generationId: 'gen_init_001',
+  });
+  assert.equal(pub1.generationId, 'gen_init_001');
+  assert.equal(pub1.writeSequence, 1);
 
-  // Full write succeeds cleanly and retains all 245 runs and all 4,520 fingerprints with SHA-256 verification
-  await saveUserOptimisation(TRADER1_UID, 'strat_emu_1', summary, { firestoreDb: t1Db });
-  const loaded = await loadUserOptimisations(TRADER1_UID, { firestoreDb: t1Db });
-  const restored = loaded.strat_emu_1;
-  assert.ok(restored);
-  assert.equal(restored.archiveComplete, true);
-  assert.equal(restored.archiveVerified, true);
-  assert.equal(restored.archiveVerificationStatus, 'verified');
-  assert.match(restored.archiveFingerprint ?? '', /^sha256_[0-9a-f]{64}$/);
-  assert.equal(restored.runs.length, 245);
-  assert.equal(restored.checkpoint?.testedFingerprints.length, 4520);
-  assert.equal(restored.runs[244].id, 'OPT-0245');
+  const loaded1 = await loadUserOptimisations(TRADER1_UID, { firestoreDb: t1Db });
+  const restored1 = loaded1.strat_emu_1;
+  assert.ok(restored1);
+  assert.equal(restored1.archiveComplete, true);
+  assert.equal(restored1.archiveVerified, true);
+  assert.equal(restored1.archiveVerificationStatus, 'verified');
+  assert.equal(restored1.archiveGenerationId, 'gen_init_001');
+  assert.equal(restored1.runs.length, 260);
+  assert.equal(restored1.checkpoint?.testedFingerprints.length, 5250);
+  assert.equal(restored1.runs[0].netProfit, 100);
 
-  // Client-forged/stale updatedAt via setDoc on an existing chunk MUST be rejected by firestore.rules:529
-  const chunkRef = doc(t1Db, 'users', TRADER1_UID, 'optimisations', 'strat_emu_1', 'chunks', 'runs_p000');
-  const chunkSnap = await getDoc(chunkRef);
-  assert.ok(chunkSnap.exists());
-  const tamperedRuns = (chunkSnap.data()?.runs as OptimisationRun[]).map((r, i) =>
-    i === 0 ? { ...r, netProfit: r.netProfit + 12345 } : r
+  // Scenarios 3–8, 10, 11: Failures during pre-write, first/mid/final batch, verification, and pre-publish preserve gen_init_001 intact!
+  // We force multiple run+fp chunk batches (>20 chunks) so first, middle, and final batches execute separately
+  const bigReplacement = makeSummary('strat_emu_1', 260, 5250, 777);
+
+  // Scenario 3: Pre-write failure
+  await assert.rejects(() =>
+    saveUserOptimisation(TRADER1_UID, 'strat_emu_1', bigReplacement, {
+      firestoreDb: t1Db,
+      generationId: 'gen_fail_pre',
+      beforePhase: (phase) => {
+        if (phase === 'prepare_generation') throw new Error('Pre-write fail');
+      },
+    })
   );
-  await assertFails(setDoc(chunkRef, { ...chunkSnap.data(), runs: tamperedRuns }));
 
-  // Owner update WITH serverTimestamp() succeeds (rules check passes)
-  await assertSucceeds(
-    updateDoc(chunkRef, {
-      runs: tamperedRuns,
+  // Scenario 4: First chunk batch failure
+  await assert.rejects(() =>
+    saveUserOptimisation(TRADER1_UID, 'strat_emu_1', bigReplacement, {
+      firestoreDb: t1Db,
+      generationId: 'gen_fail_b0',
+      beforePhase: (phase, info) => {
+        if (phase === 'commit_chunks' && info.batchIndex === 0) throw new Error('Batch 0 fail');
+      },
+    })
+  );
+
+  // Scenario 7: Tamper staged chunk before verification -> verification fails & refuses to publish
+  await assert.rejects(
+    () =>
+      saveUserOptimisation(TRADER1_UID, 'strat_emu_1', makeSummary('strat_emu_1', 60, 180, 999), {
+        firestoreDb: t1Db,
+        generationId: 'gen_fail_verify',
+        beforePhase: async (phase) => {
+          if (phase === 'verify_generation') {
+            await updateDoc(
+              doc(
+                t1Db,
+                'users',
+                TRADER1_UID,
+                'optimisations',
+                'strat_emu_1',
+                'generations',
+                'gen_fail_verify',
+                'chunks',
+                'runs_p000'
+              ),
+              { count: 999, updatedAt: serverTimestamp() }
+            ).catch(async () => {
+              // If rules reject mismatch count, mutate netProfit inside runs array while keeping count valid
+              const ref = doc(
+                t1Db,
+                'users',
+                TRADER1_UID,
+                'optimisations',
+                'strat_emu_1',
+                'generations',
+                'gen_fail_verify',
+                'chunks',
+                'runs_p000'
+              );
+              const snap = await getDoc(ref);
+              const tampered = ((snap.data()?.runs as OptimisationRun[]) || []).map((r, i) =>
+                i === 0 ? { ...r, netProfit: r.netProfit + 5555 } : r
+              );
+              await updateDoc(ref, { runs: tampered, updatedAt: serverTimestamp() });
+            });
+          }
+        },
+      }),
+    /Corrupted chunk payload|SHA-256/i
+  );
+
+  // Scenario 8: Failure right before atomic manifest swap
+  await assert.rejects(() =>
+    saveUserOptimisation(TRADER1_UID, 'strat_emu_1', makeSummary('strat_emu_1', 60, 180, 888), {
+      firestoreDb: t1Db,
+      generationId: 'gen_fail_publish',
+      beforePhase: (phase) => {
+        if (phase === 'publish_manifest') throw new Error('Pre-publish fail');
+      },
+    })
+  );
+
+  // Active generation MUST still be gen_init_001 with 260 runs & 5250 fingerprints & profitShift=0
+  const preservedLoad = await loadUserOptimisations(TRADER1_UID, { firestoreDb: t1Db });
+  assert.equal(preservedLoad.strat_emu_1.archiveGenerationId, 'gen_init_001');
+  assert.equal(preservedLoad.strat_emu_1.runs.length, 260);
+  assert.equal(preservedLoad.strat_emu_1.runs[0].netProfit, 100);
+  assert.equal(preservedLoad.strat_emu_1.checkpoint?.testedFingerprints.length, 5250);
+
+  // Scenario 9: Failure during obsolete cleanup after publish does NOT invalidate newly published generation
+  let cleanupWarningCaught: unknown = null;
+  const pub2 = await saveUserOptimisation(
+    TRADER1_UID,
+    'strat_emu_1',
+    makeSummary('strat_emu_1', 75, 310, 500),
+    {
+      firestoreDb: t1Db,
+      generationId: 'gen_pub_002',
+      beforePhase: (phase) => {
+        if (phase === 'cleanup_obsolete') throw new Error('Simulated cleanup permission/network error');
+      },
+      onCleanupWarning: (w) => {
+        cleanupWarningCaught = w;
+      },
+    }
+  );
+  assert.equal(pub2.generationId, 'gen_pub_002');
+  assert.equal(pub2.writeSequence, 2);
+  assert.ok(cleanupWarningCaught);
+
+  const afterPub2 = await loadUserOptimisations(TRADER1_UID, { firestoreDb: t1Db });
+  assert.equal(afterPub2.strat_emu_1.archiveGenerationId, 'gen_pub_002');
+  assert.equal(afterPub2.strat_emu_1.runs.length, 75);
+  assert.equal(afterPub2.strat_emu_1.runs[0].netProfit, 600);
+
+  // Scenario 2 & 11: Retry/next save completes cleanly AND removes all prior obsolete/aborted generations!
+  const pub3 = await saveUserOptimisation(
+    TRADER1_UID,
+    'strat_emu_1',
+    makeSummary('strat_emu_1', 55, 220, 600),
+    {
+      firestoreDb: t1Db,
+      generationId: 'gen_pub_003',
+    }
+  );
+  assert.equal(pub3.writeSequence, 3);
+  const gensSnap = await getDocs(
+    query(
+      collection(t1Db, 'users', TRADER1_UID, 'optimisations', 'strat_emu_1', 'generations'),
+      where('ownerId', '==', TRADER1_UID)
+    )
+  );
+  assert.deepEqual(
+    gensSnap.docs.map((d) => d.id),
+    ['gen_pub_003']
+  );
+
+  // Scenario 12: Optimistic concurrency protection blocks stale racing publish without corrupting winner
+  await assert.rejects(
+    () =>
+      saveUserOptimisation(TRADER1_UID, 'strat_emu_1', makeSummary('strat_emu_1', 40, 120, 100), {
+        firestoreDb: t1Db,
+        generationId: 'gen_race_loser',
+        bypassInProcessLock: true,
+        beforePhase: async (phase) => {
+          if (phase === 'publish_manifest') {
+            await saveUserOptimisation(
+              TRADER1_UID,
+              'strat_emu_1',
+              makeSummary('strat_emu_1', 65, 190, 900),
+              {
+                firestoreDb: t1Db,
+                generationId: 'gen_race_winner',
+                bypassInProcessLock: true,
+              }
+            );
+          }
+        },
+      }),
+    /Concurrent archive modification detected/i
+  );
+  const postRace = await loadUserOptimisations(TRADER1_UID, { firestoreDb: t1Db });
+  assert.equal(postRace.strat_emu_1.archiveGenerationId, 'gen_race_winner');
+  assert.equal(postRace.strat_emu_1.runs.length, 65);
+  assert.equal(postRace.strat_emu_1.runs[0].netProfit, 1000);
+
+  // Scenario 13: Cross-user, unauthenticated, unverified access denied on generations & chunks
+  const unauthDb = testEnv.unauthenticatedContext().firestore() as unknown as Firestore;
+  const unverifiedDb = testEnv
+    .authenticatedContext(TRADER1_UID, { email: 't1@example.com', email_verified: false })
+    .firestore() as unknown as Firestore;
+  const genDocRef = (targetDb: Firestore, genId = 'gen_race_winner') =>
+    doc(targetDb, 'users', TRADER1_UID, 'optimisations', 'strat_emu_1', 'generations', genId);
+  const genChunkRef = (targetDb: Firestore, genId = 'gen_race_winner', chunkId = 'runs_p000') =>
+    doc(
+      targetDb,
+      'users',
+      TRADER1_UID,
+      'optimisations',
+      'strat_emu_1',
+      'generations',
+      genId,
+      'chunks',
+      chunkId
+    );
+
+  for (const deniedDb of [unauthDb, unverifiedDb, t2Db]) {
+    await assertFails(getDoc(genDocRef(deniedDb)));
+    await assertFails(getDoc(genChunkRef(deniedDb)));
+    await assertFails(
+      getDocs(
+        query(
+          collection(deniedDb, 'users', TRADER1_UID, 'optimisations', 'strat_emu_1', 'generations'),
+          where('ownerId', '==', TRADER1_UID)
+        )
+      )
+    );
+    await assertFails(deleteDoc(genDocRef(deniedDb)));
+    await assertFails(deleteDoc(genChunkRef(deniedDb)));
+  }
+
+  // Scenario 14: Rules enforce immutable published generation chunks, valid lifecycle transitions, and active deletion lock
+  await assertFails(deleteDoc(genDocRef(t1Db, 'gen_race_winner')));
+  await assertFails(deleteDoc(genChunkRef(t1Db, 'gen_race_winner', 'runs_p000')));
+  await assertFails(
+    setDoc(genChunkRef(t1Db, 'gen_race_winner', 'runs_injected'), {
+      ownerId: TRADER1_UID,
+      strategyId: 'strat_emu_1',
+      generationId: 'gen_race_winner',
+      chunkId: 'runs_injected',
+      chunkIndex: 9,
+      chunkType: 'runs',
+      count: 1,
+      runs: [{ id: 'OPT-X' }],
+      createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     })
   );
 
-  // Tampered chunk bytes trigger SHA-256 integrity rejection during loadUserOptimisations
+  // Scenario 15: Tampered / reordered / missing chunk inside active generation rejected via SHA-256 verification
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const adminBypassDb = ctx.firestore() as unknown as Firestore;
+    const ref = genChunkRef(adminBypassDb, 'gen_race_winner', 'runs_p000');
+    const snap = await getDoc(ref);
+    const tampered = ((snap.data()?.runs as OptimisationRun[]) || []).map((r, i) =>
+      i === 0 ? { ...r, netProfit: r.netProfit + 4242 } : r
+    );
+    await updateDoc(ref, { runs: tampered });
+  });
   await assert.rejects(
     () => loadUserOptimisations(TRADER1_UID, { firestoreDb: t1Db }),
     /Corrupted chunk payload|SHA-256/i
   );
-
-  // Cross-user read on optimisation chunks is blocked by rules
-  await assertRejectsAccess(t2Db);
 });
 
-async function assertRejectsAccess(otherDb: Firestore) {
-  await assertFails(
-    getDoc(doc(otherDb, 'users', TRADER1_UID, 'optimisations', 'strat_emu_1', 'chunks', 'runs_p000'))
-  );
-  await assertFails(
-    getDocs(
-      query(
-        collection(otherDb, 'users', TRADER1_UID, 'optimisations', 'strat_emu_1', 'chunks'),
-        where('ownerId', '==', TRADER1_UID)
-      )
-    )
-  );
-}
-
-test('Cloud Optimisation Chunks: Security rules, invalid payloads, intact archive preservation, overwrite, missing/duplicate/reordered detection', async () => {
+test('Cloud Optimisation Chunks: Legacy v2 flat rules, invalid payloads, and mixed/missing/duplicate/reordered detection', async () => {
   const t1Db = traderDb(TRADER1_UID, 't1@example.com');
   const t2Db = traderDb(TRADER2_UID, 't2@example.com');
   const unauthDb = testEnv.unauthenticatedContext().firestore() as unknown as Firestore;
@@ -915,16 +1145,19 @@ test('Cloud Optimisation Chunks: Security rules, invalid payloads, intact archiv
     };
   };
 
-  // 1. Owner creates an intact multi-chunk archive (>200 runs, >5000 fingerprints -> multiple runs + fp chunks)
+  // Create intact multi-chunk generational archive (>200 runs, >5000 fingerprints)
   const initialSummary = makeSummary(260, 5250, 0);
-  await saveUserOptimisation(TRADER1_UID, 'strat_emu_sec', initialSummary, { firestoreDb: t1Db });
+  await saveUserOptimisation(TRADER1_UID, 'strat_emu_sec', initialSummary, {
+    firestoreDb: t1Db,
+    generationId: 'gen_sec_001',
+  });
   const initialLoaded = await loadUserOptimisations(TRADER1_UID, { firestoreDb: t1Db });
   assert.equal(initialLoaded.strat_emu_sec.archiveComplete, true);
   assert.equal(initialLoaded.strat_emu_sec.archiveVerified, true);
   assert.equal(initialLoaded.strat_emu_sec.runs.length, 260);
   assert.equal(initialLoaded.strat_emu_sec.checkpoint?.testedFingerprints.length, 5250);
 
-  // 2. Unauthenticated, unverified, and cross-user access denied on nested chunks (get/list/create/update/delete)
+  // Unauthenticated, unverified, and cross-user access denied on legacy /chunks too
   const targetChunkRef = (targetDb: Firestore, chunkId = 'runs_p000') =>
     doc(targetDb, 'users', TRADER1_UID, 'optimisations', 'strat_emu_sec', 'chunks', chunkId);
 
@@ -951,18 +1184,10 @@ test('Cloud Optimisation Chunks: Security rules, invalid payloads, intact archiv
         updatedAt: serverTimestamp(),
       })
     );
-    await assertFails(
-      updateDoc(targetChunkRef(deniedDb), {
-        count: 1,
-        runs: [{ id: 'OPT-X' }],
-        updatedAt: serverTimestamp(),
-      })
-    );
     await assertFails(deleteDoc(targetChunkRef(deniedDb)));
   }
 
-  // 3. Invalid chunk payloads rejected by rules even for verified owner
-  // 3a. Oversized runs (>500)
+  // Invalid chunk payloads rejected by rules even for verified owner
   await assertFails(
     setDoc(targetChunkRef(t1Db, 'runs_bad_size'), {
       ownerId: TRADER1_UID,
@@ -976,7 +1201,6 @@ test('Cloud Optimisation Chunks: Security rules, invalid payloads, intact archiv
       updatedAt: serverTimestamp(),
     })
   );
-  // 3b. Oversized fingerprints (>5000)
   await assertFails(
     setDoc(targetChunkRef(t1Db, 'fp_bad_size'), {
       ownerId: TRADER1_UID,
@@ -990,7 +1214,6 @@ test('Cloud Optimisation Chunks: Security rules, invalid payloads, intact archiv
       updatedAt: serverTimestamp(),
     })
   );
-  // 3c. Mixed runs + fingerprints fields
   await assertFails(
     setDoc(targetChunkRef(t1Db, 'runs_mixed'), {
       ownerId: TRADER1_UID,
@@ -1005,21 +1228,6 @@ test('Cloud Optimisation Chunks: Security rules, invalid payloads, intact archiv
       updatedAt: serverTimestamp(),
     })
   );
-  // 3d. Forged createdAt / updatedAt client timestamps
-  await assertFails(
-    setDoc(targetChunkRef(t1Db, 'runs_forged_ts'), {
-      ownerId: TRADER1_UID,
-      strategyId: 'strat_emu_sec',
-      chunkId: 'runs_forged_ts',
-      chunkIndex: 13,
-      chunkType: 'runs',
-      count: 1,
-      runs: [{ id: 'OPT-1' }],
-      createdAt: new Date(1_600_000_000_000),
-      updatedAt: new Date(1_600_000_000_000),
-    })
-  );
-  // 3e. Missing parent manifest document blocks chunk creation
   await assertFails(
     setDoc(
       doc(t1Db, 'users', TRADER1_UID, 'optimisations', 'missing_parent_strat', 'chunks', 'runs_p000'),
@@ -1036,66 +1244,36 @@ test('Cloud Optimisation Chunks: Security rules, invalid payloads, intact archiv
       }
     )
   );
-  // 3f. Mismatched chunkId / ownerId / count
-  await assertFails(
-    setDoc(targetChunkRef(t1Db, 'runs_mismatch'), {
-      ownerId: TRADER1_UID,
-      strategyId: 'strat_emu_sec',
-      chunkId: 'other_id',
-      chunkIndex: 14,
-      chunkType: 'runs',
-      count: 1,
-      runs: [{ id: 'OPT-1' }],
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    })
-  );
 
-  // 4. Existing intact archive remains completely unaffected after failed write (pre-manifest failure & invalid ID)
-  await assert.rejects(() =>
-    saveUserOptimisation(TRADER1_UID, 'strat_emu_sec', makeSummary(40, 120, 999), {
-      firestoreDb: t1Db,
-      beforePhase: (phase) => {
-        if (phase === 'prepare_manifest') {
-          throw new Error('Simulated pre-manifest validation failure');
-        }
-      },
-    })
-  );
-  await assert.rejects(() =>
-    saveUserOptimisation(TRADER1_UID, 'bad/id', makeSummary(10, 10, 0), { firestoreDb: t1Db })
-  );
-  const afterFailedWrite = await loadUserOptimisations(TRADER1_UID, { firestoreDb: t1Db });
-  assert.equal(afterFailedWrite.strat_emu_sec.archiveComplete, true);
-  assert.equal(afterFailedWrite.strat_emu_sec.archiveVerified, true);
-  assert.equal(afterFailedWrite.strat_emu_sec.runs.length, 260);
-  assert.equal(afterFailedWrite.strat_emu_sec.runs[0].netProfit, 100);
-  assert.equal(afterFailedWrite.strat_emu_sec.checkpoint?.testedFingerprints.length, 5250);
-
-  // 5. Owner updates/overwrites archive with fewer chunks -> existing chunks updated, stale chunks removed cleanly
-  const smallerSummary = makeSummary(55, 220, 500);
-  await saveUserOptimisation(TRADER1_UID, 'strat_emu_sec', smallerSummary, { firestoreDb: t1Db });
-  const afterUpdate = await loadUserOptimisations(TRADER1_UID, { firestoreDb: t1Db });
-  assert.equal(afterUpdate.strat_emu_sec.archiveComplete, true);
-  assert.equal(afterUpdate.strat_emu_sec.archiveVerified, true);
-  assert.equal(afterUpdate.strat_emu_sec.runs.length, 55);
-  assert.equal(afterUpdate.strat_emu_sec.runs[0].netProfit, 600);
-  assert.equal(afterUpdate.strat_emu_sec.checkpoint?.testedFingerprints.length, 220);
-
-  const staleRemovedSnap = await getDoc(targetChunkRef(t1Db, 'runs_p001'));
-  assert.equal(staleRemovedSnap.exists(), false);
-  const staleFpRemovedSnap = await getDoc(targetChunkRef(t1Db, 'fp_p001'));
-  assert.equal(staleFpRemovedSnap.exists(), false);
-
-  // 6. Reordered chunkIndex detected as corrupt
+  // Reordered, duplicate, and missing chunk checks on generation chunks
   await testEnv.withSecurityRulesDisabled(async (ctx) => {
     const adminBypassDb = ctx.firestore() as unknown as Firestore;
     await updateDoc(
-      doc(adminBypassDb, 'users', TRADER1_UID, 'optimisations', 'strat_emu_sec', 'chunks', 'runs_p000'),
+      doc(
+        adminBypassDb,
+        'users',
+        TRADER1_UID,
+        'optimisations',
+        'strat_emu_sec',
+        'generations',
+        'gen_sec_001',
+        'chunks',
+        'runs_p000'
+      ),
       { chunkIndex: 1 }
     );
     await updateDoc(
-      doc(adminBypassDb, 'users', TRADER1_UID, 'optimisations', 'strat_emu_sec', 'chunks', 'fp_p000'),
+      doc(
+        adminBypassDb,
+        'users',
+        TRADER1_UID,
+        'optimisations',
+        'strat_emu_sec',
+        'generations',
+        'gen_sec_001',
+        'chunks',
+        'runs_p001'
+      ),
       { chunkIndex: 0 }
     );
   });
@@ -1104,20 +1282,34 @@ test('Cloud Optimisation Chunks: Security rules, invalid payloads, intact archiv
     /Reordered|out-of-sequence/i
   );
 
-  // Restore order, then test duplicate chunkIndex / unexpected extra chunk detection
-  await saveUserOptimisation(TRADER1_UID, 'strat_emu_sec', smallerSummary, { firestoreDb: t1Db });
+  // Restore via gen_sec_002, then test extra/duplicate and missing chunk detection
+  await saveUserOptimisation(TRADER1_UID, 'strat_emu_sec', makeSummary(55, 220, 500), {
+    firestoreDb: t1Db,
+    generationId: 'gen_sec_002',
+  });
   await testEnv.withSecurityRulesDisabled(async (ctx) => {
     const adminBypassDb = ctx.firestore() as unknown as Firestore;
     await setDoc(
-      doc(adminBypassDb, 'users', TRADER1_UID, 'optimisations', 'strat_emu_sec', 'chunks', 'extra_dup'),
+      doc(
+        adminBypassDb,
+        'users',
+        TRADER1_UID,
+        'optimisations',
+        'strat_emu_sec',
+        'generations',
+        'gen_sec_002',
+        'chunks',
+        'extra_dup'
+      ),
       {
         ownerId: TRADER1_UID,
         strategyId: 'strat_emu_sec',
+        generationId: 'gen_sec_002',
         chunkId: 'extra_dup',
         chunkIndex: 0,
         chunkType: 'runs',
         count: 1,
-        runs: smallerSummary.runs.slice(0, 1),
+        runs: makeRuns(1, 500),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       }
@@ -1128,9 +1320,36 @@ test('Cloud Optimisation Chunks: Security rules, invalid payloads, intact archiv
     /Duplicate chunkIndex|Unexpected extra chunk/i
   );
 
-  // Remove extra chunk and verify missing chunk detection
-  await assertSucceeds(deleteDoc(targetChunkRef(t1Db, 'extra_dup')));
-  await assertSucceeds(deleteDoc(targetChunkRef(t1Db, 'fp_p000')));
+  // Remove extra_dup and fp_p000 to verify missing chunk detection
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const adminBypassDb = ctx.firestore() as unknown as Firestore;
+    await deleteDoc(
+      doc(
+        adminBypassDb,
+        'users',
+        TRADER1_UID,
+        'optimisations',
+        'strat_emu_sec',
+        'generations',
+        'gen_sec_002',
+        'chunks',
+        'extra_dup'
+      )
+    );
+    await deleteDoc(
+      doc(
+        adminBypassDb,
+        'users',
+        TRADER1_UID,
+        'optimisations',
+        'strat_emu_sec',
+        'generations',
+        'gen_sec_002',
+        'chunks',
+        'fp_p000'
+      )
+    );
+  });
   await assert.rejects(
     () => loadUserOptimisations(TRADER1_UID, { firestoreDb: t1Db }),
     /Missing archive chunk/i

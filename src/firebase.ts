@@ -16,6 +16,7 @@ import {
   getDocs,
   getFirestore,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -39,6 +40,7 @@ import type {
   UserDatasetCloudManifest,
   UserOptimisationArchiveManifest,
   UserOptimisationChunkRecord,
+  UserOptimisationGenerationManifest,
   UserProjectConfigRecord,
 } from './types/quant';
 import {
@@ -818,33 +820,182 @@ export async function deleteUserBacktest(uid: string, backtestId: string): Promi
 }
 
 export type OptimisationArchiveWritePhase =
-  | 'prepare_manifest'
+  | 'prepare_generation'
   | 'commit_chunks'
-  | 'delete_stale'
-  | 'finalize_manifest';
+  | 'verify_generation'
+  | 'publish_manifest'
+  | 'cleanup_obsolete';
+
+export interface OptimisationArchiveWritePhaseInfo {
+  generationId: string;
+  previousGenerationId: string | null;
+  writeSequence: number;
+  batchIndex?: number;
+  totalBatches?: number;
+}
+
+export interface FirestoreArchiveOps {
+  doc: typeof doc;
+  collection: typeof collection;
+  query: typeof query;
+  where: typeof where;
+  getDoc: typeof getDoc;
+  getDocs: typeof getDocs;
+  setDoc: typeof setDoc;
+  updateDoc: typeof updateDoc;
+  deleteDoc: typeof deleteDoc;
+  writeBatch: typeof writeBatch;
+  runTransaction: typeof runTransaction;
+  serverTimestamp: typeof serverTimestamp;
+  deleteField: typeof deleteField;
+}
+
+const DEFAULT_FIRESTORE_ARCHIVE_OPS: FirestoreArchiveOps = {
+  doc,
+  collection,
+  query,
+  where,
+  getDoc,
+  getDocs,
+  setDoc,
+  updateDoc,
+  deleteDoc,
+  writeBatch,
+  runTransaction,
+  serverTimestamp,
+  deleteField,
+};
+
+export class OptimisationArchiveConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'OptimisationArchiveConflictError';
+  }
+}
+
+const activeOptimisationWriteMutexes = new Map<string, Promise<void>>();
+
+function runWithStrategySaveLock<T>(key: string, bypassLock: boolean, fn: () => Promise<T>): Promise<T> {
+  if (bypassLock) {
+    return fn();
+  }
+  const previous = activeOptimisationWriteMutexes.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = previous.catch(() => undefined).then(() => gate);
+  activeOptimisationWriteMutexes.set(key, chained);
+
+  return previous
+    .catch(() => undefined)
+    .then(fn)
+    .finally(() => {
+      release();
+      if (activeOptimisationWriteMutexes.get(key) === chained) {
+        activeOptimisationWriteMutexes.delete(key);
+      }
+    });
+}
+
+function generateOptimisationGenerationId(): string {
+  const ts = Date.now().toString(36);
+  const randBytes = new Uint8Array(6);
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(randBytes);
+  } else {
+    for (let i = 0; i < randBytes.length; i++) {
+      randBytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  const hex = Array.from(randBytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `gen_${ts}_${hex}`;
+}
 
 export async function loadUserOptimisations(
   uid: string,
-  options?: { firestoreDb?: Firestore }
+  options?: {
+    firestoreDb?: Firestore;
+    firestoreOps?: Partial<FirestoreArchiveOps>;
+  }
 ): Promise<Record<string, OptimisationSearchSummary>> {
   const targetDb = options?.firestoreDb ?? db;
+  const ops: FirestoreArchiveOps = { ...DEFAULT_FIRESTORE_ARCHIVE_OPS, ...(options?.firestoreOps || {}) };
   const path = `users/${uid}/optimisations`;
   try {
-    const q = query(collection(targetDb, path), where('ownerId', '==', uid));
-    const snap = await getDocs(q);
+    const q = ops.query(ops.collection(targetDb, path), ops.where('ownerId', '==', uid));
+    const snap = await ops.getDocs(q);
     const out: Record<string, OptimisationSearchSummary> = {};
     for (const d of snap.docs) {
       const data = d.data() as Partial<UserOptimisationArchiveManifest>;
       if (!data.strategyId || !data.summaryPayload) continue;
 
+      // Generational v3 active archive path (strictly isolated to activeGenerationId)
+      if (typeof data.activeGenerationId === 'string' && data.activeGenerationId.length > 0) {
+        const generationId = data.activeGenerationId;
+        const genRef = ops.doc(
+          targetDb,
+          'users',
+          uid,
+          'optimisations',
+          data.strategyId,
+          'generations',
+          generationId
+        );
+        const genSnap = await ops.getDoc(genRef);
+        if (!genSnap.exists()) {
+          throw new Error(
+            `Active archive generation "${generationId}" is missing for strategy "${data.strategyId}".`
+          );
+        }
+        const genData = genSnap.data() as Partial<UserOptimisationGenerationManifest>;
+        if (genData.status !== 'published' || genData.archiveComplete !== true || !genData.summaryPayload) {
+          throw new Error(
+            `Active archive generation "${generationId}" for "${data.strategyId}" is not cleanly published (status=${String(genData.status)}).`
+          );
+        }
+        if (
+          typeof data.archiveFingerprint === 'string' &&
+          typeof genData.archiveFingerprint === 'string' &&
+          data.archiveFingerprint !== genData.archiveFingerprint
+        ) {
+          throw new Error(
+            `Manifest archiveFingerprint mismatch between active manifest and generation "${generationId}" for "${data.strategyId}".`
+          );
+        }
+
+        const genChunksPath = `users/${uid}/optimisations/${data.strategyId}/generations/${generationId}/chunks`;
+        const chunkSnap = await ops.getDocs(
+          ops.query(ops.collection(targetDb, genChunksPath), ops.where('ownerId', '==', uid))
+        );
+        const chunks = chunkSnap.docs.map((cd) => cd.data() as UserOptimisationChunkRecord);
+        const reassembled = reassembleOptimisationFromCloud({
+          manifestSummary: genData.summaryPayload,
+          chunks,
+          expectedChunkIds: Array.isArray(genData.chunkIds) ? genData.chunkIds : [],
+          archiveFingerprint: genData.archiveFingerprint ?? data.archiveFingerprint,
+          archiveComplete: genData.archiveComplete ?? true,
+          expectedGenerationId: generationId,
+        });
+        if (reassembled.verificationStatus === 'corrupt') {
+          throw new Error(
+            reassembled.error ||
+              `Cloud optimisation archive for "${data.strategyId}" (generation "${generationId}") failed SHA-256 integrity verification.`
+          );
+        }
+        out[data.strategyId] = reassembled.summary;
+        continue;
+      }
+
+      // Legacy v2 flat /chunks backward-compatibility path
       const chunkIds = Array.isArray(data.chunkIds) ? data.chunkIds : [];
       const isV2Manifest =
         data.summaryPayload.archiveVersion === 2 ||
         (typeof data.archiveFingerprint === 'string' && data.archiveFingerprint.startsWith('sha256_'));
       if (chunkIds.length > 0 || (typeof data.chunkCount === 'number' && data.chunkCount > 0) || isV2Manifest) {
         const chunksPath = `users/${uid}/optimisations/${data.strategyId}/chunks`;
-        const chunkSnap = await getDocs(
-          query(collection(targetDb, chunksPath), where('ownerId', '==', uid))
+        const chunkSnap = await ops.getDocs(
+          ops.query(ops.collection(targetDb, chunksPath), ops.where('ownerId', '==', uid))
         );
         const chunks = chunkSnap.docs.map((cd) => cd.data() as UserOptimisationChunkRecord);
         const reassembled = reassembleOptimisationFromCloud({
@@ -883,9 +1034,16 @@ export async function saveUserOptimisation(
   summary: OptimisationSearchSummary,
   options?: {
     firestoreDb?: Firestore;
-    beforePhase?: (phase: OptimisationArchiveWritePhase) => void | Promise<void>;
+    firestoreOps?: Partial<FirestoreArchiveOps>;
+    generationId?: string;
+    bypassInProcessLock?: boolean;
+    beforePhase?: (
+      phase: OptimisationArchiveWritePhase,
+      info: OptimisationArchiveWritePhaseInfo
+    ) => void | Promise<void>;
+    onCleanupWarning?: (warning: unknown) => void;
   }
-): Promise<void> {
+): Promise<{ generationId: string; writeSequence: number; archiveFingerprint: string }> {
   if (!FIRESTORE_DOC_ID_RE.test(uid)) {
     throw new Error(`Invalid user ID "${uid}" for cloud optimisation persistence.`);
   }
@@ -894,138 +1052,291 @@ export async function saveUserOptimisation(
       `Invalid strategy ID "${strategyId}" for cloud optimisation persistence (allowed: [a-zA-Z0-9_-], 1..128 chars).`
     );
   }
+
   const targetDb = options?.firestoreDb ?? db;
-  const path = `users/${uid}/optimisations/${strategyId}`;
-  const ref = doc(targetDb, 'users', uid, 'optimisations', strategyId);
-  const { manifestSummary, chunks, archiveFingerprint } = chunkOptimisationForCloud(summary);
-  const chunkIds = chunks.map((c) => c.chunkId);
-  const evaluatedCount = Math.max(
-    0,
-    Number.isFinite(summary.totalExecuted) ? summary.totalExecuted : summary.runs?.length ?? 0
-  );
-  const chunksPath = `users/${uid}/optimisations/${strategyId}/chunks`;
+  const ops: FirestoreArchiveOps = { ...DEFAULT_FIRESTORE_ARCHIVE_OPS, ...(options?.firestoreOps || {}) };
+  const generationId = options?.generationId || generateOptimisationGenerationId();
+  if (!FIRESTORE_DOC_ID_RE.test(generationId)) {
+    throw new Error(`Invalid generation ID "${generationId}" for cloud optimisation persistence.`);
+  }
 
-  try {
-    const [manifestSnap, existingChunkSnap] = await Promise.all([
-      runWithRetry(() => getDoc(ref)),
-      runWithRetry(() => getDocs(query(collection(targetDb, chunksPath), where('ownerId', '==', uid)))),
-    ]);
-    const existingChunkIds = new Set<string>(existingChunkSnap.docs.map((d) => d.id));
-    const existingChunkTypeById = new Map<string, string>(
-      existingChunkSnap.docs.map((d) => [d.id, String((d.data() as { chunkType?: string }).chunkType ?? '')])
+  const lockKey = `${uid}::${strategyId}`;
+  return runWithStrategySaveLock(lockKey, Boolean(options?.bypassInProcessLock), async () => {
+    const path = `users/${uid}/optimisations/${strategyId}`;
+    const optRef = ops.doc(targetDb, 'users', uid, 'optimisations', strategyId);
+    const genRef = ops.doc(
+      targetDb,
+      'users',
+      uid,
+      'optimisations',
+      strategyId,
+      'generations',
+      generationId
     );
-    const plannedSet = new Set<string>(chunkIds);
-    const staleChunkIds = Array.from(existingChunkIds).filter((id) => !plannedSet.has(id));
 
-    // Phase 1: Mark archiveComplete: false BEFORE modifying subcollection chunks
-    await options?.beforePhase?.('prepare_manifest');
-    const pendingPayload: OptimisationSearchSummary = {
-      ...manifestSummary,
-      archiveComplete: false,
-    };
-    if (!manifestSnap.exists()) {
+    const { manifestSummary, chunks, archiveFingerprint } = chunkOptimisationForCloud(summary);
+    const chunkIds = chunks.map((c) => c.chunkId);
+    const evaluatedCount = Math.max(
+      0,
+      Number.isFinite(summary.totalExecuted) ? summary.totalExecuted : summary.runs?.length ?? 0
+    );
+
+    let generationManifestCreated = false;
+    let publishedWriteSequence = 0;
+
+    try {
+      const existingManifestSnap = await runWithRetry(() => ops.getDoc(optRef));
+      const existingManifestData = existingManifestSnap.exists()
+        ? (existingManifestSnap.data() as Partial<UserOptimisationArchiveManifest>)
+        : null;
+      const expectedPrevGenId =
+        typeof existingManifestData?.activeGenerationId === 'string'
+          ? existingManifestData.activeGenerationId
+          : null;
+      const expectedPrevSeq =
+        typeof existingManifestData?.writeSequence === 'number'
+          ? existingManifestData.writeSequence
+          : 0;
+      const plannedWriteSeq = expectedPrevSeq + 1;
+
+      const phaseBase: OptimisationArchiveWritePhaseInfo = {
+        generationId,
+        previousGenerationId: expectedPrevGenId,
+        writeSequence: plannedWriteSeq,
+      };
+
+      // Phase 1: Stage isolated generation manifest WITHOUT touching active /optimisations/{strategyId}
+      await options?.beforePhase?.('prepare_generation', phaseBase);
+      const stagingPayload: OptimisationSearchSummary = {
+        ...manifestSummary,
+        archiveComplete: false,
+      };
       await runWithRetry(() =>
-        setDoc(ref, {
+        ops.setDoc(genRef, {
           ownerId: uid,
           strategyId,
+          generationId,
+          status: 'staging',
           evaluatedCount,
-          summaryPayload: pendingPayload,
+          summaryPayload: stagingPayload,
           chunkCount: chunks.length,
           chunkIds,
           archiveComplete: false,
           archiveFingerprint,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
+          createdAt: ops.serverTimestamp(),
+          updatedAt: ops.serverTimestamp(),
         })
       );
-    } else {
-      await runWithRetry(() =>
-        updateDoc(ref, {
-          evaluatedCount,
-          summaryPayload: pendingPayload,
-          chunkCount: chunks.length,
-          chunkIds,
-          archiveComplete: false,
-          archiveFingerprint,
-          updatedAt: serverTimestamp(),
-        })
-      );
-    }
+      generationManifestCreated = true;
 
-    // Phase 2: Commit bounded chunks in atomic batches
-    await options?.beforePhase?.('commit_chunks');
-    const CHUNKS_PER_BATCH = 20;
-    for (let i = 0; i < chunks.length; i += CHUNKS_PER_BATCH) {
-      const slice = chunks.slice(i, i + CHUNKS_PER_BATCH);
-      await runWithRetry(async () => {
-        const batch = writeBatch(targetDb);
-        for (const ch of slice) {
-          const chRef = doc(targetDb, 'users', uid, 'optimisations', strategyId, 'chunks', ch.chunkId);
-          const body: UserOptimisationChunkRecord = stripUndefinedForFirestore({
-            ownerId: uid,
-            strategyId,
-            chunkId: ch.chunkId,
-            chunkIndex: ch.chunkIndex,
-            chunkType: ch.chunkType,
-            count: ch.count,
-            ...(ch.chunkType === 'runs' ? { runs: ch.runs || [] } : { fingerprints: ch.fingerprints || [] }),
-          });
-          if (existingChunkIds.has(ch.chunkId)) {
-            const prevType = existingChunkTypeById.get(ch.chunkId);
-            const updatePayload: Record<string, unknown> = {
-              chunkIndex: body.chunkIndex,
-              chunkType: body.chunkType,
-              count: body.count,
-              updatedAt: serverTimestamp(),
-            };
-            if (ch.chunkType === 'runs') {
-              updatePayload.runs = body.runs || [];
-              if (prevType !== 'runs') {
-                updatePayload.fingerprints = deleteField();
-              }
-            } else {
-              updatePayload.fingerprints = body.fingerprints || [];
-              if (prevType !== 'fingerprints') {
-                updatePayload.runs = deleteField();
-              }
-            }
-            batch.update(chRef, updatePayload);
-          } else {
+      // Phase 2: Commit bounded chunks into isolated generation namespace
+      const CHUNKS_PER_BATCH = 20;
+      const totalBatches = Math.ceil(chunks.length / CHUNKS_PER_BATCH);
+      for (let i = 0; i < chunks.length; i += CHUNKS_PER_BATCH) {
+        const batchIndex = Math.floor(i / CHUNKS_PER_BATCH);
+        await options?.beforePhase?.('commit_chunks', {
+          ...phaseBase,
+          batchIndex,
+          totalBatches,
+        });
+        const slice = chunks.slice(i, i + CHUNKS_PER_BATCH);
+        await runWithRetry(async () => {
+          const batch = ops.writeBatch(targetDb);
+          for (const ch of slice) {
+            const chRef = ops.doc(
+              targetDb,
+              'users',
+              uid,
+              'optimisations',
+              strategyId,
+              'generations',
+              generationId,
+              'chunks',
+              ch.chunkId
+            );
+            const body: UserOptimisationChunkRecord = stripUndefinedForFirestore({
+              ownerId: uid,
+              strategyId,
+              generationId,
+              chunkId: ch.chunkId,
+              chunkIndex: ch.chunkIndex,
+              chunkType: ch.chunkType,
+              ...(typeof ch.startOffset === 'number' ? { startOffset: ch.startOffset } : {}),
+              ...(typeof ch.endOffset === 'number' ? { endOffset: ch.endOffset } : {}),
+              count: ch.count,
+              ...(ch.contentSha256 ? { contentSha256: ch.contentSha256 } : {}),
+              ...(ch.chunkType === 'runs' ? { runs: ch.runs || [] } : { fingerprints: ch.fingerprints || [] }),
+            });
             batch.set(chRef, {
               ...body,
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
+              createdAt: ops.serverTimestamp(),
+              updatedAt: ops.serverTimestamp(),
             });
           }
-        }
-        await batch.commit();
-      });
-    }
-
-    // Phase 3: Remove stale chunk documents from any earlier larger run
-    if (staleChunkIds.length > 0) {
-      await options?.beforePhase?.('delete_stale');
-      for (let i = 0; i < staleChunkIds.length; i += 100) {
-        const batch = writeBatch(targetDb);
-        for (const staleId of staleChunkIds.slice(i, i + 100)) {
-          batch.delete(doc(targetDb, 'users', uid, 'optimisations', strategyId, 'chunks', staleId));
-        }
-        await runWithRetry(() => batch.commit());
+          await batch.commit();
+        });
       }
-    }
 
-    // Phase 4: Mark archiveComplete: true only after all chunks & cleanup succeed
-    await options?.beforePhase?.('finalize_manifest');
-    await runWithRetry(() =>
-      updateDoc(ref, {
-        summaryPayload: manifestSummary,
+      // Phase 3: Re-read all committed generation chunks & strictly verify SHA-256 integrity BEFORE publishing
+      await options?.beforePhase?.('verify_generation', phaseBase);
+      const genChunksPath = `users/${uid}/optimisations/${strategyId}/generations/${generationId}/chunks`;
+      const committedSnap = await runWithRetry(() =>
+        ops.getDocs(ops.query(ops.collection(targetDb, genChunksPath), ops.where('ownerId', '==', uid)))
+      );
+      const readBackChunks = committedSnap.docs.map((cd) => cd.data() as UserOptimisationChunkRecord);
+      reassembleOptimisationFromCloud({
+        manifestSummary,
+        chunks: readBackChunks,
+        expectedChunkIds: chunkIds,
+        archiveFingerprint,
         archiveComplete: true,
-        updatedAt: serverTimestamp(),
-      })
-    );
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, path);
-  }
+        expectedGenerationId: generationId,
+        strict: true,
+      });
+
+      // Phase 4: Atomically promote staging generation -> published & switch active pointer in one transaction
+      await options?.beforePhase?.('publish_manifest', phaseBase);
+      publishedWriteSequence = await runWithRetry(() =>
+        ops.runTransaction(targetDb, async (tx) => {
+          const optSnapTx = await tx.get(optRef);
+          const genSnapTx = await tx.get(genRef);
+
+          const currentData = optSnapTx.exists()
+            ? (optSnapTx.data() as Partial<UserOptimisationArchiveManifest>)
+            : null;
+          const actualPrevGenId =
+            typeof currentData?.activeGenerationId === 'string'
+              ? currentData.activeGenerationId
+              : null;
+          const actualPrevSeq =
+            typeof currentData?.writeSequence === 'number' ? currentData.writeSequence : 0;
+
+          if (actualPrevGenId !== expectedPrevGenId || actualPrevSeq !== expectedPrevSeq) {
+            throw new OptimisationArchiveConflictError(
+              `Concurrent archive modification detected for "${strategyId}" (expected sequence ${expectedPrevSeq}/gen ${expectedPrevGenId ?? 'none'}, found sequence ${actualPrevSeq}/gen ${actualPrevGenId ?? 'none'}).`
+            );
+          }
+
+          if (!genSnapTx.exists()) {
+            throw new Error(`Staging generation "${generationId}" disappeared before publication.`);
+          }
+          const genState = genSnapTx.data() as Partial<UserOptimisationGenerationManifest>;
+          if (genState.status !== 'staging' || genState.archiveFingerprint !== archiveFingerprint) {
+            throw new OptimisationArchiveConflictError(
+              `Generation "${generationId}" is no longer in valid staging state for publication.`
+            );
+          }
+
+          const nextSeq = actualPrevSeq + 1;
+          tx.update(genRef, {
+            status: 'published',
+            archiveComplete: true,
+            updatedAt: ops.serverTimestamp(),
+          });
+
+          if (!optSnapTx.exists()) {
+            tx.set(optRef, {
+              ownerId: uid,
+              strategyId,
+              activeGenerationId: generationId,
+              writeSequence: nextSeq,
+              evaluatedCount,
+              summaryPayload: manifestSummary,
+              chunkCount: chunks.length,
+              chunkIds,
+              archiveComplete: true,
+              archiveFingerprint,
+              createdAt: ops.serverTimestamp(),
+              updatedAt: ops.serverTimestamp(),
+            });
+          } else {
+            tx.update(optRef, {
+              activeGenerationId: generationId,
+              writeSequence: nextSeq,
+              evaluatedCount,
+              summaryPayload: manifestSummary,
+              chunkCount: chunks.length,
+              chunkIds,
+              archiveComplete: true,
+              archiveFingerprint,
+              updatedAt: ops.serverTimestamp(),
+            });
+          }
+
+          return nextSeq;
+        })
+      );
+
+      // Phase 5: Non-fatal post-publish cleanup of superseded generations & legacy flat chunks
+      try {
+        await options?.beforePhase?.('cleanup_obsolete', {
+          ...phaseBase,
+          writeSequence: publishedWriteSequence,
+        });
+        const generationsPath = `users/${uid}/optimisations/${strategyId}/generations`;
+        const allGenSnap = await ops.getDocs(
+          ops.query(ops.collection(targetDb, generationsPath), ops.where('ownerId', '==', uid))
+        );
+        for (const oldGenDoc of allGenSnap.docs) {
+          if (oldGenDoc.id === generationId) continue;
+          const oldGenData = oldGenDoc.data() as Partial<UserOptimisationGenerationManifest>;
+          if (oldGenData.status && oldGenData.status !== 'obsolete') {
+            await ops
+              .updateDoc(oldGenDoc.ref, {
+                status: 'obsolete',
+                updatedAt: ops.serverTimestamp(),
+              })
+              .catch(() => {});
+          }
+          const oldChunksPath = `users/${uid}/optimisations/${strategyId}/generations/${oldGenDoc.id}/chunks`;
+          const oldChunkSnap = await ops.getDocs(
+            ops.query(ops.collection(targetDb, oldChunksPath), ops.where('ownerId', '==', uid))
+          );
+          for (let i = 0; i < oldChunkSnap.docs.length; i += 100) {
+            const delBatch = ops.writeBatch(targetDb);
+            for (const chDoc of oldChunkSnap.docs.slice(i, i + 100)) {
+              delBatch.delete(chDoc.ref);
+            }
+            await delBatch.commit();
+          }
+          await ops.deleteDoc(oldGenDoc.ref);
+        }
+
+        // Remove any legacy pre-generational /chunks docs once generational publish is live
+        const legacyChunksPath = `users/${uid}/optimisations/${strategyId}/chunks`;
+        const legacySnap = await ops.getDocs(
+          ops.query(ops.collection(targetDb, legacyChunksPath), ops.where('ownerId', '==', uid))
+        );
+        for (let i = 0; i < legacySnap.docs.length; i += 100) {
+          const delBatch = ops.writeBatch(targetDb);
+          for (const chDoc of legacySnap.docs.slice(i, i + 100)) {
+            delBatch.delete(chDoc.ref);
+          }
+          await delBatch.commit();
+        }
+      } catch (cleanupErr) {
+        // Cleanup errors after atomic publish MUST NEVER invalidate or roll back the newly published active generation
+        options?.onCleanupWarning?.(cleanupErr);
+        console.warn('Non-fatal obsolete archive cleanup warning:', cleanupErr);
+      }
+
+      return {
+        generationId,
+        writeSequence: publishedWriteSequence,
+        archiveFingerprint,
+      };
+    } catch (err) {
+      if (generationManifestCreated && publishedWriteSequence === 0) {
+        await ops
+          .updateDoc(genRef, {
+            status: 'obsolete',
+            updatedAt: ops.serverTimestamp(),
+          })
+          .catch(() => {});
+      }
+      handleFirestoreError(err, OperationType.WRITE, path);
+    }
+  });
 }
 
 // -----------------------------------------------------------------------------

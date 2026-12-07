@@ -201,6 +201,14 @@
           "type": "string",
           "maxLength": 128
         },
+        "activeGenerationId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "writeSequence": {
+          "type": "number"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -215,6 +223,145 @@
         "strategyId",
         "evaluatedCount",
         "summaryPayload",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserOptimisationGeneration": {
+      "title": "UserOptimisationGeneration",
+      "description": "Immutable generational staging/publication manifest isolating replacement optimisation writes from the live active archive.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "strategyId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "generationId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["staging", "published", "obsolete"]
+        },
+        "evaluatedCount": {
+          "type": "number"
+        },
+        "summaryPayload": {
+          "type": "object"
+        },
+        "chunkCount": {
+          "type": "number"
+        },
+        "chunkIds": {
+          "type": "array"
+        },
+        "archiveComplete": {
+          "type": "boolean"
+        },
+        "archiveFingerprint": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "strategyId",
+        "generationId",
+        "status",
+        "evaluatedCount",
+        "summaryPayload",
+        "chunkCount",
+        "chunkIds",
+        "archiveComplete",
+        "archiveFingerprint",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserOptimisationGenerationChunk": {
+      "title": "UserOptimisationGenerationChunk",
+      "description": "Lossless bounded chunk scoped to an immutable optimisation generation storing <=500 runs or <=5000 fingerprints.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "strategyId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "generationId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "chunkId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "chunkIndex": {
+          "type": "number"
+        },
+        "chunkType": {
+          "type": "string",
+          "enum": ["runs", "fingerprints"]
+        },
+        "startOffset": {
+          "type": "number"
+        },
+        "endOffset": {
+          "type": "number"
+        },
+        "count": {
+          "type": "number"
+        },
+        "contentSha256": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "runs": {
+          "type": "array"
+        },
+        "fingerprints": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "strategyId",
+        "generationId",
+        "chunkId",
+        "chunkIndex",
+        "chunkType",
+        "count",
         "createdAt",
         "updatedAt"
       ]
@@ -755,7 +902,15 @@
     },
     "/users/{userId}/optimisations/{strategyId}/chunks/{chunkId}": {
       "schema": { "$ref": "#/entities/UserOptimisationChunk" },
-      "description": "Lossless bounded optimisation run & tested-fingerprint archive chunks."
+      "description": "Legacy flat lossless bounded optimisation run & tested-fingerprint archive chunks."
+    },
+    "/users/{userId}/optimisations/{strategyId}/generations/{generationId}": {
+      "schema": { "$ref": "#/entities/UserOptimisationGeneration" },
+      "description": "Immutable generational staging/publication manifest protecting live optimisation archives during replacement."
+    },
+    "/users/{userId}/optimisations/{strategyId}/generations/{generationId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/UserOptimisationGenerationChunk" },
+      "description": "Generation-isolated bounded optimisation chunks immutable once published."
     },
     "/users/{userId}/datasets/{symbol}": {
       "schema": { "$ref": "#/entities/UserDataset" },

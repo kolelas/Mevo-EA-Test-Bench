@@ -107,7 +107,7 @@ export const SparklineSvg: React.FC<SparklineSvgProps> = ({
           y1={0}
           x2={splitX}
           y2={height}
-          stroke="rgba(168,85,247,0.65)"
+          stroke="rgba(34,211,238,0.65)"
           strokeDasharray="2 2"
           strokeWidth={1.2}
         />

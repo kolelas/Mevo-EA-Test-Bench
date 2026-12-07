@@ -116,6 +116,44 @@ function canUserAccess(opts: {
     return { allowed: true, reason: 'owner/admin optimisation chunk access' };
   }
 
+  if (collection === 'user_optimisation_generations') {
+    if (!targetUserId || (auth.uid !== targetUserId && !isAdmin)) {
+      return { allowed: false, reason: 'PERMISSION_DENIED: cross-user generation access denied' };
+    }
+    if (op === 'create' && incoming) {
+      if (incoming.status !== 'staging' || incoming.archiveComplete !== false) {
+        return { allowed: false, reason: 'PERMISSION_DENIED: generations must be created in staging with archiveComplete=false' };
+      }
+    }
+    if (op === 'update' && incoming && existing) {
+      if (existing.status === 'obsolete') {
+        return { allowed: false, reason: 'PERMISSION_DENIED: obsolete generation is locked' };
+      }
+      if (existing.status === 'published' && incoming.status !== 'obsolete') {
+        return { allowed: false, reason: 'PERMISSION_DENIED: published generation cannot mutate except -> obsolete' };
+      }
+    }
+    if (op === 'delete' && existing?.activeGenerationId === docId) {
+      return { allowed: false, reason: 'PERMISSION_DENIED: active generation cannot be deleted while referenced' };
+    }
+    return { allowed: true, reason: 'owner/admin generation access' };
+  }
+
+  if (collection === 'user_optimisation_generation_chunks') {
+    if (!targetUserId || (auth.uid !== targetUserId && !isAdmin)) {
+      return { allowed: false, reason: 'PERMISSION_DENIED: cross-user generation chunk access denied' };
+    }
+    if ((op === 'create' || op === 'update') && incoming) {
+      if (existing?.parentStatus !== 'staging') {
+        return { allowed: false, reason: 'PERMISSION_DENIED: generation chunks immutable once published/obsolete' };
+      }
+    }
+    if (op === 'delete' && existing?.activeGenerationId && existing.activeGenerationId === existing.generationId) {
+      return { allowed: false, reason: 'PERMISSION_DENIED: active generation chunk cannot be deleted' };
+    }
+    return { allowed: true, reason: 'owner/admin generation chunk access' };
+  }
+
   if (collection === 'admin_config' || collection === 'supervisor_logs') {
     return isAdmin ? { allowed: true, reason: 'admin' } : { allowed: false, reason: 'PERMISSION_DENIED: admin-only resource' };
   }
@@ -271,9 +309,14 @@ test('Firestore Rules Structure & Dirty Dozen Security TDD', () => {
     true
   );
 
-  // User optimisation chunk protections
+  // User optimisation chunk & generational protections
   assert.ok(rulesContent.includes('match /chunks/{chunkId}'));
+  assert.ok(rulesContent.includes('match /generations/{generationId}'));
   assert.ok(rulesContent.includes('isValidUserOptimisationChunk'));
+  assert.ok(rulesContent.includes('isValidUserOptimisationGeneration'));
+  assert.ok(rulesContent.includes('isValidUserOptimisationGenerationChunk'));
+  assert.ok(rulesContent.includes('getAfter(/databases/$(database)/documents/users/$(userId)/optimisations/$(strategyId)/generations/$(incoming().activeGenerationId)).data.status == \'published\''));
+
   assert.equal(
     canUserAccess({
       collection: 'user_optimisation_chunks',
@@ -308,8 +351,57 @@ test('Firestore Rules Structure & Dirty Dozen Security TDD', () => {
     true
   );
 
-  // Verify Firestore Rules text contains strict chunk guards (owner/admin, timestamps, parent existence, affectedKeys)
+  // Generational security invariants
+  assert.equal(
+    canUserAccess({
+      collection: 'user_optimisation_generations',
+      op: 'create',
+      auth: trader,
+      targetUserId: 'trader_1',
+      docId: 'gen_1',
+      incoming: { status: 'published', archiveComplete: true },
+    }).allowed,
+    false
+  );
+  assert.equal(
+    canUserAccess({
+      collection: 'user_optimisation_generations',
+      op: 'delete',
+      auth: trader,
+      targetUserId: 'trader_1',
+      docId: 'gen_1',
+      existing: { activeGenerationId: 'gen_1' },
+    }).allowed,
+    false
+  );
+  assert.equal(
+    canUserAccess({
+      collection: 'user_optimisation_generation_chunks',
+      op: 'create',
+      auth: trader,
+      targetUserId: 'trader_1',
+      docId: 'runs_p000',
+      existing: { parentStatus: 'published' },
+      incoming: { chunkType: 'runs', runs: [] },
+    }).allowed,
+    false
+  );
+  assert.equal(
+    canUserAccess({
+      collection: 'user_optimisation_generation_chunks',
+      op: 'create',
+      auth: trader,
+      targetUserId: 'trader_1',
+      docId: 'runs_p000',
+      existing: { parentStatus: 'staging' },
+      incoming: { chunkType: 'runs', runs: [] },
+    }).allowed,
+    true
+  );
+
+  // Verify Firestore Rules text contains strict chunk & generation guards
   assert.ok(rulesContent.includes('exists(/databases/$(database)/documents/users/$(userId)/optimisations/$(strategyId))'));
   assert.ok(rulesContent.includes("'chunkIndex', 'chunkType', 'count', 'runs', 'fingerprints', 'updatedAt'"));
   assert.ok(rulesContent.includes('allow get: if isValidId(userId) && isValidId(strategyId) && isValidId(chunkId)'));
+  assert.ok(rulesContent.includes("get(/databases/$(database)/documents/users/$(userId)/optimisations/$(strategyId)/generations/$(generationId)).data.status == 'staging'"));
 });

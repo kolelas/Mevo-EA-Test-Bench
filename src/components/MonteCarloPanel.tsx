@@ -271,11 +271,11 @@ export const MonteCarloPanel: React.FC<MonteCarloPanelProps> = ({
       ) : (
         <div className="p-5 space-y-5">
           {/* 5-KPI Quantitative Risk Strip */}
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 text-xs">
-            <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5 text-xs">
+            <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 min-w-0">
               <div className="text-[11px] font-medium text-slate-500">Median Net Profit (P50)</div>
               <div
-                className={`text-base font-bold font-mono tabular-nums mt-1 ${
+                className={`text-[15px] font-bold font-mono tabular-nums mt-1 ${
                   mcResult.medianNetProfit >= 0 ? 'text-emerald-700' : 'text-rose-600'
                 }`}
               >
@@ -290,10 +290,10 @@ export const MonteCarloPanel: React.FC<MonteCarloPanelProps> = ({
               </div>
             </div>
 
-            <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
+            <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 min-w-0">
               <div className="text-[11px] font-medium text-slate-500">5% Tail Profit (Worst Band)</div>
               <div
-                className={`text-base font-bold font-mono tabular-nums mt-1 ${
+                className={`text-[15px] font-bold font-mono tabular-nums mt-1 ${
                   mcResult.p5NetProfit >= 0 ? 'text-sky-700' : 'text-rose-600'
                 }`}
               >
@@ -308,9 +308,9 @@ export const MonteCarloPanel: React.FC<MonteCarloPanelProps> = ({
               </div>
             </div>
 
-            <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
+            <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 min-w-0">
               <div className="text-[11px] font-medium text-slate-500">95% Tail Max Drawdown</div>
-              <div className="text-base font-bold font-mono tabular-nums text-rose-600 mt-1">
+              <div className="text-[15px] font-bold font-mono tabular-nums text-rose-600 mt-1">
                 -{mcResult.p95MaxDrawdownPct.toFixed(2)}%
               </div>
               <div className="text-[11px] text-slate-500 font-mono tabular-nums mt-0.5">

@@ -1713,14 +1713,14 @@ export default function App() {
     };
   };
 
-  // Map the 3 visual panels from the reference image:
-  // Panel 1 (Midnight Dark): Dashboard
-  // Panel 2 (Slate-Frost Hybrid): Workspace & Optimisation
+  // Map the 3 visual panels from the design system:
+  // Panel 1 (Midnight Dark): Dashboard & Optimisation
+  // Panel 2 (Slate-Frost Hybrid): Workspace
   // Panel 3 (Clean Icy-White Light): Strategy Lab, Market Data, Analytics, Admin Archive, Supervisor, Roadmap
   const shellTheme: ShellTheme =
-    activeSection === 'dashboard'
+    activeSection === 'dashboard' || activeSection === 'optimisation'
       ? 'midnight'
-      : activeSection === 'workspace' || activeSection === 'optimisation'
+      : activeSection === 'workspace'
         ? 'frost'
         : 'light';
 

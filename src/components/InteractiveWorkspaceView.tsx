@@ -1502,11 +1502,11 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
         : 'Full Window';
 
   return (
-    <div className="p-3 sm:p-5 space-y-4 text-slate-100 min-h-screen bg-[#090714]">
-      {/* Top Workspace Header Bar — Mevo Quant Lab Purple/Violet Theme */}
-      <div className="card-workspace-spotlight rounded-2xl px-4 py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+    <div className="p-3 sm:p-5 space-y-4 text-slate-100">
+      {/* Top Workspace Header Bar — Aligned Midnight Navy & Cyan Tokens */}
+      <div className="card-spotlight-navy rounded-2xl px-4 py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div className="flex items-center gap-3 min-w-0">
-          <span className="w-9 h-9 rounded-xl bg-gradient-to-br from-violet-500 to-purple-500 text-white flex items-center justify-center shrink-0 shadow-[0_0_20px_rgba(168,85,247,0.4)]">
+          <span className="w-9 h-9 rounded-xl bg-gradient-to-br from-cyan-400 to-sky-600 text-[#05111E] flex items-center justify-center shrink-0 shadow-[0_0_20px_rgba(20,226,216,0.35)]">
             <Cpu className="w-4 h-4 stroke-[2.2]" />
           </span>
           <div className="min-w-0">
@@ -1514,10 +1514,13 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
               <h1 className="text-base sm:text-lg font-bold text-white tracking-tight truncate">
                 {strategy.name} — Testing Loop &amp; Workspace
               </h1>
-              <span className="px-2 py-0.5 rounded bg-violet-500/20 border border-violet-400/35 font-mono text-[10px] text-violet-200 uppercase">
-                {strategy.engine} v{strategy.version}
+              <span className="px-2 py-0.5 rounded bg-cyan-400/15 border border-cyan-400/35 font-mono text-[10px] text-cyan-200 uppercase">
+                {strategy.engine}{' '}
+                {strategy.version.toLowerCase().startsWith('v')
+                  ? strategy.version
+                  : `v${strategy.version}`}
               </span>
-              <span className="px-2 py-0.5 rounded bg-black/35 border border-violet-400/20 font-mono text-[10px] text-slate-300">
+              <span className="px-2 py-0.5 rounded bg-[#061322]/90 border border-cyan-400/20 font-mono text-[10px] text-slate-300">
                 {currentFingerprint}
               </span>
             </div>
@@ -1534,9 +1537,9 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
             type="button"
             onClick={() => void handleRunManualBacktest()}
             disabled={isLoopBusy}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs font-semibold bg-white/[0.08] hover:bg-white/[0.14] border border-violet-400/30 text-white cursor-pointer disabled:opacity-40"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs font-semibold bg-white/[0.06] hover:bg-white/[0.12] border border-cyan-400/30 text-white cursor-pointer disabled:opacity-40"
           >
-            <Play className="w-3.5 h-3.5 text-violet-300" />
+            <Play className="w-3.5 h-3.5 text-cyan-300" />
             <span>Run Manual Test</span>
           </button>
 
@@ -1566,7 +1569,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                 type="button"
                 onClick={() => void handleStartTestingLoop({ resume: true })}
                 disabled={isGeminiLoading || isRunButtonBlocked}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold bg-gradient-to-r from-violet-500 to-purple-500 hover:from-violet-400 hover:to-purple-400 text-white shadow-[0_6px_18px_rgba(168,85,247,0.35)] cursor-pointer disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold bg-gradient-to-r from-cyan-400 to-sky-500 hover:from-cyan-300 hover:to-sky-400 text-[#051220] shadow-[0_4px_16px_rgba(20,226,216,0.28)] cursor-pointer disabled:opacity-50"
               >
                 <Play className="w-3.5 h-3.5 fill-current" />
                 <span>
@@ -1592,7 +1595,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
               type="button"
               onClick={() => void handleStartTestingLoop({ resume: false })}
               disabled={isGeminiLoading || isRunButtonBlocked}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold bg-gradient-to-r from-violet-500 to-purple-500 hover:from-violet-400 hover:to-purple-400 text-white shadow-[0_6px_18px_rgba(168,85,247,0.35)] cursor-pointer disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold bg-gradient-to-r from-cyan-400 to-sky-500 hover:from-cyan-300 hover:to-sky-400 text-[#051220] shadow-[0_4px_16px_rgba(20,226,216,0.28)] cursor-pointer disabled:opacity-50"
             >
               <Sparkles className="w-3.5 h-3.5" />
               <span>
@@ -1638,13 +1641,13 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
           role="status"
           className={`rounded-xl px-4 py-2.5 text-xs flex items-center justify-between gap-3 border ${
             statusMessage.ok
-              ? 'bg-[#17112F] border-violet-400/35 text-violet-100'
+              ? 'bg-[#0B2038] border-cyan-400/35 text-cyan-100'
               : 'bg-rose-950/60 border-rose-500/45 text-rose-100'
           }`}
         >
           <div className="flex items-center gap-2">
             {statusMessage.ok ? (
-              <CheckCircle2 className="w-4 h-4 text-violet-300 shrink-0" />
+              <CheckCircle2 className="w-4 h-4 text-cyan-300 shrink-0" />
             ) : (
               <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
             )}
@@ -1665,24 +1668,24 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
         {/* LEFT COLUMN: SECTION A — TESTING LOOP & PLAN ASSISTANT */}
         <section
           aria-label="Section A — AI Assistant & Testing Loop"
-          className="card-workspace-violet rounded-2xl p-4 space-y-3.5 min-w-0"
+          className="card-midnight rounded-2xl p-4 space-y-3.5 min-w-0"
         >
           {/* Header + Plan / Loop Segmented Control */}
-          <div className="flex items-center justify-between gap-2 border-b border-violet-400/15 pb-3">
+          <div className="flex items-center justify-between gap-2 border-b border-cyan-400/15 pb-3">
             <div className="flex items-center gap-1.5 min-w-0">
-              <Sparkles className="w-4 h-4 text-violet-400 shrink-0" />
+              <Sparkles className="w-4 h-4 text-cyan-400 shrink-0" />
               <h2 className="text-xs font-bold text-white uppercase tracking-wider truncate">
                 Testing Loop
               </h2>
             </div>
 
-            <div className="flex items-center p-0.5 bg-[#0A0717] border border-violet-400/20 rounded-lg text-[11px]">
+            <div className="flex items-center p-0.5 bg-[#061322] border border-cyan-400/20 rounded-lg text-[11px]">
               <button
                 type="button"
                 onClick={() => setAssistantTab('plan')}
                 className={`px-2.5 py-1 rounded-md font-semibold transition-colors cursor-pointer ${
                   assistantTab === 'plan'
-                    ? 'bg-violet-500 text-white shadow-[0_2px_10px_rgba(139,92,246,0.35)]'
+                    ? 'bg-cyan-400 text-[#051220] shadow-[0_2px_10px_rgba(20,226,216,0.25)]'
                     : 'text-slate-300 hover:text-white'
                 }`}
               >
@@ -1693,7 +1696,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                 onClick={() => setAssistantTab('loop')}
                 className={`px-2.5 py-1 rounded-md font-semibold transition-colors cursor-pointer ${
                   assistantTab === 'loop'
-                    ? 'bg-violet-500 text-white shadow-[0_2px_10px_rgba(139,92,246,0.35)]'
+                    ? 'bg-cyan-400 text-[#051220] shadow-[0_2px_10px_rgba(20,226,216,0.25)]'
                     : 'text-slate-300 hover:text-white'
                 }`}
               >
@@ -1703,7 +1706,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
           </div>
 
           {/* Live Loop Status Strip */}
-          <div className="flex items-center justify-between text-[11px] bg-[#100C22] border border-violet-400/20 rounded-xl px-3 py-2 gap-2">
+          <div className="flex items-center justify-between text-[11px] bg-[#091829] border border-cyan-400/20 rounded-xl px-3 py-2 gap-2">
             <span className="text-slate-300 font-medium truncate">
               Backtest loop ·{' '}
               <strong
@@ -1714,7 +1717,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                     : loopState === 'pausing' || loopState === 'paused' || loopState === 'time_expired'
                       ? 'text-amber-300'
                       : loopState === 'exhausted' || loopState === 'completed'
-                        ? 'text-violet-300'
+                        ? 'text-cyan-300'
                         : loopState === 'failed' || loopState === 'cancelled'
                           ? 'text-rose-300'
                           : 'text-slate-200'
@@ -1725,7 +1728,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
             </span>
             <span
               data-testid="loop-progress-counter"
-              className="font-mono text-violet-300 tabular-nums shrink-0"
+              className="font-mono text-cyan-300 tabular-nums shrink-0"
             >
               {loopProgress.executed.toLocaleString()} evaluated
             </span>
@@ -1741,18 +1744,18 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                       ? `Elapsed ${formatDurationMs(liveClockValues.elapsedMs)} / ${formatDurationMs(liveClockValues.budgetMs)}`
                       : 'Duration not set'}
                   </span>
-                  <span className="text-violet-300">
+                  <span className="text-cyan-300">
                     {liveClockValues.budgetMs > 0
                       ? `${formatDurationMs(liveClockValues.remainingMs)} left`
                       : 'Set length below'}
                   </span>
                 </div>
                 <div
-                  className="w-full h-1.5 bg-violet-500/15 rounded-full overflow-hidden"
+                  className="w-full h-1.5 bg-cyan-400/15 rounded-full overflow-hidden"
                   aria-label="Session time budget elapsed"
                 >
                   <div
-                    className="h-full bg-gradient-to-r from-violet-500 via-purple-400 to-fuchsia-400 transition-all duration-300"
+                    className="h-full bg-gradient-to-r from-teal-300 via-cyan-400 to-sky-400 transition-all duration-300"
                     style={{
                       width:
                         liveClockValues.budgetMs > 0
@@ -1786,13 +1789,13 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
 
               {/* User-Defined Time Duration & Test Period Length (Directly editable on Loop tab) */}
               {!isLoopBusy && (
-                <div className="bg-[#100C22] border border-violet-400/20 rounded-xl p-2.5 space-y-2.5">
+                <div className="bg-[#091829] border border-cyan-400/20 rounded-xl p-2.5 space-y-2.5">
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between text-[10px] text-slate-300">
                       <span className="font-semibold text-white">Loop Duration</span>
                       <span
                         className={`font-mono ${
-                          timeBudgetMs >= MIN_TIME_BUDGET_MS ? 'text-violet-300' : 'text-amber-300'
+                          timeBudgetMs >= MIN_TIME_BUDGET_MS ? 'text-cyan-300' : 'text-amber-300'
                         }`}
                       >
                         {timeBudgetMs >= MIN_TIME_BUDGET_MS
@@ -1817,8 +1820,8 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                           }}
                           className={`py-1 rounded text-[10px] font-mono font-semibold cursor-pointer border ${
                             timeBudgetMs === preset.ms
-                              ? 'bg-violet-500 text-white border-violet-400'
-                              : 'bg-white/[0.04] text-slate-300 border-white/10 hover:border-violet-400/35'
+                              ? 'bg-cyan-400 text-[#051220] border-cyan-300'
+                              : 'bg-white/[0.04] text-slate-300 border-white/10 hover:border-cyan-400/35'
                           }`}
                         >
                           {preset.label}
@@ -1862,7 +1865,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                             timeUnit === 'hr' ? 3_600_000 : timeUnit === 'min' ? 60_000 : 1_000;
                           setTimeBudgetMs(Math.round(parsed * mult));
                         }}
-                        className="w-full bg-[#0A0717] border border-violet-400/20 rounded-lg px-2 py-1 text-white placeholder:text-slate-500 font-mono text-[11px]"
+                        className="w-full bg-[#061322] border border-cyan-400/20 rounded-lg px-2 py-1 text-white placeholder:text-slate-500 font-mono text-[11px]"
                       />
                       <select
                         id="ws-time-unit"
@@ -1875,7 +1878,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                             setDurationDraftRaw('valid');
                           }
                         }}
-                        className="w-full bg-[#0A0717] border border-violet-400/20 rounded-lg px-1.5 py-1 text-white text-[11px]"
+                        className="w-full bg-[#061322] border border-cyan-400/20 rounded-lg px-1.5 py-1 text-white text-[11px]"
                       >
                         <option value="sec">sec</option>
                         <option value="min">min</option>
@@ -1885,10 +1888,10 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                   </div>
 
                   {/* Test Period Length Selector */}
-                  <div className="pt-2 border-t border-violet-400/15 space-y-1.5">
+                  <div className="pt-2 border-t border-cyan-400/15 space-y-1.5">
                     <div className="flex items-center justify-between text-[10px]">
                       <span className="font-semibold text-slate-300">Test Period</span>
-                      <span className="font-mono text-violet-300">
+                      <span className="font-mono text-cyan-300">
                         {testPeriodDays > 0 ? `${testPeriodDays}D` : 'Invalid'} · {draftDateFrom} → {draftDateTo}
                       </span>
                     </div>
@@ -1900,8 +1903,8 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                           onClick={() => applyQuickDateRange(r.days)}
                           className={`py-0.5 rounded text-[10px] font-mono cursor-pointer border ${
                             testPeriodDays === r.days
-                              ? 'bg-violet-500 text-white border-violet-400 font-semibold'
-                              : 'bg-white/[0.04] text-slate-300 border-white/10 hover:border-violet-400/35'
+                              ? 'bg-cyan-400 text-[#051220] border-cyan-300 font-semibold'
+                              : 'bg-white/[0.04] text-slate-300 border-white/10 hover:border-cyan-400/35'
                           }`}
                         >
                           {r.label}
@@ -1932,7 +1935,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                   <button
                     type="button"
                     onClick={handleResetCheckpoint}
-                    className="text-violet-300 hover:text-violet-200 hover:underline shrink-0 cursor-pointer"
+                    className="text-cyan-300 hover:text-cyan-200 hover:underline shrink-0 cursor-pointer"
                   >
                     Reset Loop
                   </button>
@@ -1940,9 +1943,9 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
               )}
 
               {/* Execution & Best-So-Far Card */}
-              <div className="bg-[#100C22] border border-violet-400/20 rounded-xl p-3.5 space-y-3">
+              <div className="bg-[#091829] border border-cyan-400/20 rounded-xl p-3.5 space-y-3">
                 <div className="flex items-center justify-between gap-1.5 text-[11px]">
-                  <span className="text-violet-300 font-semibold whitespace-nowrap truncate">
+                  <span className="text-cyan-300 font-semibold whitespace-nowrap truncate">
                     {selectedRun
                       ? `Pass #${selectedRun.passNumber}${selectedRun.configFingerprint ? ` · ${selectedRun.configFingerprint}` : ''}`
                       : activeResult
@@ -1964,7 +1967,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                       type="button"
                       onClick={() => setChartTab('candlestick')}
                       disabled={!activeResult}
-                      className="px-2 py-1 rounded-md bg-violet-500/25 border border-violet-400/40 hover:bg-violet-500/35 text-violet-100 text-[10px] font-semibold disabled:opacity-40 cursor-pointer"
+                      className="px-2 py-1 rounded-md bg-cyan-400/20 border border-cyan-400/40 hover:bg-cyan-400/30 text-cyan-100 text-[10px] font-semibold disabled:opacity-40 cursor-pointer"
                     >
                       Add to chart
                     </button>
@@ -2003,7 +2006,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                 )}
 
                 {/* In-Sample / Out-Of-Sample Mini Split Equity Curve */}
-                <div className="bg-[#0A0717] border border-violet-400/15 rounded-lg p-2 space-y-1">
+                <div className="bg-[#061322] border border-cyan-400/15 rounded-lg p-2 space-y-1">
                   <div className="flex items-center justify-between text-[10px] font-mono text-slate-400">
                     <span>In sample {sampleSplitPct}%</span>
                     <span>Out of sample {100 - sampleSplitPct}%</span>
@@ -2019,7 +2022,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                 </div>
 
                 {/* IS vs OOS Comparison Table */}
-                <div className="grid grid-cols-2 gap-x-3 gap-y-2 text-[11px] font-mono pt-1 border-t border-violet-400/15">
+                <div className="grid grid-cols-2 gap-x-3 gap-y-2 text-[11px] font-mono pt-1 border-t border-cyan-400/15">
                   <div>
                     <div className="text-[10px] text-slate-400">Net profit (IS / OOS)</div>
                     <div className="font-bold text-emerald-300 tabular-nums">
@@ -2061,7 +2064,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                   </div>
                   <div>
                     <div className="text-[10px] text-slate-400">Win rate / Max DD</div>
-                    <div className="font-bold text-violet-300 tabular-nums">
+                    <div className="font-bold text-cyan-300 tabular-nums">
                       {activeResult ? `${activeResult.analytics.winRate.toFixed(1)}%` : '--'}{' '}
                       <span className="text-rose-400">
                         / {activeResult ? `${activeResult.analytics.maxDrawdownPct.toFixed(1)}%` : '--'}
@@ -2073,10 +2076,10 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
 
               {/* Gemini AI Hypothesis Plan Summary (explicitly labelled untested until loop verifies it) */}
               {geminiPlan && (
-                <div className="bg-violet-500/12 border border-violet-400/35 rounded-xl p-3 space-y-1 text-[11px]">
-                  <div className="font-semibold text-violet-200 flex items-center justify-between gap-2">
+                <div className="bg-cyan-400/10 border border-cyan-400/35 rounded-xl p-3 space-y-1 text-[11px]">
+                  <div className="font-semibold text-cyan-200 flex items-center justify-between gap-2">
                     <span>AI Director Hypothesis</span>
-                    <span className="font-mono text-[9px] px-1.5 py-0.5 rounded bg-violet-500/25 text-violet-100">
+                    <span className="font-mono text-[9px] px-1.5 py-0.5 rounded bg-cyan-400/20 text-cyan-100">
                       Untested · {geminiPlan.model}
                     </span>
                   </div>
@@ -2096,7 +2099,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                     type="button"
                     onClick={() => void handleRequestGeminiPlan(Boolean(optimisationSummary))}
                     disabled={isGeminiLoading}
-                    className="px-2.5 py-1 rounded-full bg-white/[0.08] hover:bg-white/[0.14] border border-violet-400/25 text-[10px] font-medium text-violet-200 cursor-pointer disabled:opacity-40"
+                    className="px-2.5 py-1 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-cyan-400/25 text-[10px] font-medium text-cyan-200 cursor-pointer disabled:opacity-40"
                   >
                     {isGeminiLoading ? 'Thinking...' : 'AI Axis Plan'}
                   </button>
@@ -2104,14 +2107,14 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                     type="button"
                     onClick={() => void handleRunManualBacktest()}
                     disabled={isLoopBusy}
-                    className="px-2.5 py-1 rounded-full bg-white/[0.08] hover:bg-white/[0.14] border border-violet-400/20 text-[10px] font-medium text-slate-200 cursor-pointer disabled:opacity-40"
+                    className="px-2.5 py-1 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-cyan-400/20 text-[10px] font-medium text-slate-200 cursor-pointer disabled:opacity-40"
                   >
                     Verify IS/OOS
                   </button>
                   <button
                     type="button"
                     onClick={() => setAssistantTab('plan')}
-                    className="px-2.5 py-1 rounded-full bg-white/[0.08] hover:bg-white/[0.14] border border-violet-400/20 text-[10px] font-medium text-slate-200 cursor-pointer"
+                    className="px-2.5 py-1 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-cyan-400/20 text-[10px] font-medium text-slate-200 cursor-pointer"
                   >
                     Edit Plan
                   </button>
@@ -2122,7 +2125,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                     e.preventDefault();
                     void handleAssistantCommand();
                   }}
-                  className="flex items-center gap-1.5 bg-[#0A0717] border border-violet-400/25 rounded-xl px-2.5 py-1.5"
+                  className="flex items-center gap-1.5 bg-[#061322] border border-cyan-400/25 rounded-xl px-2.5 py-1.5"
                 >
                   <input
                     type="text"
@@ -2135,7 +2138,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                   <button
                     type="submit"
                     aria-label="Send assistant command"
-                    className="p-1.5 rounded-lg bg-violet-500 text-white hover:bg-violet-400 cursor-pointer shrink-0"
+                    className="p-1.5 rounded-lg bg-cyan-400 text-[#051220] hover:bg-cyan-300 cursor-pointer shrink-0"
                   >
                     <Send className="w-3 h-3" />
                   </button>
@@ -2146,13 +2149,13 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
             /* PLAN TAB — Full Manual Config + Space-Driven Testing Loop Axes */
             <div className="space-y-3.5 text-xs max-h-[680px] overflow-y-auto pr-1">
               {/* Manual vs Testing Loop Mode Switch */}
-              <div className="grid grid-cols-2 gap-1 p-1 bg-[#0A0717] border border-violet-400/20 rounded-xl">
+              <div className="grid grid-cols-2 gap-1 p-1 bg-[#061322] border border-cyan-400/20 rounded-xl">
                 <button
                   type="button"
                   onClick={() => setPlanMode('manual')}
                   className={`py-1.5 rounded-lg font-semibold cursor-pointer ${
                     planMode === 'manual'
-                      ? 'bg-violet-500 text-white'
+                      ? 'bg-cyan-400 text-[#051220]'
                       : 'text-slate-300 hover:text-white'
                   }`}
                 >
@@ -2163,7 +2166,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                   onClick={() => setPlanMode('automated')}
                   className={`py-1.5 rounded-lg font-semibold cursor-pointer ${
                     planMode === 'automated'
-                      ? 'bg-violet-500 text-white'
+                      ? 'bg-cyan-400 text-[#051220]'
                       : 'text-slate-300 hover:text-white'
                   }`}
                 >
@@ -2172,13 +2175,13 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
               </div>
 
               {/* Execution Settings (Always editable) */}
-              <div className="bg-[#100C22] border border-violet-400/20 rounded-xl p-3 space-y-2.5">
+              <div className="bg-[#091829] border border-cyan-400/20 rounded-xl p-3 space-y-2.5">
                 <div className="flex items-center justify-between text-[11px] font-semibold text-slate-200">
                   <span className="flex items-center gap-1.5">
-                    <SlidersHorizontal className="w-3.5 h-3.5 text-violet-400" />
+                    <SlidersHorizontal className="w-3.5 h-3.5 text-cyan-400" />
                     Execution &amp; Split Plan
                   </span>
-                  <span className="font-mono text-[10px] text-violet-300">{draftSymbol}</span>
+                  <span className="font-mono text-[10px] text-cyan-300">{draftSymbol}</span>
                 </div>
 
                 <div className="grid grid-cols-2 gap-2">
@@ -2190,7 +2193,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                       id="ws-tf"
                       value={draftTimeframe}
                       onChange={(e) => setDraftTimeframe(e.target.value as Timeframe)}
-                      className="w-full bg-[#0A0717] border border-violet-400/20 rounded-lg px-2 py-1.5 text-white font-mono text-[11px]"
+                      className="w-full bg-[#061322] border border-cyan-400/20 rounded-lg px-2 py-1.5 text-white font-mono text-[11px]"
                     >
                       {(['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1'] as Timeframe[]).map((tf) => (
                         <option key={tf} value={tf}>
@@ -2212,7 +2215,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                       onChange={(e) =>
                         setSampleSplitPct(Math.max(50, Math.min(90, Number(e.target.value) || 68)))
                       }
-                      className="w-full bg-[#0A0717] border border-violet-400/20 rounded-lg px-2 py-1.5 text-white font-mono text-[11px]"
+                      className="w-full bg-[#061322] border border-cyan-400/20 rounded-lg px-2 py-1.5 text-white font-mono text-[11px]"
                     />
                   </div>
                 </div>
@@ -2220,7 +2223,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                 <div className="space-y-1">
                   <div className="flex items-center justify-between text-[10px] text-slate-400">
                     <span>Test Period</span>
-                    <span className="font-mono text-violet-300">
+                    <span className="font-mono text-cyan-300">
                       {testPeriodDays > 0 ? `${testPeriodDays}D` : 'Invalid'}
                     </span>
                   </div>
@@ -2232,8 +2235,8 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                         onClick={() => applyQuickDateRange(r.days)}
                         className={`py-0.5 rounded text-[10px] font-mono cursor-pointer border ${
                           testPeriodDays === r.days
-                            ? 'bg-violet-500 text-white border-violet-400 font-semibold'
-                            : 'bg-white/[0.04] text-slate-300 border-white/10 hover:border-violet-400/35'
+                            ? 'bg-cyan-400 text-[#051220] border-cyan-300 font-semibold'
+                            : 'bg-white/[0.04] text-slate-300 border-white/10 hover:border-cyan-400/35'
                         }`}
                       >
                         {r.label}
@@ -2252,7 +2255,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                       type="date"
                       value={draftDateFrom}
                       onChange={(e) => setDraftDateFrom(e.target.value)}
-                      className="w-full bg-[#0A0717] border border-violet-400/20 rounded-lg px-2 py-1 text-white font-mono text-[11px]"
+                      className="w-full bg-[#061322] border border-cyan-400/20 rounded-lg px-2 py-1 text-white font-mono text-[11px]"
                     />
                   </div>
                   <div>
@@ -2264,7 +2267,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                       type="date"
                       value={draftDateTo}
                       onChange={(e) => setDraftDateTo(e.target.value)}
-                      className="w-full bg-[#0A0717] border border-violet-400/20 rounded-lg px-2 py-1 text-white font-mono text-[11px]"
+                      className="w-full bg-[#061322] border border-cyan-400/20 rounded-lg px-2 py-1 text-white font-mono text-[11px]"
                     />
                   </div>
                 </div>
@@ -2281,7 +2284,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                       step={500}
                       value={draftCapital}
                       onChange={(e) => setDraftCapital(Math.max(100, Number(e.target.value) || 10000))}
-                      className="w-full bg-[#0A0717] border border-violet-400/20 rounded-lg px-2 py-1 text-white font-mono text-[11px]"
+                      className="w-full bg-[#061322] border border-cyan-400/20 rounded-lg px-2 py-1 text-white font-mono text-[11px]"
                     />
                   </div>
                   <div>
@@ -2295,7 +2298,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                       step={0.01}
                       value={draftLotSize}
                       onChange={(e) => setDraftLotSize(Math.max(0.01, Number(e.target.value) || 0.1))}
-                      className="w-full bg-[#0A0717] border border-violet-400/20 rounded-lg px-2 py-1 text-white font-mono text-[11px]"
+                      className="w-full bg-[#061322] border border-cyan-400/20 rounded-lg px-2 py-1 text-white font-mono text-[11px]"
                     />
                   </div>
                   <div>
@@ -2309,7 +2312,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                       step={0.1}
                       value={draftSpread}
                       onChange={(e) => setDraftSpread(Math.max(0, Number(e.target.value) || 0))}
-                      className="w-full bg-[#0A0717] border border-violet-400/20 rounded-lg px-2 py-1 text-white font-mono text-[11px]"
+                      className="w-full bg-[#061322] border border-cyan-400/20 rounded-lg px-2 py-1 text-white font-mono text-[11px]"
                     />
                   </div>
                 </div>
@@ -2322,7 +2325,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                     id="ws-mod"
                     value={draftModelling}
                     onChange={(e) => setDraftModelling(e.target.value as ModellingMode)}
-                    className="w-full bg-[#0A0717] border border-violet-400/20 rounded-lg px-2 py-1.5 text-white text-[11px]"
+                    className="w-full bg-[#061322] border border-cyan-400/20 rounded-lg px-2 py-1.5 text-white text-[11px]"
                   >
                     {MODELLING_OPTIONS.map((m) => (
                       <option key={m.value} value={m.value}>
@@ -2335,7 +2338,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
 
               {planMode === 'manual' ? (
                 /* Manual Parameter Inputs */
-                <div className="bg-[#100C22] border border-violet-400/20 rounded-xl p-3 space-y-2.5">
+                <div className="bg-[#091829] border border-cyan-400/20 rounded-xl p-3 space-y-2.5">
                   <div className="flex items-center justify-between">
                     <span className="font-semibold text-white">Strategy Inputs ({strategy.params.length})</span>
                     <button
@@ -2345,7 +2348,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                           Object.fromEntries(strategy.params.map((p) => [p.key, p.defaultValue]))
                         )
                       }
-                      className="text-[10px] text-violet-300 hover:underline inline-flex items-center gap-1 cursor-pointer"
+                      className="text-[10px] text-cyan-300 hover:underline inline-flex items-center gap-1 cursor-pointer"
                     >
                       <RotateCcw className="w-3 h-3" />
                       Defaults
@@ -2368,7 +2371,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                               onChange={(e) =>
                                 setDraftParams((prev) => ({ ...prev, [p.key]: e.target.checked }))
                               }
-                              className="w-4 h-4 accent-violet-500"
+                              className="w-4 h-4 accent-cyan-400"
                             />
                           ) : p.type === 'string' ? (
                             <input
@@ -2378,7 +2381,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                               onChange={(e) =>
                                 setDraftParams((prev) => ({ ...prev, [p.key]: e.target.value }))
                               }
-                              className="w-28 bg-[#0A0717] border border-violet-400/20 rounded px-2 py-1 text-white font-mono text-[11px]"
+                              className="w-28 bg-[#061322] border border-cyan-400/20 rounded px-2 py-1 text-white font-mono text-[11px]"
                             />
                           ) : (
                             <input
@@ -2395,7 +2398,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                                       : Number(e.target.value) || 0,
                                 }))
                               }
-                              className="w-24 bg-[#0A0717] border border-violet-400/20 rounded px-2 py-1 text-right text-white font-mono text-[11px]"
+                              className="w-24 bg-[#061322] border border-cyan-400/20 rounded px-2 py-1 text-right text-white font-mono text-[11px]"
                             />
                           )}
                         </div>
@@ -2407,7 +2410,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                     type="button"
                     onClick={() => void handleRunManualBacktest()}
                     disabled={isLoopBusy}
-                    className="w-full py-2 rounded-full bg-gradient-to-r from-violet-500 to-purple-500 hover:from-violet-400 hover:to-purple-400 text-white font-semibold cursor-pointer flex items-center justify-center gap-1.5 disabled:opacity-50"
+                    className="w-full py-2 rounded-full bg-gradient-to-r from-cyan-400 to-sky-500 hover:from-cyan-300 hover:to-sky-400 text-[#051220] font-semibold cursor-pointer flex items-center justify-center gap-1.5 disabled:opacity-50"
                   >
                     <Play className="w-3.5 h-3.5 fill-current" />
                     <span>Run Manual Backtest</span>
@@ -2415,11 +2418,11 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                 </div>
               ) : (
                 /* Time-Bounded Continuous Testing Loop Settings & Axis Ranges */
-                <div className="bg-[#100C22] border border-violet-400/20 rounded-xl p-3 space-y-2.5">
-                  <div className="flex items-center justify-between text-[10px] font-mono bg-[#0A0717] border border-violet-400/20 rounded-lg px-2.5 py-1.5">
+                <div className="bg-[#091829] border border-cyan-400/20 rounded-xl p-3 space-y-2.5">
+                  <div className="flex items-center justify-between text-[10px] font-mono bg-[#061322] border border-cyan-400/20 rounded-lg px-2.5 py-1.5">
                     <span className="text-slate-300">
                       Space:{' '}
-                      <strong className="text-violet-300">
+                      <strong className="text-cyan-300">
                         {totalConfigurationSpace.toLocaleString()}
                       </strong>
                     </span>
@@ -2448,7 +2451,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                         id="ws-alg"
                         value={optAlgorithm}
                         onChange={(e) => setOptAlgorithm(e.target.value as OptimizationAlgorithm)}
-                        className="w-full bg-[#0A0717] border border-violet-400/20 rounded-lg px-2 py-1.5 text-white text-[11px]"
+                        className="w-full bg-[#061322] border border-cyan-400/20 rounded-lg px-2 py-1.5 text-white text-[11px]"
                       >
                         {OPTIMIZATION_ALGORITHM_OPTIONS.map((a) => (
                           <option key={a.value} value={a.value}>
@@ -2465,7 +2468,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                         id="ws-crit"
                         value={optCriterion}
                         onChange={(e) => setOptCriterion(e.target.value as OptimizationCriterion)}
-                        className="w-full bg-[#0A0717] border border-violet-400/20 rounded-lg px-2 py-1.5 text-white text-[11px]"
+                        className="w-full bg-[#061322] border border-cyan-400/20 rounded-lg px-2 py-1.5 text-white text-[11px]"
                       >
                         {OPTIMIZATION_CRITERION_OPTIONS.map((c) => (
                           <option key={c.value} value={c.value}>
@@ -2477,12 +2480,12 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                   </div>
 
                   {/* Time Budget Controls (Presets + Custom Duration) */}
-                  <div className="space-y-1.5 bg-[#0A0717] border border-violet-400/20 rounded-lg p-2">
+                  <div className="space-y-1.5 bg-[#061322] border border-cyan-400/20 rounded-lg p-2">
                     <div className="flex items-center justify-between text-[10px] text-slate-300">
                       <span>Loop Duration</span>
                       <span
                         className={`font-mono ${
-                          timeBudgetMs >= MIN_TIME_BUDGET_MS ? 'text-violet-300' : 'text-amber-300'
+                          timeBudgetMs >= MIN_TIME_BUDGET_MS ? 'text-cyan-300' : 'text-amber-300'
                         }`}
                       >
                         {timeBudgetMs >= MIN_TIME_BUDGET_MS ? formatDurationMs(timeBudgetMs) : 'Required'}
@@ -2505,8 +2508,8 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                           }}
                           className={`py-1 rounded text-[10px] font-mono font-semibold cursor-pointer border ${
                             timeBudgetMs === preset.ms
-                              ? 'bg-violet-500 text-white border-violet-400'
-                              : 'bg-white/[0.04] text-slate-300 border-white/10 hover:border-violet-400/35'
+                              ? 'bg-cyan-400 text-[#051220] border-cyan-300'
+                              : 'bg-white/[0.04] text-slate-300 border-white/10 hover:border-cyan-400/35'
                           }`}
                         >
                           {preset.label}
@@ -2550,7 +2553,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                             timeUnit === 'hr' ? 3_600_000 : timeUnit === 'min' ? 60_000 : 1_000;
                           setTimeBudgetMs(Math.round(parsed * mult));
                         }}
-                        className="w-full bg-black/45 border border-violet-400/20 rounded-lg px-2 py-1 text-white placeholder:text-slate-500 font-mono text-[11px]"
+                        className="w-full bg-[#091829] border border-cyan-400/20 rounded-lg px-2 py-1 text-white placeholder:text-slate-500 font-mono text-[11px]"
                       />
                       <select
                         id="ws-time-unit"
@@ -2563,7 +2566,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                             setDurationDraftRaw('valid');
                           }
                         }}
-                        className="w-full bg-black/45 border border-violet-400/20 rounded-lg px-1.5 py-1 text-white text-[11px]"
+                        className="w-full bg-[#091829] border border-cyan-400/20 rounded-lg px-1.5 py-1 text-white text-[11px]"
                       >
                         <option value="sec">sec</option>
                         <option value="min">min</option>
@@ -2582,7 +2585,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                         type="number"
                         value={minNetProfit}
                         onChange={(e) => setMinNetProfit(Number(e.target.value) || 0)}
-                        className="w-full bg-[#0A0717] border border-violet-400/20 rounded-lg px-2 py-1 text-white font-mono text-[11px]"
+                        className="w-full bg-[#061322] border border-cyan-400/20 rounded-lg px-2 py-1 text-white font-mono text-[11px]"
                       />
                     </div>
                     <div>
@@ -2595,13 +2598,13 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                         min={0}
                         value={minWinningTrades}
                         onChange={(e) => setMinWinningTrades(Math.max(0, Number(e.target.value) || 0))}
-                        className="w-full bg-[#0A0717] border border-violet-400/20 rounded-lg px-2 py-1 text-white font-mono text-[11px]"
+                        className="w-full bg-[#061322] border border-cyan-400/20 rounded-lg px-2 py-1 text-white font-mono text-[11px]"
                       />
                     </div>
                   </div>
 
                   {/* Scale Mode & Axis Toggle */}
-                  <div className="flex items-center justify-between pt-1 border-t border-violet-400/15">
+                  <div className="flex items-center justify-between pt-1 border-t border-cyan-400/15">
                     <div className="flex items-center gap-1">
                       {(['standard', 'deep', 'exhaustive'] as GenericScaleMode[]).map((m) => (
                         <button
@@ -2613,7 +2616,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                           }}
                           className={`px-2 py-0.5 rounded text-[10px] font-semibold uppercase cursor-pointer ${
                             scaleMode === m
-                              ? 'bg-violet-500 text-white'
+                              ? 'bg-cyan-400 text-[#051220]'
                               : 'bg-white/5 text-slate-400 hover:text-white'
                           }`}
                         >
@@ -2626,7 +2629,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                       onClick={() =>
                         setGenericAxes((prev) => setAllTunableAxesEnabled(prev, !allTunableSelected))
                       }
-                      className="text-[10px] text-violet-300 hover:underline inline-flex items-center gap-1 cursor-pointer"
+                      className="text-[10px] text-cyan-300 hover:underline inline-flex items-center gap-1 cursor-pointer"
                     >
                       {allTunableSelected ? <XSquare className="w-3 h-3" /> : <CheckSquare className="w-3 h-3" />}
                       {allTunableSelected ? 'Clear all' : 'Enable all'}
@@ -2638,7 +2641,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                     {genericAxes.map((ax) => (
                       <div
                         key={ax.key}
-                        className="bg-[#0A0717] border border-violet-400/15 rounded-lg p-2 space-y-1.5"
+                        className="bg-[#061322] border border-cyan-400/15 rounded-lg p-2 space-y-1.5"
                       >
                         <div className="flex items-center justify-between gap-2">
                           <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-white cursor-pointer truncate">
@@ -2653,7 +2656,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                                   )
                                 )
                               }
-                              className="accent-violet-500"
+                              className="accent-cyan-400"
                             />
                             <span className="truncate">{ax.label}</span>
                           </label>
@@ -2735,17 +2738,17 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
           {/* SECTION B — MAIN CHART */}
           <section
             aria-label="Section B — Main Chart"
-            className="card-workspace-violet rounded-2xl p-4 space-y-3"
+            className="card-midnight rounded-2xl p-4 space-y-3"
           >
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-violet-400/15 pb-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-cyan-400/15 pb-3">
               <div className="flex flex-wrap items-center gap-2 min-w-0">
-                <TrendingUp className="w-4 h-4 text-violet-400 shrink-0" />
+                <TrendingUp className="w-4 h-4 text-cyan-400 shrink-0" />
                 <h2 className="text-sm font-bold text-white truncate">
                   {displayedResult ? displayedResult.config.symbol : draftSymbol} ·{' '}
                   {displayedResult ? displayedResult.config.timeframe : draftTimeframe} Main Chart
                 </h2>
                 {selectedRun ? (
-                  <span className="px-2 py-0.5 rounded-full bg-violet-500/20 border border-violet-400/40 text-violet-200 font-mono text-[10px]">
+                  <span className="px-2 py-0.5 rounded-full bg-cyan-400/15 border border-cyan-400/40 text-cyan-200 font-mono text-[10px]">
                     Pass #{selectedRun.passNumber} · {selectedRun.configFingerprint || activeResultFingerprint}
                   </span>
                 ) : activeResultFingerprint ? (
@@ -2760,13 +2763,13 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                 )}
               </div>
 
-              <div className="flex items-center gap-1 p-0.5 bg-[#0A0717] border border-violet-400/20 rounded-full text-[11px]">
+              <div className="flex items-center gap-1 p-0.5 bg-[#061322] border border-cyan-400/20 rounded-full text-[11px]">
                 <button
                   type="button"
                   onClick={() => setChartTab('performance')}
                   className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full font-semibold cursor-pointer ${
                     chartTab === 'performance'
-                      ? 'bg-violet-500 text-white'
+                      ? 'bg-cyan-400 text-[#051220]'
                       : 'text-slate-300 hover:text-white'
                   }`}
                 >
@@ -2778,7 +2781,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                   onClick={() => setChartTab('candlestick')}
                   className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full font-semibold cursor-pointer ${
                     chartTab === 'candlestick'
-                      ? 'bg-violet-500 text-white'
+                      ? 'bg-cyan-400 text-[#051220]'
                       : 'text-slate-300 hover:text-white'
                   }`}
                 >
@@ -2790,7 +2793,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                   onClick={() => setChartTab('equity')}
                   className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full font-semibold cursor-pointer ${
                     chartTab === 'equity'
-                      ? 'bg-violet-500 text-white'
+                      ? 'bg-cyan-400 text-[#051220]'
                       : 'text-slate-300 hover:text-white'
                   }`}
                 >
@@ -2837,7 +2840,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                     key={r.label}
                     type="button"
                     onClick={() => applyQuickDateRange(r.days)}
-                    className="px-2 py-0.5 rounded bg-white/[0.04] hover:bg-violet-500/20 border border-violet-400/20 font-mono text-slate-300 cursor-pointer"
+                    className="px-2 py-0.5 rounded bg-white/[0.04] hover:bg-cyan-400/20 border border-cyan-400/20 font-mono text-slate-300 cursor-pointer"
                   >
                     {r.label}
                   </button>
@@ -2845,13 +2848,13 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
               </div>
 
               {inSampleResult && outOfSampleResult && (
-                <div className="flex items-center gap-1 p-0.5 bg-[#0A0717] border border-violet-400/20 rounded-full text-[10px]">
+                <div className="flex items-center gap-1 p-0.5 bg-[#061322] border border-cyan-400/20 rounded-full text-[10px]">
                   <button
                     type="button"
                     onClick={() => setSampleFocus('full')}
                     className={`px-2.5 py-0.5 rounded-full font-semibold cursor-pointer ${
                       sampleFocus === 'full'
-                        ? 'bg-violet-500 text-white'
+                        ? 'bg-cyan-400 text-[#051220]'
                         : 'text-slate-400 hover:text-white'
                     }`}
                   >
@@ -2862,7 +2865,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                     onClick={() => setSampleFocus('in_sample')}
                     className={`px-2.5 py-0.5 rounded-full font-semibold cursor-pointer ${
                       sampleFocus === 'in_sample'
-                        ? 'bg-violet-500 text-white'
+                        ? 'bg-cyan-400 text-[#051220]'
                         : 'text-slate-400 hover:text-white'
                     }`}
                   >
@@ -2873,7 +2876,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                     onClick={() => setSampleFocus('out_of_sample')}
                     className={`px-2.5 py-0.5 rounded-full font-semibold cursor-pointer ${
                       sampleFocus === 'out_of_sample'
-                        ? 'bg-emerald-500 text-slate-950'
+                        ? 'bg-emerald-400 text-[#051220]'
                         : 'text-slate-400 hover:text-white'
                     }`}
                   >
@@ -2886,7 +2889,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
             {displayedResult ? (
               chartTab === 'performance' ? (
                 <div className="space-y-3">
-                  <div className="bg-[#0A0717] border border-violet-400/20 rounded-xl p-2 overflow-hidden">
+                  <div className="bg-[#061322] border border-cyan-400/20 rounded-xl p-2 overflow-hidden">
                     <D3EquityChart
                       points={displayedResult.equityCurve}
                       trades={displayedResult.trades}
@@ -2899,7 +2902,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
 
                   {/* 5-KPI Performance Strip (100% synced to displayedResult slice) */}
                   <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs font-mono tabular-nums">
-                    <div className="bg-[#100C22] border border-violet-400/20 rounded-xl p-2.5">
+                    <div className="bg-[#091829] border border-cyan-400/20 rounded-xl p-2.5">
                       <div className="text-[10px] text-slate-400 uppercase">Net Profit</div>
                       <div
                         className={`text-sm font-bold mt-0.5 ${
@@ -2910,19 +2913,19 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                         {Math.abs(displayedResult.analytics.netProfit).toFixed(2)}
                       </div>
                     </div>
-                    <div className="bg-[#100C22] border border-violet-400/20 rounded-xl p-2.5">
+                    <div className="bg-[#091829] border border-cyan-400/20 rounded-xl p-2.5">
                       <div className="text-[10px] text-slate-400 uppercase">Trades</div>
                       <div className="text-sm font-bold text-white mt-0.5">
                         {displayedResult.analytics.totalTrades}
                       </div>
                     </div>
-                    <div className="bg-[#100C22] border border-violet-400/20 rounded-xl p-2.5">
+                    <div className="bg-[#091829] border border-cyan-400/20 rounded-xl p-2.5">
                       <div className="text-[10px] text-slate-400 uppercase">Win Rate</div>
-                      <div className="text-sm font-bold text-violet-300 mt-0.5">
+                      <div className="text-sm font-bold text-cyan-300 mt-0.5">
                         {displayedResult.analytics.winRate.toFixed(2)}%
                       </div>
                     </div>
-                    <div className="bg-[#100C22] border border-violet-400/20 rounded-xl p-2.5">
+                    <div className="bg-[#091829] border border-cyan-400/20 rounded-xl p-2.5">
                       <div className="text-[10px] text-slate-400 uppercase">Max Drawdown</div>
                       <div className="text-sm font-bold text-rose-400 mt-0.5 whitespace-nowrap">
                         -${displayedResult.analytics.maxDrawdown.toFixed(0)}{' '}
@@ -2931,7 +2934,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                         </span>
                       </div>
                     </div>
-                    <div className="bg-[#100C22] border border-violet-400/20 rounded-xl p-2.5">
+                    <div className="bg-[#091829] border border-cyan-400/20 rounded-xl p-2.5">
                       <div className="text-[10px] text-slate-400 uppercase">Profit Factor</div>
                       <div className="text-sm font-bold text-white mt-0.5">
                         {displayedResult.analytics.profitFactor.toFixed(2)}
@@ -2941,9 +2944,9 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
 
                   {/* Manual Mode Delta Comparison Strip */}
                   {manualComparisonDelta && (
-                    <div className="bg-[#150F2B] border border-violet-400/35 rounded-xl px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums">
+                    <div className="bg-[#0B2038] border border-cyan-400/35 rounded-xl px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums">
                       <div className="flex flex-wrap items-center gap-3">
-                        <span className="text-violet-200 font-semibold font-sans">
+                        <span className="text-cyan-200 font-semibold font-sans">
                           Manual Delta vs {manualComparisonDelta.prevFingerprint}:
                         </span>
                         <span
@@ -2979,7 +2982,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                         <button
                           type="button"
                           onClick={handleRestorePreviousManual}
-                          className="px-2 py-0.5 rounded bg-violet-500/25 border border-violet-400/40 text-violet-100 hover:bg-violet-500/35 text-[10px] font-semibold cursor-pointer"
+                          className="px-2 py-0.5 rounded bg-cyan-400/20 border border-cyan-400/40 text-cyan-100 hover:bg-cyan-400/30 text-[10px] font-semibold cursor-pointer"
                         >
                           Restore Previous
                         </button>
@@ -3001,7 +3004,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                   />
                 </div>
               ) : chartTab === 'candlestick' ? (
-                <div className="h-[420px] bg-[#0B0917] border border-violet-400/20 rounded-xl overflow-hidden flex flex-col">
+                <div className="h-[420px] bg-[#061322] border border-cyan-400/20 rounded-xl overflow-hidden flex flex-col">
                   <CandlestickChart
                     bars={displayedResult.bars}
                     indicators={displayedResult.indicators}
@@ -3018,7 +3021,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                   />
                 </div>
               ) : (
-                <div className="bg-[#0B0917] border border-violet-400/20 rounded-xl p-2 overflow-hidden">
+                <div className="bg-[#061322] border border-cyan-400/20 rounded-xl p-2 overflow-hidden">
                   <EquityChart
                     points={displayedResult.equityCurve}
                     initialCapital={displayedResult.config.initialCapital}
@@ -3027,8 +3030,8 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                 </div>
               )
             ) : (
-              <div className="h-80 bg-[#0A0717] border border-violet-400/20 rounded-xl flex flex-col items-center justify-center p-6 text-center space-y-3">
-                <div className="w-12 h-12 rounded-2xl bg-violet-500/15 border border-violet-400/30 flex items-center justify-center text-violet-300">
+              <div className="h-80 bg-[#061322] border border-cyan-400/20 rounded-xl flex flex-col items-center justify-center p-6 text-center space-y-3">
+                <div className="w-12 h-12 rounded-2xl bg-cyan-400/15 border border-cyan-400/30 flex items-center justify-center text-cyan-300">
                   <TrendingUp className="w-6 h-6" />
                 </div>
                 <div className="space-y-1 max-w-md">
@@ -3041,16 +3044,16 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                   <button
                     type="button"
                     onClick={() => void handleRunManualBacktest()}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold bg-white/10 hover:bg-white/15 border border-violet-400/30 text-white cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold bg-white/[0.06] hover:bg-white/[0.12] border border-cyan-400/30 text-white cursor-pointer"
                   >
-                    <Play className="w-3.5 h-3.5 fill-current text-violet-300" />
+                    <Play className="w-3.5 h-3.5 fill-current text-cyan-300" />
                     Run Manual Test
                   </button>
                   <button
                     type="button"
                     onClick={() => void handleStartTestingLoop({ resume: canResume })}
                     disabled={isRunButtonBlocked}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold bg-gradient-to-r from-violet-500 to-purple-500 text-white cursor-pointer disabled:opacity-40"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold bg-gradient-to-r from-cyan-400 to-sky-500 hover:from-cyan-300 hover:to-sky-400 text-[#051220] shadow-[0_4px_16px_rgba(20,226,216,0.28)] cursor-pointer disabled:opacity-40"
                   >
                     <Sparkles className="w-3.5 h-3.5" />
                     Start Testing Loop
@@ -3063,16 +3066,16 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
           {/* SECTION D — BACKTEST RESULTS & TESTING LOOP PASSES */}
           <section
             aria-label="Section D — Backtest Results"
-            className="card-workspace-violet rounded-2xl p-4 space-y-3"
+            className="card-midnight rounded-2xl p-4 space-y-3"
           >
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-violet-400/15 pb-3">
-              <div className="flex items-center gap-1 p-0.5 bg-[#0A0717] border border-violet-400/20 rounded-full text-[11px]">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-cyan-400/15 pb-3">
+              <div className="flex items-center gap-1 p-0.5 bg-[#061322] border border-cyan-400/20 rounded-full text-[11px]">
                 <button
                   type="button"
                   onClick={() => setResultsTab('passes')}
                   className={`px-3 py-1 rounded-full font-semibold cursor-pointer ${
                     resultsTab === 'passes'
-                      ? 'bg-violet-500 text-white'
+                      ? 'bg-cyan-400 text-[#051220]'
                       : 'text-slate-300 hover:text-white'
                   }`}
                 >
@@ -3087,7 +3090,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                   onClick={() => setResultsTab('trades')}
                   className={`px-3 py-1 rounded-full font-semibold cursor-pointer ${
                     resultsTab === 'trades'
-                      ? 'bg-violet-500 text-white'
+                      ? 'bg-cyan-400 text-[#051220]'
                       : 'text-slate-300 hover:text-white'
                   }`}
                 >
@@ -3098,7 +3101,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                   onClick={() => setResultsTab('monte_carlo')}
                   className={`px-3 py-1 rounded-full font-semibold cursor-pointer ${
                     resultsTab === 'monte_carlo'
-                      ? 'bg-violet-500 text-white'
+                      ? 'bg-cyan-400 text-[#051220]'
                       : 'text-slate-300 hover:text-white'
                   }`}
                 >
@@ -3152,7 +3155,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                           'text/csv'
                         );
                       }}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-white/10 hover:bg-white/15 text-violet-200 border border-violet-400/25 cursor-pointer"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-white/[0.08] hover:bg-white/[0.14] text-cyan-200 border border-cyan-400/25 cursor-pointer"
                     >
                       <Download className="w-3 h-3" />
                       CSV
@@ -3192,7 +3195,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                           headline: bestByCriteria.bestProfitFactor
                             ? `PF ${bestByCriteria.bestProfitFactor.profitFactor.toFixed(2)}`
                             : '--',
-                          tone: 'text-violet-300',
+                          tone: 'text-sky-300',
                         },
                         {
                           key: 'bal',
@@ -3236,7 +3239,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                             key={card.key}
                             type="button"
                             onClick={() => void handleSelectCandidateRun(r)}
-                            className="text-left bg-[#100C22] hover:bg-violet-500/15 border border-violet-400/20 rounded-xl p-2.5 space-y-1 transition-colors cursor-pointer"
+                            className="text-left bg-[#091829] hover:bg-cyan-400/10 border border-cyan-400/20 rounded-xl p-2.5 space-y-1 transition-colors cursor-pointer"
                           >
                             <div className="flex items-center justify-between gap-1 text-[10px] text-slate-400">
                               <span className="truncate">{card.label}</span>
@@ -3260,7 +3263,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                       className="w-full text-left text-[11px] font-mono tabular-nums"
                     >
                     <thead>
-                      <tr className="border-b border-violet-400/15 text-slate-400 bg-black/30">
+                      <tr className="border-b border-cyan-400/15 text-slate-400 bg-[#061322]/85">
                         <th className="py-2 px-1.5">Attempt</th>
                         <th className="py-2 px-1.5">Equity</th>
                         <th className="py-2 px-1.5 text-right">Score</th>
@@ -3287,8 +3290,8 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                         return (
                           <tr
                             key={run.id}
-                            className={`transition-colors hover:bg-violet-500/10 ${
-                              isSelected ? 'bg-violet-500/20' : ''
+                            className={`transition-colors hover:bg-cyan-400/10 ${
+                              isSelected ? 'bg-cyan-400/15' : ''
                             }`}
                           >
                             <td className="py-2 px-1.5">
@@ -3297,7 +3300,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                                 onClick={() => void handleSelectCandidateRun(run)}
                                 className="text-left cursor-pointer group"
                               >
-                                <div className="font-bold text-white group-hover:text-violet-300 whitespace-nowrap">
+                                <div className="font-bold text-white group-hover:text-cyan-300 whitespace-nowrap">
                                   #{run.passNumber} {run.isOverfitWarning ? '⚠' : ''}
                                 </div>
                                 {paramSummary && (
@@ -3352,7 +3355,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                                 <button
                                   type="button"
                                   onClick={() => void handleSelectCandidateRun(run, 'candlestick')}
-                                  className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-violet-200 text-[10px] cursor-pointer"
+                                  className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-cyan-200 text-[10px] cursor-pointer"
                                   title="Inspect candidate trades & equity"
                                 >
                                   Chart
@@ -3389,7 +3392,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                                       simulationMode: modellingToSimulationMode(draftModelling),
                                     });
                                   }}
-                                  className="px-1.5 py-0.5 rounded bg-violet-500 text-white font-semibold hover:bg-violet-400 text-[10px] inline-flex items-center gap-0.5 cursor-pointer"
+                                  className="px-1.5 py-0.5 rounded bg-cyan-400 text-[#051220] font-semibold hover:bg-cyan-300 text-[10px] inline-flex items-center gap-0.5 cursor-pointer"
                                   title="Apply to Backtest Workspace"
                                 >
                                   {appliedWorkspaceRunId === run.id ? 'Applied' : 'Use'}
@@ -3414,7 +3417,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                 <div className="overflow-x-auto max-h-80">
                   <table className="w-full text-left text-[11px] font-mono tabular-nums">
                     <thead>
-                      <tr className="border-b border-violet-400/15 text-slate-400 bg-black/30">
+                      <tr className="border-b border-cyan-400/15 text-slate-400 bg-[#061322]/85">
                         <th className="py-2 px-2.5">#</th>
                         <th className="py-2 px-2">Side</th>
                         <th className="py-2 px-2">Entry UTC</th>
@@ -3428,8 +3431,8 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                       {displayedResult.trades.map((t, i) => (
                         <tr
                           key={t.id}
-                          className={`hover:bg-violet-500/10 ${
-                            selectedTradeId === t.id ? 'bg-violet-500/20' : ''
+                          className={`hover:bg-cyan-400/10 ${
+                            selectedTradeId === t.id ? 'bg-cyan-400/15' : ''
                           }`}
                         >
                           <td className="py-1.5 px-2.5 text-slate-400">
@@ -3440,7 +3443,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                                 setFocusBarIndex(t.entryBarIndex);
                                 setChartTab('candlestick');
                               }}
-                              className="text-violet-300 hover:underline cursor-pointer"
+                              className="text-cyan-300 hover:underline cursor-pointer"
                             >
                               #{i + 1}
                             </button>
@@ -3480,7 +3483,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                 </div>
               )
             ) : displayedResult && displayedResult.trades.length >= 2 ? (
-              <div className="bg-white text-slate-900 rounded-xl p-3">
+              <div className="bg-white text-slate-900 rounded-xl p-3.5 border border-cyan-400/25 shadow-sm">
                 <MonteCarloPanel
                   trades={displayedResult.trades}
                   initialCapital={displayedResult.config.initialCapital}
@@ -3500,20 +3503,20 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
         {/* RIGHT COLUMN: SECTION C — SYMBOLS WATCHLIST */}
         <section
           aria-label="Section C — Symbols Watchlist"
-          className="card-workspace-violet rounded-2xl p-4 space-y-3 min-w-0"
+          className="card-midnight rounded-2xl p-4 space-y-3 min-w-0"
         >
-          <div className="flex items-center justify-between border-b border-violet-400/15 pb-3">
+          <div className="flex items-center justify-between border-b border-cyan-400/15 pb-3">
             <div className="flex items-center gap-1.5">
-              <Database className="w-4 h-4 text-violet-400" />
+              <Database className="w-4 h-4 text-cyan-400" />
               <h2 className="text-xs font-bold text-white uppercase tracking-wider">
                 Watchlist
               </h2>
             </div>
-            <span className="font-mono text-[11px] text-violet-300">{datasets.length} Feeds</span>
+            <span className="font-mono text-[11px] text-cyan-300">{datasets.length} Feeds</span>
           </div>
 
           {/* Search Input */}
-          <div className="flex items-center gap-2 bg-[#0A0717] border border-violet-400/20 rounded-xl px-2.5 py-1.5">
+          <div className="flex items-center gap-2 bg-[#061322] border border-cyan-400/20 rounded-xl px-2.5 py-1.5">
             <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
             <input
               type="search"
@@ -3541,7 +3544,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                 onClick={() => setWatchlistFilter(tab.id)}
                 className={`px-2.5 py-1 rounded-full font-semibold cursor-pointer border ${
                   watchlistFilter === tab.id
-                    ? 'bg-violet-500/25 border-violet-400/55 text-violet-100'
+                    ? 'bg-cyan-400/20 border-cyan-400/55 text-cyan-100'
                     : 'bg-white/[0.03] border-white/10 text-slate-400 hover:text-white'
                 }`}
               >
@@ -3581,8 +3584,8 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                         }}
                         className={`w-full text-left p-2.5 rounded-xl border transition-all cursor-pointer grid grid-cols-12 items-center gap-2 ${
                           isSelected
-                            ? 'bg-violet-500/18 border-violet-400/65 shadow-[0_0_14px_rgba(168,85,247,0.22)]'
-                            : 'bg-white/[0.02] border-white/10 hover:bg-white/[0.05] hover:border-violet-400/30'
+                            ? 'bg-cyan-400/15 border-cyan-400/60 shadow-[0_0_14px_rgba(20,226,216,0.18)]'
+                            : 'bg-white/[0.02] border-white/10 hover:bg-white/[0.05] hover:border-cyan-400/30'
                         }`}
                       >
                         <div className="col-span-5 min-w-0">

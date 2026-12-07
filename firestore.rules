@@ -136,6 +136,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'ownerId', 'strategyId', 'evaluatedCount', 'summaryPayload',
           'chunkCount', 'chunkIds', 'archiveComplete', 'archiveFingerprint',
+          'activeGenerationId', 'writeSequence',
           'createdAt', 'updatedAt'
         ])
         && isValidId(data.ownerId)
@@ -148,6 +149,80 @@ service cloud.firestore {
         && (!('chunkIds' in data) || (data.chunkIds is list && data.chunkIds.size() <= 5000 && (data.chunkIds.size() == 0 || data.chunkIds[0] is string)))
         && (!('archiveComplete' in data) || data.archiveComplete is bool)
         && (!('archiveFingerprint' in data) || (data.archiveFingerprint is string && data.archiveFingerprint.size() >= 1 && data.archiveFingerprint.size() <= 128))
+        && (!('activeGenerationId' in data) || isValidId(data.activeGenerationId))
+        && (!('writeSequence' in data) || (data.writeSequence is number && data.writeSequence >= 1))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserOptimisationGeneration(data, userId, strategyId, generationId) {
+      return data.keys().hasAll([
+          'ownerId', 'strategyId', 'generationId', 'status', 'evaluatedCount',
+          'summaryPayload', 'chunkCount', 'chunkIds', 'archiveComplete',
+          'archiveFingerprint', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'strategyId', 'generationId', 'status', 'evaluatedCount',
+          'summaryPayload', 'chunkCount', 'chunkIds', 'archiveComplete',
+          'archiveFingerprint', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && isValidId(data.strategyId)
+        && data.strategyId == strategyId
+        && isValidId(data.generationId)
+        && data.generationId == generationId
+        && data.status in ['staging', 'published', 'obsolete']
+        && data.evaluatedCount is number && data.evaluatedCount >= 0
+        && data.summaryPayload is map
+        && data.chunkCount is number && data.chunkCount >= 0 && data.chunkCount <= 5000
+        && data.chunkIds is list
+        && data.chunkIds.size() == data.chunkCount
+        && data.chunkIds.size() <= 5000
+        && (data.chunkIds.size() == 0 || data.chunkIds[0] is string)
+        && data.archiveComplete is bool
+        && data.archiveFingerprint is string && data.archiveFingerprint.size() >= 1 && data.archiveFingerprint.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserOptimisationGenerationChunk(data, userId, strategyId, generationId, chunkId) {
+      return data.keys().hasAll([
+          'ownerId', 'strategyId', 'generationId', 'chunkId', 'chunkIndex', 'chunkType', 'count', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'strategyId', 'generationId', 'chunkId', 'chunkIndex', 'chunkType', 'count',
+          'startOffset', 'endOffset', 'contentSha256',
+          'runs', 'fingerprints', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && isValidId(data.strategyId)
+        && data.strategyId == strategyId
+        && isValidId(data.generationId)
+        && data.generationId == generationId
+        && isValidId(data.chunkId)
+        && data.chunkId == chunkId
+        && data.chunkIndex is number && data.chunkIndex >= 0 && data.chunkIndex <= 5000
+        && data.chunkType in ['runs', 'fingerprints']
+        && data.count is number && data.count >= 0 && data.count <= 5000
+        && (!('startOffset' in data) || (data.startOffset is number && data.startOffset >= 0))
+        && (!('endOffset' in data) || (data.endOffset is number && data.endOffset >= 0))
+        && (!('contentSha256' in data) || (data.contentSha256 is string && data.contentSha256.size() >= 1 && data.contentSha256.size() <= 128))
+        && (
+          (data.chunkType == 'runs'
+            && !('fingerprints' in data)
+            && data.runs is list
+            && data.runs.size() == data.count
+            && data.runs.size() <= 500
+            && (data.runs.size() == 0 || data.runs[0] is map))
+          || (data.chunkType == 'fingerprints'
+            && !('runs' in data)
+            && data.fingerprints is list
+            && data.fingerprints.size() == data.count
+            && data.fingerprints.size() <= 5000
+            && (data.fingerprints.size() == 0 || data.fingerprints[0] is string))
+        )
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -497,7 +572,16 @@ service cloud.firestore {
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
           && (isOwner(userId) || isAdmin())
-          && exists(/databases/$(database)/documents/users/$(userId));
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && (
+            !('activeGenerationId' in incoming())
+            || (
+              incoming().archiveComplete == true
+              && getAfter(/databases/$(database)/documents/users/$(userId)/optimisations/$(strategyId)/generations/$(incoming().activeGenerationId)).data.status == 'published'
+              && getAfter(/databases/$(database)/documents/users/$(userId)/optimisations/$(strategyId)/generations/$(incoming().activeGenerationId)).data.ownerId == userId
+              && getAfter(/databases/$(database)/documents/users/$(userId)/optimisations/$(strategyId)/generations/$(incoming().activeGenerationId)).data.strategyId == strategyId
+            )
+          );
         allow update: if isValidId(userId)
           && isValidId(strategyId)
           && isValidUserOptimisation(incoming(), userId, strategyId)
@@ -506,18 +590,116 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (
+            !('activeGenerationId' in incoming())
+            || (
+              incoming().archiveComplete == true
+              && getAfter(/databases/$(database)/documents/users/$(userId)/optimisations/$(strategyId)/generations/$(incoming().activeGenerationId)).data.status == 'published'
+              && getAfter(/databases/$(database)/documents/users/$(userId)/optimisations/$(strategyId)/generations/$(incoming().activeGenerationId)).data.ownerId == userId
+              && getAfter(/databases/$(database)/documents/users/$(userId)/optimisations/$(strategyId)/generations/$(incoming().activeGenerationId)).data.strategyId == strategyId
+            )
+          )
+          && (
             isAdmin()
             || (
               isOwner(userId)
               && incoming().diff(existing()).affectedKeys().hasOnly([
                 'evaluatedCount', 'summaryPayload', 'chunkCount', 'chunkIds',
-                'archiveComplete', 'archiveFingerprint', 'updatedAt'
+                'archiveComplete', 'archiveFingerprint',
+                'activeGenerationId', 'writeSequence', 'updatedAt'
               ])
             )
           );
         allow delete: if isValidId(userId) && isValidId(strategyId) && (isOwner(userId) || isAdmin());
 
-        // Master Gate on /users/{userId}/optimisations/{strategyId} for lossless optimisation chunks
+        // Immutable generational manifests for two-phase atomic optimisation publishing
+        match /generations/{generationId} {
+          allow get: if isValidId(userId) && isValidId(strategyId) && isValidId(generationId) && (isOwner(userId) || isAdmin());
+          allow list: if isValidId(userId) && isValidId(strategyId) && ((isVerifiedUser() && request.auth.uid == userId && resource.data.ownerId == request.auth.uid) || isAdmin());
+          allow create: if isValidId(userId)
+            && isValidId(strategyId)
+            && isValidId(generationId)
+            && isValidUserOptimisationGeneration(incoming(), userId, strategyId, generationId)
+            && incoming().status == 'staging'
+            && incoming().archiveComplete == false
+            && incoming().createdAt == request.time
+            && incoming().updatedAt == request.time
+            && (isOwner(userId) || isAdmin())
+            && exists(/databases/$(database)/documents/users/$(userId));
+          allow update: if isValidId(userId)
+            && isValidId(strategyId)
+            && isValidId(generationId)
+            && isValidUserOptimisationGeneration(incoming(), userId, strategyId, generationId)
+            && incoming().ownerId == existing().ownerId
+            && incoming().strategyId == existing().strategyId
+            && incoming().generationId == existing().generationId
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && (isOwner(userId) || isAdmin())
+            && (
+              (existing().status == 'staging'
+                && incoming().status == 'published'
+                && incoming().archiveComplete == true
+                && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'archiveComplete', 'updatedAt']))
+              || (existing().status in ['staging', 'published']
+                && incoming().status == 'obsolete'
+                && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+            );
+          allow delete: if isValidId(userId)
+            && isValidId(strategyId)
+            && isValidId(generationId)
+            && (isOwner(userId) || isAdmin())
+            && (
+              !exists(/databases/$(database)/documents/users/$(userId)/optimisations/$(strategyId))
+              || !('activeGenerationId' in get(/databases/$(database)/documents/users/$(userId)/optimisations/$(strategyId)).data)
+              || get(/databases/$(database)/documents/users/$(userId)/optimisations/$(strategyId)).data.activeGenerationId != generationId
+            );
+
+          // Generation-isolated lossless optimisation chunks (writable only while parent generation is staging)
+          match /chunks/{chunkId} {
+            allow get: if isValidId(userId) && isValidId(strategyId) && isValidId(generationId) && isValidId(chunkId) && (isOwner(userId) || isAdmin());
+            allow list: if isValidId(userId) && isValidId(strategyId) && isValidId(generationId) && ((isVerifiedUser() && request.auth.uid == userId && resource.data.ownerId == request.auth.uid) || isAdmin());
+            allow create: if isValidId(userId)
+              && isValidId(strategyId)
+              && isValidId(generationId)
+              && isValidId(chunkId)
+              && isValidUserOptimisationGenerationChunk(incoming(), userId, strategyId, generationId, chunkId)
+              && incoming().createdAt == request.time
+              && incoming().updatedAt == request.time
+              && (isOwner(userId) || isAdmin())
+              && exists(/databases/$(database)/documents/users/$(userId)/optimisations/$(strategyId)/generations/$(generationId))
+              && get(/databases/$(database)/documents/users/$(userId)/optimisations/$(strategyId)/generations/$(generationId)).data.status == 'staging'
+              && get(/databases/$(database)/documents/users/$(userId)/optimisations/$(strategyId)/generations/$(generationId)).data.ownerId == userId;
+            allow update: if isValidId(userId)
+              && isValidId(strategyId)
+              && isValidId(generationId)
+              && isValidId(chunkId)
+              && isValidUserOptimisationGenerationChunk(incoming(), userId, strategyId, generationId, chunkId)
+              && incoming().ownerId == existing().ownerId
+              && incoming().strategyId == existing().strategyId
+              && incoming().generationId == existing().generationId
+              && incoming().chunkId == existing().chunkId
+              && incoming().createdAt == existing().createdAt
+              && incoming().updatedAt == request.time
+              && (isOwner(userId) || isAdmin())
+              && get(/databases/$(database)/documents/users/$(userId)/optimisations/$(strategyId)/generations/$(generationId)).data.status == 'staging'
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'chunkIndex', 'chunkType', 'count', 'startOffset', 'endOffset',
+                'contentSha256', 'runs', 'fingerprints', 'updatedAt'
+              ]);
+            allow delete: if isValidId(userId)
+              && isValidId(strategyId)
+              && isValidId(generationId)
+              && isValidId(chunkId)
+              && (isOwner(userId) || isAdmin())
+              && (
+                !exists(/databases/$(database)/documents/users/$(userId)/optimisations/$(strategyId))
+                || !('activeGenerationId' in get(/databases/$(database)/documents/users/$(userId)/optimisations/$(strategyId)).data)
+                || get(/databases/$(database)/documents/users/$(userId)/optimisations/$(strategyId)).data.activeGenerationId != generationId
+              );
+          }
+        }
+
+        // Legacy flat Master Gate on /users/{userId}/optimisations/{strategyId} for backward compatibility
         match /chunks/{chunkId} {
           allow get: if isValidId(userId) && isValidId(strategyId) && isValidId(chunkId) && (isOwner(userId) || isAdmin());
           allow list: if isValidId(userId) && isValidId(strategyId) && ((isVerifiedUser() && request.auth.uid == userId && resource.data.ownerId == request.auth.uid) || isAdmin());

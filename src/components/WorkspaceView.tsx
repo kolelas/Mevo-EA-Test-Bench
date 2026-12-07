@@ -272,7 +272,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
             <button
               type="button"
               onClick={onOpenOptimisation}
-              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-white bg-gradient-to-r from-violet-600 to-purple-500 hover:from-violet-500 hover:to-purple-400 rounded-full whitespace-nowrap cursor-pointer"
+              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-[#051220] bg-gradient-to-r from-teal-300 to-cyan-400 hover:from-teal-200 hover:to-cyan-300 shadow-[0_4px_14px_rgba(20,226,216,0.22)] rounded-full whitespace-nowrap cursor-pointer"
             >
               <SlidersHorizontal className="w-3 h-3" />
               <span>Open Testing Loop</span>

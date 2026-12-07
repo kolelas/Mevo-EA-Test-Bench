@@ -686,6 +686,7 @@ export interface OptimisationSearchSummary {
   archiveVerified?: boolean;
   archiveVerificationStatus?: OptimisationArchiveVerificationStatus;
   archiveVerificationError?: string;
+  archiveGenerationId?: string;
   strategyId?: string;
   strategyName?: string;
   symbol?: string;
@@ -708,6 +709,8 @@ export type OptimisationArchiveVerificationStatus =
   | 'incomplete'
   | 'corrupt';
 
+export type OptimisationGenerationStatus = 'staging' | 'published' | 'obsolete';
+
 export interface OptimisationArchiveChunkBoundary {
   chunkId: string;
   chunkIndex: number;
@@ -727,11 +730,27 @@ export interface UserOptimisationArchiveManifest {
   chunkIds?: string[];
   archiveComplete?: boolean;
   archiveFingerprint?: string;
+  activeGenerationId?: string;
+  writeSequence?: number;
+}
+
+export interface UserOptimisationGenerationManifest {
+  ownerId: string;
+  strategyId: string;
+  generationId: string;
+  status: OptimisationGenerationStatus;
+  evaluatedCount: number;
+  summaryPayload: OptimisationSearchSummary;
+  chunkCount: number;
+  chunkIds: string[];
+  archiveComplete: boolean;
+  archiveFingerprint: string;
 }
 
 export interface UserOptimisationChunkRecord {
   ownerId?: string;
   strategyId?: string;
+  generationId?: string;
   chunkId: string;
   chunkIndex: number;
   chunkType: 'runs' | 'fingerprints';

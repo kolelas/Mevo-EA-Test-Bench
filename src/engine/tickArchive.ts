@@ -799,6 +799,7 @@ export function reassembleOptimisationFromCloud(params: {
   expectedChunkIds?: string[];
   archiveFingerprint?: string;
   archiveComplete?: boolean;
+  expectedGenerationId?: string;
   strict?: boolean;
 }): ReassembleOptimisationResult {
   const {
@@ -807,6 +808,7 @@ export function reassembleOptimisationFromCloud(params: {
     expectedChunkIds = [],
     archiveFingerprint,
     archiveComplete = true,
+    expectedGenerationId,
     strict = false,
   } = params;
 
@@ -934,6 +936,19 @@ export function reassembleOptimisationFromCloud(params: {
 
         if (entry.chunkIndex !== idx || ch.chunkIndex !== entry.chunkIndex) {
           reorderedChunkIds.push(entry.chunkId);
+        }
+
+        if (
+          expectedGenerationId &&
+          typeof ch.generationId === 'string' &&
+          ch.generationId.length > 0 &&
+          ch.generationId !== expectedGenerationId
+        ) {
+          corruptedChunkIds.push(entry.chunkId);
+          issues.push(
+            `Chunk "${entry.chunkId}" belongs to mismatched generation "${ch.generationId}" (expected "${expectedGenerationId}").`
+          );
+          continue;
         }
 
         if (ch.chunkType !== entry.chunkType || ch.count !== entry.count) {
@@ -1085,6 +1100,7 @@ export function reassembleOptimisationFromCloud(params: {
         ...manifestSummary,
         runs: restoredRuns,
         ...(restoredCheckpoint ? { checkpoint: restoredCheckpoint } : {}),
+        ...(expectedGenerationId ? { archiveGenerationId: expectedGenerationId } : {}),
         archiveComplete: true,
         archiveVerified: true,
         archiveVerificationStatus: 'verified',

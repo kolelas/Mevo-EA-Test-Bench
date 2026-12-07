@@ -73,20 +73,6 @@
   box-shadow: 0 14px 30px -16px rgba(15, 23, 42, 0.45);
 }
 
-/* Mevo Quant Lab Purple/Violet Dark-Glass Workspace Surfaces */
-.card-workspace-violet {
-  background: linear-gradient(180deg, rgba(22, 17, 44, 0.94) 0%, rgba(14, 11, 30, 0.98) 100%);
-  border: 1px solid rgba(167, 139, 250, 0.18);
-  box-shadow: 0 16px 38px -20px rgba(0, 0, 0, 0.82);
-}
-
-.card-workspace-spotlight {
-  background: radial-gradient(circle at 88% 12%, rgba(168, 85, 247, 0.18) 0%, transparent 50%),
-    linear-gradient(155deg, #1b1336 0%, #120d26 65%, #0b0818 100%);
-  border: 1px solid rgba(167, 139, 250, 0.26);
-  box-shadow: 0 16px 36px -18px rgba(88, 28, 135, 0.45);
-}
-
 /* Scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
