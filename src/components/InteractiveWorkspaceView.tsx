@@ -101,6 +101,7 @@ import { D3EquityChart } from './D3EquityChart';
 import { EquityChart } from './EquityChart';
 import { MonteCarloPanel } from './MonteCarloPanel';
 import { DailyWeekdayCharts } from './workspace/DailyWeekdayCharts';
+import { PropFirmEvaluationPanel } from './workspace/PropFirmEvaluationPanel';
 import { SparklineSvg } from './workspace/SparklineSvg';
 
 export interface InteractiveWorkspaceViewProps {
@@ -135,7 +136,7 @@ export interface InteractiveWorkspaceViewProps {
 type AssistantTab = 'loop' | 'plan';
 type PlanMode = 'manual' | 'automated';
 type ChartDisplayTab = 'performance' | 'candlestick' | 'equity';
-type ResultsTab = 'passes' | 'trades' | 'monte_carlo';
+type ResultsTab = 'passes' | 'trades' | 'monte_carlo' | 'prop_evaluation';
 type SampleFilterTab = 'full' | 'in_sample' | 'out_of_sample';
 
 const CHART_RANGE_PRESETS = [
@@ -3069,7 +3070,7 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
             className="card-midnight rounded-2xl p-4 space-y-3"
           >
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-cyan-400/15 pb-3">
-              <div className="flex items-center gap-1 p-0.5 bg-[#061322] border border-cyan-400/20 rounded-full text-[11px]">
+              <div className="flex flex-wrap items-center gap-1 p-0.5 bg-[#061322] border border-cyan-400/20 rounded-2xl sm:rounded-full text-[11px]">
                 <button
                   type="button"
                   onClick={() => setResultsTab('passes')}
@@ -3106,6 +3107,17 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                   }`}
                 >
                   Monte Carlo
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setResultsTab('prop_evaluation')}
+                  className={`px-3 py-1 rounded-full font-semibold cursor-pointer ${
+                    resultsTab === 'prop_evaluation'
+                      ? 'bg-cyan-400 text-[#051220]'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  Prop Firm Evaluation
                 </button>
               </div>
 
@@ -3482,20 +3494,31 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                   No executed trades to inspect. Run a manual backtest or select a loop pass first.
                 </div>
               )
-            ) : displayedResult && displayedResult.trades.length >= 2 ? (
-              <div className="bg-white text-slate-900 rounded-xl p-3.5 border border-cyan-400/25 shadow-sm">
-                <MonteCarloPanel
-                  trades={displayedResult.trades}
-                  initialCapital={displayedResult.config.initialCapital}
-                  tradeRegimes={mcTradeRegimes}
-                  neighboringRunProfits={neighboringRunProfits}
-                  title={`Monte Carlo Robustness — ${displayedResult.config.symbol} ${selectedRun ? `(Pass #${selectedRun.passNumber})` : `(${displayedWindowLabel})`}`}
-                />
-              </div>
+            ) : resultsTab === 'monte_carlo' ? (
+              displayedResult && displayedResult.trades.length >= 2 ? (
+                <div className="bg-white text-slate-900 rounded-xl p-3.5 border border-cyan-400/25 shadow-sm">
+                  <MonteCarloPanel
+                    trades={displayedResult.trades}
+                    initialCapital={displayedResult.config.initialCapital}
+                    tradeRegimes={mcTradeRegimes}
+                    neighboringRunProfits={neighboringRunProfits}
+                    title={`Monte Carlo Robustness — ${displayedResult.config.symbol} ${selectedRun ? `(Pass #${selectedRun.passNumber})` : `(${displayedWindowLabel})`}`}
+                  />
+                </div>
+              ) : (
+                <div className="p-6 text-center text-xs text-slate-400">
+                  Execute a backtest with at least 2 closed trades to run Monte Carlo simulations.
+                </div>
+              )
             ) : (
-              <div className="p-6 text-center text-xs text-slate-400">
-                Execute a backtest with at least 2 closed trades to run Monte Carlo simulations.
-              </div>
+              <PropFirmEvaluationPanel
+                displayedResult={displayedResult}
+                displayedWindowLabel={displayedWindowLabel}
+                selectedRun={selectedRun}
+                persistenceUserKey={persistenceUserKey}
+                strategyId={strategy.id}
+                strategyName={strategy.name}
+              />
             )}
           </section>
         </div>

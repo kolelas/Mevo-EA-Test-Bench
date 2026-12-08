@@ -738,4 +738,58 @@ test('Generational Archive Persistence: scenarios 1–16 end-to-end atomicity, r
     () => loadUserOptimisations(uid1, { firestoreDb: FAKE_DB, firestoreOps: ops1 }),
     /Missing archive chunk/i
   );
+
+  // Legacy pre-generational manifest (e.g. pine-ema-rsi) upgrades cleanly to generational v3 and reports exact sub-path on error
+  const legacyOptPath = `users/${uid1}/optimisations/pine-ema-rsi`;
+  store.docs.set(legacyOptPath, {
+    ownerId: uid1,
+    strategyId: 'pine-ema-rsi',
+    evaluatedCount: 10,
+    summaryPayload: makeSummary('pine-ema-rsi', 10, 10, 0),
+    chunkCount: 1,
+    chunkIds: ['runs_p000'],
+    archiveComplete: true,
+    archiveFingerprint: 'legacy_fp_1',
+    createdAt: 1700000000000,
+    updatedAt: 1700000000000,
+  });
+  store.docs.set(`users/${uid1}/optimisations/pine-ema-rsi/chunks/runs_p000`, {
+    ownerId: uid1,
+    strategyId: 'pine-ema-rsi',
+    chunkId: 'runs_p000',
+    chunkIndex: 0,
+    chunkType: 'runs',
+    count: 10,
+    runs: makeRuns(10, 0),
+    createdAt: 1700000000000,
+    updatedAt: 1700000000000,
+  });
+
+  await assert.rejects(
+    () =>
+      saveUserOptimisation(uid1, 'pine-ema-rsi', makeSummary('pine-ema-rsi', 15, 25, 50), {
+        firestoreDb: FAKE_DB,
+        firestoreOps: ops1,
+        generationId: 'gen_pine_fail',
+        beforePhase: (phase) => {
+          if (phase === 'prepare_generation') throw new Error('Simulated phase 1 failure');
+        },
+      }),
+    (err: Error) => {
+      const parsed = JSON.parse(err.message);
+      assert.equal(parsed.operationType, 'create');
+      assert.equal(parsed.path, `users/${uid1}/optimisations/pine-ema-rsi/generations/gen_pine_fail`);
+      return true;
+    }
+  );
+
+  const pinePub = await saveUserOptimisation(uid1, 'pine-ema-rsi', makeSummary('pine-ema-rsi', 15, 25, 50), {
+    firestoreDb: FAKE_DB,
+    firestoreOps: ops1,
+    generationId: 'gen_pine_v3',
+  });
+  assert.equal(pinePub.generationId, 'gen_pine_v3');
+  assert.equal(pinePub.writeSequence, 1);
+  assert.equal(store.docs.has(`users/${uid1}/optimisations/pine-ema-rsi/chunks/runs_p000`), false);
 });
+

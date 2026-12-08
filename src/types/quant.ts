@@ -1071,3 +1071,188 @@ export interface UserDatasetChunkRecord {
   v: number[];
   l?: number[];
 }
+
+export type PropEvaluationDailyLossBasis = 'balance' | 'equity' | 'max_balance_equity';
+
+export type PropEvaluationOverallLossBasis = 'initial_balance' | 'trailing_high_water';
+
+export type PropEvaluationStatus = 'passed' | 'failed' | 'compliant_ended' | 'incomplete';
+
+export type PropEvaluationFailureCategory =
+  | 'none'
+  | 'daily_drawdown'
+  | 'overall_drawdown'
+  | 'duration_limit'
+  | 'consistency_unmet'
+  | 'min_days_unmet'
+  | 'incomplete_data'
+  | 'invalid_profile';
+
+export interface PropEvaluationProfile {
+  id: string;
+  name: string;
+  description?: string;
+  isFictional: true;
+  initialBalance: number;
+  maxCalendarDays: number | null;
+  maxTradingDays: number | null;
+  dailyLossLimitPct: number;
+  dailyLossBasis: PropEvaluationDailyLossBasis;
+  maxOverallLossPct: number;
+  overallLossBasis: PropEvaluationOverallLossBasis;
+  profitObjectivePct: number;
+  minTradingDays: number;
+  minTrades: number;
+  maxSingleDayProfitSharePct: number | null;
+  recoveryRequiredAfterWarningPct: number | null;
+  resetTimezone: string;
+  resetHourLocal: number;
+  sourceTag?: 'preset' | 'custom';
+}
+
+export type PropEvaluationEventType =
+  | 'evaluation_started'
+  | 'daily_reset'
+  | 'trade_closed'
+  | 'warning_recovery_triggered'
+  | 'profit_objective_reached'
+  | 'daily_drawdown_breach'
+  | 'overall_drawdown_breach'
+  | 'duration_limit_exceeded'
+  | 'evaluation_passed'
+  | 'evaluation_compliant_ended'
+  | 'evaluation_incomplete';
+
+export interface PropEvaluationEvent {
+  id: string;
+  timestampUtc: number;
+  timestampIso: string;
+  tradingDayKey: string;
+  type: PropEvaluationEventType;
+  severity: 'info' | 'warn' | 'pass' | 'fail';
+  message: string;
+  balance: number;
+  equity: number;
+  dailyDrawdownPct: number;
+  overallDrawdownPct: number;
+}
+
+export interface PropEvaluationTimelinePoint {
+  time: number;
+  tradingDayKey: string;
+  scaledBalance: number;
+  scaledEquity: number;
+  profitObjectiveTarget: number;
+  dailyFloorBalance: number;
+  overallFloorBalance: number;
+  dailyDrawdownPct: number;
+  overallDrawdownPct: number;
+  underwaterPct: number;
+  highWaterMark: number;
+  profitProgressPct: number;
+}
+
+export interface PropEvaluationDailySnapshot {
+  tradingDayKey: string;
+  dayNumber: number;
+  startBalance: number;
+  startEquity: number;
+  dailyFloor: number;
+  endBalance: number;
+  endEquity: number;
+  dayPnl: number;
+  tradesCount: number;
+  maxDailyDrawdownPct: number;
+  maxOverallDrawdownPct: number;
+  breached: boolean;
+}
+
+export interface PropEvaluationRunResult {
+  profileId: string;
+  profileName: string;
+  profileSnapshot: PropEvaluationProfile;
+  status: PropEvaluationStatus;
+  failureReason: string | null;
+  failureCategory: PropEvaluationFailureCategory;
+  breachTimestampUtc: number | null;
+  breachTimestampIso: string | null;
+  passedTimestampUtc: number | null;
+  passedTimestampIso: string | null;
+  startTimestampUtc: number | null;
+  endTimestampUtc: number | null;
+  compliantDurationMs: number;
+  compliantCalendarDays: number;
+  activeTradingDays: number;
+  tradesEvaluated: number;
+  finalBalance: number;
+  finalEquity: number;
+  netReturnPct: number;
+  profitObjectiveTargetAmount: number;
+  profitObjectiveProgressPct: number;
+  profitObjectiveReached: boolean;
+  maxDailyDrawdownPct: number;
+  maxOverallDrawdownPct: number;
+  consistencyMaxDaySharePct: number | null;
+  consistencyCompliant: boolean;
+  minTradingDaysMet: boolean;
+  minTradesMet: boolean;
+  recoveryRuleTriggered: boolean;
+  recoveryRuleMet: boolean;
+  ruleCompliancePct: number;
+  simulationHash: string;
+  timeline: PropEvaluationTimelinePoint[];
+  dailySnapshots: PropEvaluationDailySnapshot[];
+  events: PropEvaluationEvent[];
+  validationErrors: string[];
+}
+
+export interface PropEvaluationSummaryStats {
+  totalProfilesTested: number;
+  simulatedPasses: number;
+  simulatedFailures: number;
+  compliantEndedCount: number;
+  incompleteEvaluations: number;
+  simulatedPassRatePct: number;
+  averageDurationDays: number;
+  longestCompliantDurationDays: number;
+  averageMaxDrawdownPct: number;
+  mostCommonFailureReason: string;
+}
+
+export interface PropEvaluationBatchReport {
+  id: string;
+  engineVersion: string;
+  evaluatedAtUtc: string;
+  strategyId: string;
+  strategyName: string;
+  symbol: string;
+  timeframe: Timeframe;
+  dateFrom: string;
+  dateTo: string;
+  sourceRunId: string | null;
+  sourcePassNumber: number | null;
+  sourceConfigFingerprint: string;
+  datasetProvider: string;
+  datasetProvenanceType: DatasetProvenanceType;
+  isSyntheticData: boolean;
+  datasetFingerprint: string;
+  simulationDisclaimer: string;
+  interrupted: boolean;
+  batchHash: string;
+  summary: PropEvaluationSummaryStats;
+  results: PropEvaluationRunResult[];
+}
+
+export interface VerifiedAffiliatePartnerRecord {
+  id: string;
+  displayLabel: string;
+  verificationStatus: 'unconfigured' | 'verified';
+  disclosureText: string;
+  destinationUrl?: string;
+}
+
+export interface AffiliateLinkResolverContract {
+  readonly listVerifiedPartners: () => VerifiedAffiliatePartnerRecord[];
+  readonly resolvePartnerUrl: (partnerId: string) => string | null;
+}
+

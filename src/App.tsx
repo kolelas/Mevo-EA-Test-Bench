@@ -1735,11 +1735,11 @@ export default function App() {
     );
   }
 
-  if (!firebaseUser || !firebaseUser.emailVerified) {
+  if (!firebaseUser || !firebaseUser.emailVerified || authError) {
     return (
       <AuthGate
         authError={authError}
-        signedInEmail={firebaseUser && !firebaseUser.emailVerified ? firebaseUser.email : null}
+        signedInEmail={firebaseUser ? firebaseUser.email : null}
         onSignOut={() => void handleSignOut()}
       />
     );

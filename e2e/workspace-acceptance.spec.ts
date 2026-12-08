@@ -538,4 +538,80 @@ test.describe('Mevo Quant Lab — Interactive Testing Loop & Workspace Acceptanc
 
     assertCleanRuntime(guards);
   });
+
+  test('9. Prop Firm Evaluation Simulator evaluates completed test, supports custom fictional profiles, charts, sorting, and persistence without mutating Optimizer results', async ({
+    page,
+  }) => {
+    const guards = attachRuntimeErrorGuards(page);
+    await openOptimisationWorkspace(page);
+
+    // Run a short loop so completed strategies & trades exist
+    await configureLoopPlan(page, {
+      timeframe: 'H1',
+      algorithm: 'slow_complete',
+      durationUnit: 'sec',
+      durationValue: '15',
+      quickRange: '1M',
+    });
+    await configureTwoAxisSpace(
+      page,
+      { start: '5', step: '5', end: '10' },
+      { start: '20', step: '5', end: '25' }
+    );
+    await page.getByRole('button', { name: 'Loop', exact: true }).click();
+    await page.getByRole('button', { name: /Run Testing Loop/i }).click();
+    await expect(page.getByTestId('loop-status-badge')).toHaveText('EXHAUSTED', { timeout: 20_000 });
+    expect(await readCounterExecuted(page)).toBe(4);
+
+    // Open Prop Firm Evaluation tab
+    await page.getByRole('button', { name: 'Prop Firm Evaluation', exact: true }).click();
+    await expect(page.getByTestId('prop-firm-evaluation-panel')).toBeVisible();
+    await expect(page.getByTestId('prop-eval-kpi-grid')).toBeVisible();
+    await expect(page.getByTestId('prop-eval-charts-grid')).toBeVisible();
+    await expect(page.getByTestId('prop-eval-comparison-table')).toBeVisible();
+    await expect(page.getByTestId('prop-eval-detail-panel')).toBeVisible();
+
+    // Expect 5 default fictional profiles evaluated
+    await expect(page.locator('[data-testid="prop-eval-comparison-table"] tbody tr')).toHaveCount(5);
+
+    // Create a custom fictional profile, first verifying invalid form validation
+    await page.getByRole('button', { name: 'New Profile', exact: true }).click();
+    await expect(page.getByTestId('prop-profile-editor-form')).toBeVisible();
+    await page.locator('#pf-bal').fill('-100');
+    await page.getByRole('button', { name: 'Save Fictional Profile', exact: true }).click();
+    await expect(page.getByTestId('prop-profile-form-errors')).toBeVisible();
+
+    // Fix validation and save
+    await page.locator('#pf-name').fill('Sim Custom E2E ($75k)');
+    await page.locator('#pf-bal').fill('75000');
+    await page.locator('#pf-daily-dd').fill('5');
+    await page.locator('#pf-overall-dd').fill('10');
+    await page.getByRole('button', { name: 'Save Fictional Profile', exact: true }).click();
+    await expect(page.getByTestId('prop-profile-form-errors')).toBeHidden();
+
+    // Re-run evaluation and confirm 6 profiles appear
+    await page.getByTestId('run-prop-evaluation-btn').click();
+    await expect(page.locator('[data-testid="prop-eval-comparison-table"] tbody tr')).toHaveCount(6);
+    await expect(page.getByTestId('prop-eval-comparison-table')).toContainText('Sim Custom E2E ($75k)');
+
+    // Test search filter & detail tab toggle (Events <-> Daily Ledger)
+    await page.getByLabel('Filter evaluation profiles').fill('Sim Custom E2E');
+    await expect(page.locator('[data-testid="prop-eval-comparison-table"] tbody tr')).toHaveCount(1);
+    await page.getByLabel('Filter evaluation profiles').fill('');
+    await expect(page.locator('[data-testid="prop-eval-comparison-table"] tbody tr')).toHaveCount(6);
+
+    await page.getByRole('button', { name: /Daily Ledger \(/i }).click();
+    await expect(page.getByRole('columnheader', { name: 'Trading Day' })).toBeVisible();
+    await page.getByRole('button', { name: /Chronological Events \(/i }).click();
+    await expect(page.getByRole('columnheader', { name: 'Timestamp UTC' })).toBeVisible();
+
+    // Reload page and confirm original Optimizer pass count AND saved Prop Evaluation store persist cleanly
+    await page.reload();
+    await expect(page.getByTestId('loop-status-badge')).toHaveText('EXHAUSTED');
+    expect(await readCounterExecuted(page)).toBe(4);
+    await page.getByRole('button', { name: 'Prop Firm Evaluation', exact: true }).click();
+    await expect(page.locator('[data-testid="prop-eval-comparison-table"] tbody tr')).toHaveCount(6);
+
+    assertCleanRuntime(guards);
+  });
 });

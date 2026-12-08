@@ -1081,8 +1081,12 @@ export async function saveUserOptimisation(
       Number.isFinite(summary.totalExecuted) ? summary.totalExecuted : summary.runs?.length ?? 0
     );
 
+    const genPath = `${path}/generations/${generationId}`;
+    const genChunksPath = `${genPath}/chunks`;
     let generationManifestCreated = false;
     let publishedWriteSequence = 0;
+    let activeOp: OperationType = OperationType.GET;
+    let activePath: string = path;
 
     try {
       const existingManifestSnap = await runWithRetry(() => ops.getDoc(optRef));
@@ -1106,6 +1110,8 @@ export async function saveUserOptimisation(
       };
 
       // Phase 1: Stage isolated generation manifest WITHOUT touching active /optimisations/{strategyId}
+      activeOp = OperationType.CREATE;
+      activePath = genPath;
       await options?.beforePhase?.('prepare_generation', phaseBase);
       const stagingPayload: OptimisationSearchSummary = {
         ...manifestSummary,
@@ -1130,6 +1136,8 @@ export async function saveUserOptimisation(
       generationManifestCreated = true;
 
       // Phase 2: Commit bounded chunks into isolated generation namespace
+      activeOp = OperationType.WRITE;
+      activePath = genChunksPath;
       const CHUNKS_PER_BATCH = 20;
       const totalBatches = Math.ceil(chunks.length / CHUNKS_PER_BATCH);
       for (let i = 0; i < chunks.length; i += CHUNKS_PER_BATCH) {
@@ -1178,8 +1186,9 @@ export async function saveUserOptimisation(
       }
 
       // Phase 3: Re-read all committed generation chunks & strictly verify SHA-256 integrity BEFORE publishing
+      activeOp = OperationType.LIST;
+      activePath = genChunksPath;
       await options?.beforePhase?.('verify_generation', phaseBase);
-      const genChunksPath = `users/${uid}/optimisations/${strategyId}/generations/${generationId}/chunks`;
       const committedSnap = await runWithRetry(() =>
         ops.getDocs(ops.query(ops.collection(targetDb, genChunksPath), ops.where('ownerId', '==', uid)))
       );
@@ -1195,6 +1204,8 @@ export async function saveUserOptimisation(
       });
 
       // Phase 4: Atomically promote staging generation -> published & switch active pointer in one transaction
+      activeOp = OperationType.WRITE;
+      activePath = path;
       await options?.beforePhase?.('publish_manifest', phaseBase);
       publishedWriteSequence = await runWithRetry(() =>
         ops.runTransaction(targetDb, async (tx) => {
@@ -1334,7 +1345,7 @@ export async function saveUserOptimisation(
           })
           .catch(() => {});
       }
-      handleFirestoreError(err, OperationType.WRITE, path);
+      handleFirestoreError(err, activeOp, activePath);
     }
   });
 }
