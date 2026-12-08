@@ -62,6 +62,7 @@ import {
   saveUserOptimisation,
   saveUserProjectConfig,
   saveUserStrategy,
+  seedDefaultEvaluationProfilesIfEmpty,
   signOutUser,
   testFirestoreConnection,
 } from './firebase';
@@ -78,6 +79,9 @@ import { createE2eFixtureUser, isE2eAuthFixtureAllowed } from './utils/e2eAuthFi
 
 const AdminArchiveView = lazy(() =>
   import('./components/AdminArchiveView').then((m) => ({ default: m.AdminArchiveView }))
+);
+const AdminEvaluationView = lazy(() =>
+  import('./components/AdminEvaluationView').then((m) => ({ default: m.AdminEvaluationView }))
 );
 const DashboardView = lazy(() =>
   import('./components/DashboardView').then((m) => ({ default: m.DashboardView }))
@@ -723,9 +727,10 @@ export default function App() {
       setDatasets(PRESET_DATASETS);
       if (!didApplyInitialRouteRef.current) {
         didApplyInitialRouteRef.current = true;
-        const resolvedInit = resolveAuthorizedSection(initialSection, false);
+        const e2eAdmin = isAdminUser(e2eUser);
+        const resolvedInit = resolveAuthorizedSection(initialSection, e2eAdmin);
         setActiveSection(resolvedInit);
-        syncBrowserSectionHistory(resolvedInit, false, 'replace');
+        syncBrowserSectionHistory(resolvedInit, e2eAdmin, 'replace');
       }
       projectHydratedRef.current = true;
       setAuthReady(true);
@@ -779,6 +784,11 @@ export default function App() {
         setUserProfile(profile);
         setAuthError(null);
         const adminAccess = isAdminUser(user);
+        if (adminAccess) {
+          void seedDefaultEvaluationProfilesIfEmpty(user.uid).catch(() => {
+            // Non-blocking baseline seed when collection is empty
+          });
+        }
         if (!didApplyInitialRouteRef.current) {
           didApplyInitialRouteRef.current = true;
           const resolvedInit = resolveAuthorizedSection(initialSection, adminAccess);
@@ -1969,6 +1979,10 @@ export default function App() {
               config={config}
               savedSummary={optimisationSummary}
               persistenceUserKey={firebaseUser?.uid || 'local'}
+              userEmail={firebaseUser?.email || userProfile?.email || 'trader@mevo.local'}
+              userDisplayName={userProfile?.displayName || firebaseUser?.displayName || 'Trader'}
+              isAdmin={isAdmin}
+              isE2eFixture={IS_E2E_AUTH_FIXTURE}
               onEnsureTicksForRange={ensureArchiveTicksForRange}
               onOptimisationComplete={async (optRes) => {
                 setOptimisationSummary(optRes);
@@ -2030,6 +2044,15 @@ export default function App() {
               adminUid={firebaseUser.uid}
               archives={Object.values(archiveSummaries)}
               onRefreshArchives={refreshCloudArchives}
+            />
+          )}
+
+          {activeSection === 'admin-evaluation' && isAdmin && (
+            <AdminEvaluationView
+              adminUid={firebaseUser.uid}
+              adminEmail={firebaseUser.email || userProfile?.email || 'blacquebeat@gmail.com'}
+              adminDisplayName={userProfile?.displayName || firebaseUser?.displayName || 'Quant Admin'}
+              isE2eFixture={IS_E2E_AUTH_FIXTURE}
             />
           )}
 

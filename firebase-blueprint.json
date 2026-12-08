@@ -877,6 +877,263 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "EvaluationProfile": {
+      "title": "EvaluationProfile",
+      "description": "Administrator-managed fictional evaluation simulator rule profile metadata & active configuration (no admin internal notes stored here).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "description": { "type": "string" },
+        "category": { "type": "string" },
+        "status": { "type": "string" },
+        "version": { "type": "number" },
+        "versionId": { "type": "string" },
+        "createdAtUtc": { "type": "string" },
+        "updatedAtUtc": { "type": "string" },
+        "effectiveDateUtc": { "type": "string" },
+        "publishedAtUtc": { "type": "string" },
+        "createdByAdminId": { "type": "string" },
+        "updatedByAdminId": { "type": "string" },
+        "usageCount": { "type": "number" },
+        "isFictional": { "type": "boolean" },
+        "initialBalance": { "type": "number" },
+        "accountCurrency": { "type": "string" },
+        "startingBalance": { "type": "number" },
+        "startingEquity": { "type": "number" },
+        "scalingFactor": { "type": "number" },
+        "accountMetadata": { "type": "string" },
+        "maxCalendarDays": { "type": "number" },
+        "maxTradingDays": { "type": "number" },
+        "dailyLossLimitPct": { "type": "number" },
+        "dailyLossBasis": { "type": "string" },
+        "dailyResetBoundaryMode": { "type": "string" },
+        "maxOverallLossPct": { "type": "number" },
+        "overallLossBasis": { "type": "string" },
+        "overallBreachBasis": { "type": "string" },
+        "overallTrailingLockAtInitial": { "type": "boolean" },
+        "profitObjectivePct": { "type": "number" },
+        "stagedObjectives": { "type": "object" },
+        "completionConditionMode": { "type": "string" },
+        "minTradingDays": { "type": "number" },
+        "minTrades": { "type": "number" },
+        "maxSingleDayProfitSharePct": { "type": "number" },
+        "consistencyMethod": { "type": "string" },
+        "recoveryRequiredAfterWarningPct": { "type": "number" },
+        "warningThresholdPct": { "type": "number" },
+        "tradingDayDefinition": { "type": "string" },
+        "rulePriority": { "type": "string" },
+        "ruleToggles": { "type": "object" },
+        "ruleDescriptions": { "type": "object" },
+        "resetTimezone": { "type": "string" },
+        "resetHourLocal": { "type": "number" },
+        "sourceTag": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "name",
+        "description",
+        "category",
+        "status",
+        "version",
+        "versionId",
+        "isFictional",
+        "initialBalance",
+        "accountCurrency",
+        "dailyLossLimitPct",
+        "dailyLossBasis",
+        "maxOverallLossPct",
+        "overallLossBasis",
+        "profitObjectivePct",
+        "minTradingDays",
+        "minTrades",
+        "resetTimezone",
+        "resetHourLocal",
+        "createdByAdminId",
+        "updatedByAdminId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "EvaluationProfileVersion": {
+      "title": "EvaluationProfileVersion",
+      "description": "Immutable historical version snapshot of an admin-published evaluation profile.",
+      "type": "object",
+      "properties": {
+        "versionId": { "type": "string" },
+        "profileId": { "type": "string" },
+        "version": { "type": "number" },
+        "publicationStatus": { "type": "string" },
+        "publishedAtUtc": { "type": "string" },
+        "createdAtUtc": { "type": "string" },
+        "publishedByAdminId": { "type": "string" },
+        "changeSummary": { "type": "string" },
+        "snapshot": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "versionId",
+        "profileId",
+        "version",
+        "publicationStatus",
+        "createdAtUtc",
+        "publishedByAdminId",
+        "snapshot",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "EvaluationProfileRequest": {
+      "title": "EvaluationProfileRequest",
+      "description": "User-submitted request for an administrator to review and configure an evaluation profile.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "ownerId": { "type": "string" },
+        "requesterDisplayName": { "type": "string" },
+        "requesterEmail": { "type": "string" },
+        "requestedName": { "type": "string" },
+        "reason": { "type": "string" },
+        "websiteReference": { "type": "string" },
+        "additionalInfo": { "type": "string" },
+        "submittedAtUtc": { "type": "string" },
+        "updatedAtUtc": { "type": "string" },
+        "status": { "type": "string" },
+        "statusMessageToUser": { "type": "string" },
+        "linkedProfileId": { "type": "string" },
+        "linkedVersionId": { "type": "string" },
+        "completedAtUtc": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "requesterDisplayName",
+        "requesterEmail",
+        "requestedName",
+        "reason",
+        "websiteReference",
+        "additionalInfo",
+        "submittedAtUtc",
+        "updatedAtUtc",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "EvaluationAdminNote": {
+      "title": "EvaluationAdminNote",
+      "description": "Strictly admin-only internal notes for evaluation profiles and user profile requests.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "targetType": { "type": "string" },
+        "targetId": { "type": "string" },
+        "adminNotes": { "type": "string" },
+        "updatedAtUtc": { "type": "string" },
+        "updatedByAdminId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "targetType",
+        "targetId",
+        "adminNotes",
+        "updatedAtUtc",
+        "updatedByAdminId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "EvaluationAuditLog": {
+      "title": "EvaluationAuditLog",
+      "description": "Append-only administrator change audit log for evaluation profiles and requests.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "adminUid": { "type": "string" },
+        "action": { "type": "string" },
+        "profileId": { "type": "string" },
+        "profileName": { "type": "string" },
+        "previousVersion": { "type": "number" },
+        "newVersion": { "type": "number" },
+        "changedParameters": { "type": "array" },
+        "timestampUtc": { "type": "string" },
+        "publicationStatus": { "type": "string" },
+        "requestId": { "type": "string" },
+        "note": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "adminUid",
+        "action",
+        "profileId",
+        "changedParameters",
+        "timestampUtc",
+        "publicationStatus",
+        "createdAt"
+      ]
+    },
+    "UserEvaluationReport": {
+      "title": "UserEvaluationReport",
+      "description": "User-scoped lossless evaluation simulator report bound to an exact backtest result & profile version set.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string" },
+        "id": { "type": "string" },
+        "strategyId": { "type": "string" },
+        "sourceBacktestResultId": { "type": "string" },
+        "sourceConfigFingerprint": { "type": "string" },
+        "datasetFingerprint": { "type": "string" },
+        "evaluatedAtUtc": { "type": "string" },
+        "chunkCount": { "type": "number" },
+        "reportPayload": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "id",
+        "strategyId",
+        "sourceConfigFingerprint",
+        "datasetFingerprint",
+        "evaluatedAtUtc",
+        "reportPayload",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserEvaluationReportChunk": {
+      "title": "UserEvaluationReportChunk",
+      "description": "Optional lossless timeline chunk slice for large evaluation reports exceeding 750KB.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string" },
+        "reportId": { "type": "string" },
+        "chunkId": { "type": "string" },
+        "profileId": { "type": "string" },
+        "chunkIndex": { "type": "number" },
+        "timelineSlice": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "reportId",
+        "chunkId",
+        "profileId",
+        "chunkIndex",
+        "timelineSlice",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -920,6 +1177,14 @@
       "schema": { "$ref": "#/entities/UserDatasetChunk" },
       "description": "Private owner-only columnar tick slices (<=6000 ticks/doc); admins excluded."
     },
+    "/users/{userId}/evaluation_reports/{reportId}": {
+      "schema": { "$ref": "#/entities/UserEvaluationReport" },
+      "description": "User-scoped evaluation batch report history with complete simulation snapshots."
+    },
+    "/users/{userId}/evaluation_reports/{reportId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/UserEvaluationReportChunk" },
+      "description": "User-scoped lossless timeline chunks for oversized evaluation reports."
+    },
     "/market_archives/{symbol}": {
       "schema": { "$ref": "#/entities/MarketArchive" },
       "description": "Shared multi-year historical market tick archive metadata; readable by verified users, writable only by admin."
@@ -927,6 +1192,26 @@
     "/market_archives/{symbol}/chunks/{chunkId}": {
       "schema": { "$ref": "#/entities/MarketArchiveChunk" },
       "description": "Partitioned columnar tick slices (<=6000 ticks/doc) readable by verified users when published, writable only by admin."
+    },
+    "/evaluation_profiles/{profileId}": {
+      "schema": { "$ref": "#/entities/EvaluationProfile" },
+      "description": "Admin-managed fictional evaluation profiles; ordinary verified users can read active profiles only; admin-only writes."
+    },
+    "/evaluation_profiles/{profileId}/versions/{versionId}": {
+      "schema": { "$ref": "#/entities/EvaluationProfileVersion" },
+      "description": "Immutable evaluation profile version snapshots; admins manage lifecycle; published active snapshots readable by verified users."
+    },
+    "/evaluation_profile_requests/{requestId}": {
+      "schema": { "$ref": "#/entities/EvaluationProfileRequest" },
+      "description": "User-submitted requests for evaluation profiles; users read/create their own submitted requests; admins review & update status."
+    },
+    "/evaluation_profile_admin_notes/{noteId}": {
+      "schema": { "$ref": "#/entities/EvaluationAdminNote" },
+      "description": "Strictly admin-only internal review/configuration notes; completely inaccessible to ordinary users."
+    },
+    "/evaluation_profile_audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/EvaluationAuditLog" },
+      "description": "Admin-only immutable audit ledger for all evaluation profile and request governance mutations."
     },
     "/admin_config/{docId}": {
       "schema": { "$ref": "#/entities/AdminRoadmapState" },

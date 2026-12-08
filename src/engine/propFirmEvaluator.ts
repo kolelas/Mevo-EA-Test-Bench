@@ -26,19 +26,38 @@ export const DEFAULT_PROP_EVALUATION_PROFILES: PropEvaluationProfile[] = [
     name: 'Sim Profile A — 2-Step Standard ($100k)',
     description:
       'Fictional baseline challenge: 8% profit objective, 5% daily max(balance, equity) loss limit, 10% static initial-balance overall floor, 4 minimum trading days.',
+    category: 'two_step',
+    status: 'active',
+    version: 1,
+    versionId: 'sim_2step_standard_v1',
+    createdAtUtc: '2026-01-01T00:00:00.000Z',
+    updatedAtUtc: '2026-01-01T00:00:00.000Z',
+    effectiveDateUtc: '2026-01-01T00:00:00.000Z',
+    publishedAtUtc: '2026-01-01T00:00:00.000Z',
     isFictional: true,
     initialBalance: 100_000,
+    accountCurrency: 'USD',
+    startingBalance: 100_000,
+    startingEquity: 100_000,
+    scalingFactor: 1,
     maxCalendarDays: null,
     maxTradingDays: null,
     dailyLossLimitPct: 5,
     dailyLossBasis: 'max_balance_equity',
+    dailyResetBoundaryMode: 'calendar_day',
     maxOverallLossPct: 10,
     overallLossBasis: 'initial_balance',
+    overallBreachBasis: 'equity',
     profitObjectivePct: 8,
+    completionConditionMode: 'all_required_rules',
     minTradingDays: 4,
     minTrades: 1,
     maxSingleDayProfitSharePct: null,
+    consistencyMethod: 'positive_day_share',
     recoveryRequiredAfterWarningPct: null,
+    warningThresholdPct: null,
+    tradingDayDefinition: 'entry_or_exit_trade',
+    rulePriority: 'loss_before_profit',
     resetTimezone: 'UTC',
     resetHourLocal: 0,
     sourceTag: 'preset',
@@ -48,19 +67,38 @@ export const DEFAULT_PROP_EVALUATION_PROFILES: PropEvaluationProfile[] = [
     name: 'Sim Profile B — 1-Step Trailing HWM ($100k)',
     description:
       'Fictional 1-step trailing evaluation: 10% profit objective, 4% daily equity loss limit, 6% trailing high-water overall loss limit, 45% single-day consistency cap, NY 17:00 daily reset.',
+    category: 'one_step',
+    status: 'active',
+    version: 1,
+    versionId: 'sim_1step_trailing_v1',
+    createdAtUtc: '2026-01-01T00:00:00.000Z',
+    updatedAtUtc: '2026-01-01T00:00:00.000Z',
+    effectiveDateUtc: '2026-01-01T00:00:00.000Z',
+    publishedAtUtc: '2026-01-01T00:00:00.000Z',
     isFictional: true,
     initialBalance: 100_000,
+    accountCurrency: 'USD',
+    startingBalance: 100_000,
+    startingEquity: 100_000,
+    scalingFactor: 1,
     maxCalendarDays: 60,
     maxTradingDays: null,
     dailyLossLimitPct: 4,
     dailyLossBasis: 'equity',
+    dailyResetBoundaryMode: 'session_cutoff',
     maxOverallLossPct: 6,
     overallLossBasis: 'trailing_high_water',
+    overallBreachBasis: 'equity',
     profitObjectivePct: 10,
+    completionConditionMode: 'all_required_rules',
     minTradingDays: 5,
     minTrades: 3,
     maxSingleDayProfitSharePct: 45,
+    consistencyMethod: 'positive_day_share',
     recoveryRequiredAfterWarningPct: null,
+    warningThresholdPct: null,
+    tradingDayDefinition: 'entry_or_exit_trade',
+    rulePriority: 'loss_before_profit',
     resetTimezone: 'America/New_York',
     resetHourLocal: 17,
     sourceTag: 'preset',
@@ -70,19 +108,38 @@ export const DEFAULT_PROP_EVALUATION_PROFILES: PropEvaluationProfile[] = [
     name: 'Sim Profile C — Sprint 30-Day Strict ($50k)',
     description:
       'Fictional time-limited sprint: 10% profit objective within 30 calendar days, 3% daily balance loss limit, 6% static overall floor, 35% single-day consistency rule, 4% warning recovery guard.',
+    category: 'sprint',
+    status: 'active',
+    version: 1,
+    versionId: 'sim_tight_30d_v1',
+    createdAtUtc: '2026-01-01T00:00:00.000Z',
+    updatedAtUtc: '2026-01-01T00:00:00.000Z',
+    effectiveDateUtc: '2026-01-01T00:00:00.000Z',
+    publishedAtUtc: '2026-01-01T00:00:00.000Z',
     isFictional: true,
     initialBalance: 50_000,
+    accountCurrency: 'USD',
+    startingBalance: 50_000,
+    startingEquity: 50_000,
+    scalingFactor: 1,
     maxCalendarDays: 30,
     maxTradingDays: null,
     dailyLossLimitPct: 3,
     dailyLossBasis: 'balance',
+    dailyResetBoundaryMode: 'calendar_day',
     maxOverallLossPct: 6,
     overallLossBasis: 'initial_balance',
+    overallBreachBasis: 'equity',
     profitObjectivePct: 10,
+    completionConditionMode: 'all_required_rules',
     minTradingDays: 5,
     minTrades: 5,
     maxSingleDayProfitSharePct: 35,
+    consistencyMethod: 'positive_day_share',
     recoveryRequiredAfterWarningPct: 4,
+    warningThresholdPct: 4,
+    tradingDayDefinition: 'entry_or_exit_trade',
+    rulePriority: 'loss_before_profit',
     resetTimezone: 'UTC',
     resetHourLocal: 0,
     sourceTag: 'preset',
@@ -92,19 +149,38 @@ export const DEFAULT_PROP_EVALUATION_PROFILES: PropEvaluationProfile[] = [
     name: 'Sim Profile D — Swing Static Extended ($200k)',
     description:
       'Fictional swing-friendly rule set: 8% profit objective, 5% daily balance loss limit, 12% static overall floor, 3 minimum trading days, London midnight reset.',
+    category: 'swing',
+    status: 'active',
+    version: 1,
+    versionId: 'sim_swing_relaxed_v1',
+    createdAtUtc: '2026-01-01T00:00:00.000Z',
+    updatedAtUtc: '2026-01-01T00:00:00.000Z',
+    effectiveDateUtc: '2026-01-01T00:00:00.000Z',
+    publishedAtUtc: '2026-01-01T00:00:00.000Z',
     isFictional: true,
     initialBalance: 200_000,
+    accountCurrency: 'USD',
+    startingBalance: 200_000,
+    startingEquity: 200_000,
+    scalingFactor: 1,
     maxCalendarDays: null,
     maxTradingDays: null,
     dailyLossLimitPct: 5,
     dailyLossBasis: 'balance',
+    dailyResetBoundaryMode: 'calendar_day',
     maxOverallLossPct: 12,
     overallLossBasis: 'initial_balance',
+    overallBreachBasis: 'equity',
     profitObjectivePct: 8,
+    completionConditionMode: 'all_required_rules',
     minTradingDays: 3,
     minTrades: 1,
     maxSingleDayProfitSharePct: null,
+    consistencyMethod: 'positive_day_share',
     recoveryRequiredAfterWarningPct: null,
+    warningThresholdPct: null,
+    tradingDayDefinition: 'entry_or_exit_trade',
+    rulePriority: 'loss_before_profit',
     resetTimezone: 'Europe/London',
     resetHourLocal: 0,
     sourceTag: 'preset',
@@ -114,19 +190,38 @@ export const DEFAULT_PROP_EVALUATION_PROFILES: PropEvaluationProfile[] = [
     name: 'Sim Profile E — Consistency & Recovery Guard ($25k)',
     description:
       'Fictional consistency-focused profile: 6% profit objective, 4% daily max(balance, equity) limit, 8% trailing high-water floor, 30% single-day consistency cap, 5% drawdown recovery requirement.',
+    category: 'consistency',
+    status: 'active',
+    version: 1,
+    versionId: 'sim_micro_consistency_v1',
+    createdAtUtc: '2026-01-01T00:00:00.000Z',
+    updatedAtUtc: '2026-01-01T00:00:00.000Z',
+    effectiveDateUtc: '2026-01-01T00:00:00.000Z',
+    publishedAtUtc: '2026-01-01T00:00:00.000Z',
     isFictional: true,
     initialBalance: 25_000,
+    accountCurrency: 'USD',
+    startingBalance: 25_000,
+    startingEquity: 25_000,
+    scalingFactor: 1,
     maxCalendarDays: 45,
     maxTradingDays: null,
     dailyLossLimitPct: 4,
     dailyLossBasis: 'max_balance_equity',
+    dailyResetBoundaryMode: 'calendar_day',
     maxOverallLossPct: 8,
     overallLossBasis: 'trailing_high_water',
+    overallBreachBasis: 'equity',
     profitObjectivePct: 6,
+    completionConditionMode: 'all_required_rules',
     minTradingDays: 5,
     minTrades: 4,
     maxSingleDayProfitSharePct: 30,
+    consistencyMethod: 'positive_day_share',
     recoveryRequiredAfterWarningPct: 5,
+    warningThresholdPct: 5,
+    tradingDayDefinition: 'entry_or_exit_trade',
+    rulePriority: 'loss_before_profit',
     resetTimezone: 'UTC',
     resetHourLocal: 0,
     sourceTag: 'preset',
@@ -173,6 +268,115 @@ export function isValidIanaTimezone(timeZone: string): boolean {
   }
 }
 
+export function validateOptionalHttpUrl(rawUrl: string | undefined | null): {
+  valid: boolean;
+  sanitized: string;
+  error?: string;
+} {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return { valid: true, sanitized: '' };
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return {
+        valid: false,
+        sanitized: '',
+        error: 'Website reference URL must use https:// or http:// protocol.',
+      };
+    }
+    return { valid: true, sanitized: parsed.toString().slice(0, 500) };
+  } catch {
+    return {
+      valid: false,
+      sanitized: '',
+      error: 'Website reference URL is invalid. Provide a valid https:// URL or leave blank.',
+    };
+  }
+}
+
+export function validateProfileRequestInput(input: {
+  requestedName?: string;
+  reason?: string;
+  websiteReference?: string;
+  additionalInfo?: string;
+}): { valid: boolean; errors: string[]; sanitizedWebsite: string } {
+  const errors: string[] = [];
+  const name = (input.requestedName || '').trim();
+  const reason = (input.reason || '').trim();
+  if (name.length < 3 || name.length > 140) {
+    errors.push('Requested evaluation profile name must be between 3 and 140 characters.');
+  }
+  if (reason.length < 10 || reason.length > 1000) {
+    errors.push('Reason for requesting this profile must be between 10 and 1000 characters.');
+  }
+  const urlCheck = validateOptionalHttpUrl(input.websiteReference);
+  if (!urlCheck.valid && urlCheck.error) {
+    errors.push(urlCheck.error);
+  }
+  if ((input.additionalInfo || '').length > 2000) {
+    errors.push('Additional rule details cannot exceed 2000 characters.');
+  }
+  return { valid: errors.length === 0, errors, sanitizedWebsite: urlCheck.sanitized };
+}
+
+export function computeProfileVersionSetKey(profiles: PropEvaluationProfile[]): string {
+  return profiles
+    .map((p) => `${p.id}@v${p.version ?? 1}:${p.versionId ?? `${p.id}_v1`}`)
+    .sort()
+    .join('|');
+}
+
+export function diffProfileChangedParameters(
+  prev: PropEvaluationProfile | null | undefined,
+  next: PropEvaluationProfile
+): string[] {
+  if (!prev) return ['initial_creation'];
+  const keysToCompare: (keyof PropEvaluationProfile)[] = [
+    'name',
+    'description',
+    'category',
+    'status',
+    'effectiveDateUtc',
+    'initialBalance',
+    'accountCurrency',
+    'startingBalance',
+    'startingEquity',
+    'scalingFactor',
+    'accountMetadata',
+    'maxCalendarDays',
+    'maxTradingDays',
+    'dailyLossLimitPct',
+    'dailyLossBasis',
+    'dailyResetBoundaryMode',
+    'maxOverallLossPct',
+    'overallLossBasis',
+    'overallBreachBasis',
+    'overallTrailingLockAtInitial',
+    'profitObjectivePct',
+    'stagedObjectives',
+    'completionConditionMode',
+    'minTradingDays',
+    'minTrades',
+    'maxSingleDayProfitSharePct',
+    'consistencyMethod',
+    'recoveryRequiredAfterWarningPct',
+    'warningThresholdPct',
+    'tradingDayDefinition',
+    'rulePriority',
+    'ruleToggles',
+    'ruleDescriptions',
+    'resetTimezone',
+    'resetHourLocal',
+  ];
+  const changed: string[] = [];
+  for (const key of keysToCompare) {
+    if (JSON.stringify(prev[key] ?? null) !== JSON.stringify(next[key] ?? null)) {
+      changed.push(String(key));
+    }
+  }
+  return changed;
+}
+
 export function validatePropEvaluationProfile(
   profile: PropEvaluationProfile | null | undefined
 ): { valid: boolean; errors: string[] } {
@@ -180,14 +384,38 @@ export function validatePropEvaluationProfile(
   if (!profile || typeof profile !== 'object') {
     return { valid: false, errors: ['Evaluation profile configuration is missing.'] };
   }
-  if (!profile.id || typeof profile.id !== 'string' || !profile.id.trim()) {
-    errors.push('Profile ID is required.');
+  if (!profile.id || typeof profile.id !== 'string' || !/^[a-zA-Z0-9_-]{2,80}$/.test(profile.id.trim())) {
+    errors.push('Profile ID must contain 2–80 alphanumeric, underscore, or hyphen characters.');
   }
-  if (!profile.name || typeof profile.name !== 'string' || !profile.name.trim()) {
-    errors.push('Profile name is required.');
+  if (!profile.name || typeof profile.name !== 'string' || profile.name.trim().length < 2) {
+    errors.push('Profile name must be at least 2 characters.');
   }
   if (!Number.isFinite(profile.initialBalance) || profile.initialBalance <= 0) {
     errors.push('Initial balance must be greater than $0.');
+  }
+  if (
+    profile.startingBalance !== undefined &&
+    (!Number.isFinite(profile.startingBalance) || profile.startingBalance <= 0)
+  ) {
+    errors.push('Starting balance must be greater than $0.');
+  }
+  if (
+    profile.startingEquity !== undefined &&
+    (!Number.isFinite(profile.startingEquity) || profile.startingEquity <= 0)
+  ) {
+    errors.push('Starting equity must be greater than $0.');
+  }
+  if (
+    profile.scalingFactor !== undefined &&
+    (!Number.isFinite(profile.scalingFactor) || profile.scalingFactor <= 0 || profile.scalingFactor > 100)
+  ) {
+    errors.push('Account scaling factor must be > 0 and <= 100.');
+  }
+  if (
+    profile.accountCurrency !== undefined &&
+    !/^[A-Z]{3,5}$/.test(profile.accountCurrency.trim())
+  ) {
+    errors.push('Account currency must be a 3–5 letter uppercase code (e.g., USD, EUR).');
   }
   if (!Number.isFinite(profile.dailyLossLimitPct) || profile.dailyLossLimitPct <= 0 || profile.dailyLossLimitPct >= 100) {
     errors.push('Daily drawdown limit must be between 0% and 100%.');
@@ -204,6 +432,22 @@ export function validatePropEvaluationProfile(
   }
   if (!Number.isFinite(profile.profitObjectivePct) || profile.profitObjectivePct <= 0 || profile.profitObjectivePct > 1000) {
     errors.push('Profit objective percentage must be greater than 0% and at most 1000%.');
+  }
+  if (profile.stagedObjectives) {
+    if (
+      !Number.isFinite(profile.stagedObjectives.phase1Pct) ||
+      profile.stagedObjectives.phase1Pct <= 0
+    ) {
+      errors.push('Staged Phase 1 objective percentage must be greater than 0%.');
+    }
+    if (
+      profile.stagedObjectives.phase2Pct !== null &&
+      profile.stagedObjectives.phase2Pct !== undefined &&
+      (!Number.isFinite(profile.stagedObjectives.phase2Pct) ||
+        profile.stagedObjectives.phase2Pct <= 0)
+    ) {
+      errors.push('Staged Phase 2 objective percentage must be null or greater than 0%.');
+    }
   }
   if (!Number.isInteger(profile.minTradingDays) || profile.minTradingDays < 0) {
     errors.push('Minimum trading days must be a non-negative integer.');
@@ -248,11 +492,26 @@ export function validatePropEvaluationProfile(
       'Recovery warning threshold % must be greater than 0% and lower than the overall drawdown limit.'
     );
   }
+  if (
+    profile.warningThresholdPct !== null &&
+    profile.warningThresholdPct !== undefined &&
+    (!Number.isFinite(profile.warningThresholdPct) ||
+      profile.warningThresholdPct <= 0 ||
+      profile.warningThresholdPct >= profile.maxOverallLossPct)
+  ) {
+    errors.push('Warning threshold % must be greater than 0% and lower than the overall drawdown limit.');
+  }
   if (!['balance', 'equity', 'max_balance_equity'].includes(profile.dailyLossBasis)) {
     errors.push('Daily loss calculation basis must be balance, equity, or max_balance_equity.');
   }
   if (!['initial_balance', 'trailing_high_water'].includes(profile.overallLossBasis)) {
     errors.push('Overall loss calculation basis must be initial_balance or trailing_high_water.');
+  }
+  if (
+    profile.overallBreachBasis !== undefined &&
+    !['equity', 'balance', 'min_balance_equity'].includes(profile.overallBreachBasis)
+  ) {
+    errors.push('Overall breach comparison basis must be equity, balance, or min_balance_equity.');
   }
   if (!Number.isInteger(profile.resetHourLocal) || profile.resetHourLocal < 0 || profile.resetHourLocal > 23) {
     errors.push('Daily reset hour must be an integer from 0 to 23.');
@@ -410,6 +669,8 @@ function buildIncompleteRunResult(
   return {
     profileId: profile?.id || 'invalid_profile',
     profileName: profile?.name || 'Invalid Profile',
+    profileVersion: profile?.version ?? 1,
+    profileVersionId: profile?.versionId ?? `${profile?.id || 'invalid'}_v1`,
     profileSnapshot: profile ? { ...profile } : { ...DEFAULT_PROP_EVALUATION_PROFILES[0], id: 'invalid', name: 'Invalid Profile' },
     status: 'incomplete',
     failureReason: reason,
@@ -507,9 +768,22 @@ export function evaluateBacktestAgainstProfile(
 
   const eqCurve = result.equityCurve;
   const sourceCapital = result.config.initialCapital;
-  const scaleFactor = profile.initialBalance / sourceCapital;
-  const targetBalance = profile.initialBalance * (1 + profile.profitObjectivePct / 100);
-  const profitTargetAmount = targetBalance - profile.initialBalance;
+  const accountScaling = profile.scalingFactor ?? 1;
+  const startingBalance = profile.startingBalance ?? profile.initialBalance;
+  const startingEquity = profile.startingEquity ?? startingBalance;
+  const scaleFactor = (startingBalance / sourceCapital) * accountScaling;
+  const targetBalance = startingBalance * (1 + profile.profitObjectivePct / 100);
+  const profitTargetAmount = targetBalance - startingBalance;
+
+  const toggles = profile.ruleToggles ?? {};
+  const dailyLossEnabled = toggles.dailyLossEnabled !== false;
+  const overallLossEnabled = toggles.overallLossEnabled !== false;
+  const profitObjectiveEnabled = toggles.profitObjectiveEnabled !== false;
+  const minTradingDaysEnabled = toggles.minTradingDaysEnabled !== false;
+  const minTradesEnabled = toggles.minTradesEnabled !== false;
+  const consistencyEnabled = toggles.consistencyEnabled !== false;
+  const recoveryEnabled = toggles.recoveryEnabled !== false;
+  const durationLimitEnabled = toggles.durationLimitEnabled !== false;
 
   const sortedTrades: TradeRecord[] = [...(result.trades || [])].sort(
     (a, b) => a.exitTime - b.exitTime || a.entryTime - b.entryTime
@@ -517,8 +791,8 @@ export function evaluateBacktestAgainstProfile(
 
   const startTs = eqCurve[0].time;
   let currentDayKey = getTradingDayKey(startTs, profile.resetTimezone, profile.resetHourLocal);
-  let dayStartBalance = profile.initialBalance;
-  let dayStartEquity = profile.initialBalance;
+  let dayStartBalance = startingBalance;
+  let dayStartEquity = startingEquity;
   let dayTradesCount = 0;
   let dayRealizedPnl = 0;
   let dayMaxDailyDdPct = 0;
@@ -526,9 +800,9 @@ export function evaluateBacktestAgainstProfile(
   let dayBreached = false;
   let dayNumber = 1;
 
-  let prevBalance = profile.initialBalance;
-  let prevEquity = profile.initialBalance;
-  let highWaterMark = profile.initialBalance;
+  let prevBalance = startingBalance;
+  let prevEquity = startingEquity;
+  let highWaterMark = Math.max(startingBalance, startingEquity);
 
   let maxDailyDdPct = 0;
   let maxOverallDdPct = 0;
@@ -574,19 +848,22 @@ export function evaluateBacktestAgainstProfile(
     compliant: boolean;
   } => {
     let totalPos = 0;
+    let totalNet = 0;
     let maxPos = 0;
     for (const pnl of dailyRealizedPnlByDay.values()) {
+      totalNet += pnl;
       if (pnl > 0) {
         totalPos += pnl;
         if (pnl > maxPos) maxPos = pnl;
       }
     }
+    const denom = profile.consistencyMethod === 'net_profit_share' ? totalNet : totalPos;
     const maxDaySharePct =
-      totalPos > 0 ? Number(((maxPos / totalPos) * 100).toFixed(2)) : null;
-    if (profile.maxSingleDayProfitSharePct === null) {
+      denom > 0 ? Number(((maxPos / denom) * 100).toFixed(2)) : null;
+    if (!consistencyEnabled || profile.maxSingleDayProfitSharePct === null) {
       return { maxDaySharePct, compliant: true };
     }
-    if (totalPos <= 0 || maxDaySharePct === null) {
+    if (denom <= 0 || maxDaySharePct === null) {
       return { maxDaySharePct: null, compliant: false };
     }
     return {
@@ -662,8 +939,12 @@ export function evaluateBacktestAgainstProfile(
         profile.resetTimezone,
         profile.resetHourLocal
       );
-      activeTradingDayKeys.add(entryKey);
-      activeTradingDayKeys.add(exitKey);
+      if (profile.tradingDayDefinition === 'closed_trade_day') {
+        activeTradingDayKeys.add(exitKey);
+      } else {
+        activeTradingDayKeys.add(entryKey);
+        activeTradingDayKeys.add(exitKey);
+      }
 
       const scaledPnl = tr.netPnl * scaleFactor;
       dailyRealizedPnlByDay.set(exitKey, (dailyRealizedPnlByDay.get(exitKey) ?? 0) + scaledPnl);
@@ -674,11 +955,11 @@ export function evaluateBacktestAgainstProfile(
       tradeCursor += 1;
     }
 
-    const scaledBalance = profile.initialBalance + (pt.balance - sourceCapital) * scaleFactor;
-    const scaledEquity = profile.initialBalance + (pt.equity - sourceCapital) * scaleFactor;
+    const scaledBalance = startingBalance + (pt.balance - sourceCapital) * scaleFactor;
+    const scaledEquity = startingEquity + (pt.equity - sourceCapital) * scaleFactor;
 
     // 1. Check Calendar Duration Limit
-    if (profile.maxCalendarDays !== null) {
+    if (durationLimitEnabled && profile.maxCalendarDays !== null) {
       const elapsedCalDays = (ts - startTs) / 86_400_000;
       if (elapsedCalDays > profile.maxCalendarDays + 1e-9) {
         status = 'failed';
@@ -706,7 +987,7 @@ export function evaluateBacktestAgainstProfile(
     }
 
     // 2. Check Max Trading Days Limit
-    if (profile.maxTradingDays !== null && activeTradingDayKeys.size > profile.maxTradingDays) {
+    if (durationLimitEnabled && profile.maxTradingDays !== null && activeTradingDayKeys.size > profile.maxTradingDays) {
       status = 'failed';
       durationExceededFlag = true;
       failureCategory = 'duration_limit';
@@ -750,10 +1031,20 @@ export function evaluateBacktestAgainstProfile(
     const overallRef =
       profile.overallLossBasis === 'trailing_high_water'
         ? highWaterMark
-        : profile.initialBalance;
-    const overallFloor = overallRef * (1 - profile.maxOverallLossPct / 100);
+        : startingBalance;
+    const rawOverallFloor = overallRef * (1 - profile.maxOverallLossPct / 100);
+    const overallFloor =
+      profile.overallLossBasis === 'trailing_high_water' && profile.overallTrailingLockAtInitial
+        ? Math.min(rawOverallFloor, startingBalance)
+        : rawOverallFloor;
+    const breachMetric =
+      profile.overallBreachBasis === 'balance'
+        ? scaledBalance
+        : profile.overallBreachBasis === 'min_balance_equity'
+          ? Math.min(scaledBalance, scaledEquity)
+          : scaledEquity;
     const overallDdPct =
-      overallRef > 0 ? Math.max(0, ((overallRef - scaledEquity) / overallRef) * 100) : 0;
+      overallRef > 0 ? Math.max(0, ((overallRef - breachMetric) / overallRef) * 100) : 0;
     const underwaterPct =
       highWaterMark > 0 ? Math.max(0, ((highWaterMark - scaledEquity) / highWaterMark) * 100) : 0;
     if (overallDdPct > maxOverallDdPct) maxOverallDdPct = overallDdPct;
@@ -761,7 +1052,7 @@ export function evaluateBacktestAgainstProfile(
 
     const profitProgressPct =
       profitTargetAmount > 0
-        ? ((scaledBalance - profile.initialBalance) / profitTargetAmount) * 100
+        ? ((scaledBalance - startingBalance) / profitTargetAmount) * 100
         : 0;
 
     timeline.push({
@@ -780,10 +1071,14 @@ export function evaluateBacktestAgainstProfile(
     });
 
     // Optional recovery warning trigger
+    const effectiveWarningPct =
+      profile.warningThresholdPct ?? profile.recoveryRequiredAfterWarningPct;
     if (
+      recoveryEnabled &&
       profile.recoveryRequiredAfterWarningPct !== null &&
+      effectiveWarningPct !== null &&
       !recoveryTriggered &&
-      overallDdPct >= profile.recoveryRequiredAfterWarningPct - 1e-6
+      overallDdPct >= effectiveWarningPct - 1e-6
     ) {
       recoveryTriggered = true;
       events.push({
@@ -793,7 +1088,7 @@ export function evaluateBacktestAgainstProfile(
         tradingDayKey: currentDayKey,
         type: 'warning_recovery_triggered',
         severity: 'warn',
-        message: `Drawdown reached ${overallDdPct.toFixed(2)}% (warning threshold ${profile.recoveryRequiredAfterWarningPct}%): account balance must recover to >= $${profile.initialBalance.toLocaleString()} before passing.`,
+        message: `Drawdown reached ${overallDdPct.toFixed(2)}% (warning threshold ${effectiveWarningPct}%): account balance must recover to >= $${startingBalance.toLocaleString()} before passing.`,
         balance: scaledBalance,
         equity: scaledEquity,
         dailyDrawdownPct: dailyDdPct,
@@ -802,7 +1097,7 @@ export function evaluateBacktestAgainstProfile(
     }
 
     // 5. Evaluate Daily Breach BEFORE Pass
-    if (dailyDdPct >= profile.dailyLossLimitPct - 1e-6) {
+    if (dailyLossEnabled && dailyDdPct >= profile.dailyLossLimitPct - 1e-6) {
       status = 'failed';
       dayBreached = true;
       dailyBreachedFlag = true;
@@ -828,12 +1123,12 @@ export function evaluateBacktestAgainstProfile(
     }
 
     // 6. Evaluate Overall Breach BEFORE Pass
-    if (overallDdPct >= profile.maxOverallLossPct - 1e-6) {
+    if (overallLossEnabled && breachMetric <= overallFloor + 1e-6) {
       status = 'failed';
       dayBreached = true;
       overallBreachedFlag = true;
       failureCategory = 'overall_drawdown';
-      failureReason = `Overall drawdown limit (${profile.maxOverallLossPct}% on ${profile.overallLossBasis === 'trailing_high_water' ? 'trailing HWM' : 'initial balance'}) breached on ${currentDayKey}: reached ${overallDdPct.toFixed(2)}% (equity $${scaledEquity.toFixed(2)} vs floor $${overallFloor.toFixed(2)}).`;
+      failureReason = `Overall drawdown limit (${profile.maxOverallLossPct}% on ${profile.overallLossBasis === 'trailing_high_water' ? 'trailing HWM' : 'initial balance'}) breached on ${currentDayKey}: reached ${overallDdPct.toFixed(2)}% (${profile.overallBreachBasis || 'equity'} $${breachMetric.toFixed(2)} vs floor $${overallFloor.toFixed(2)}).`;
       breachTimestampUtc = ts;
       finalScaledBalance = scaledBalance;
       finalScaledEquity = scaledEquity;
@@ -860,8 +1155,8 @@ export function evaluateBacktestAgainstProfile(
     prevEquity = scaledEquity;
 
     // 7. Check Profit Objective Milestone & Full Pass Eligibility
-    const targetHitNow = scaledBalance >= targetBalance - 1e-6;
-    if (targetHitNow && profitObjectiveReachedAtFirstTs === null) {
+    const targetHitNow = !profitObjectiveEnabled || scaledBalance >= targetBalance - 1e-6;
+    if (profitObjectiveEnabled && targetHitNow && profitObjectiveReachedAtFirstTs === null) {
       profitObjectiveReachedAtFirstTs = ts;
       events.push({
         id: `ev_target_${i}`,
@@ -880,11 +1175,15 @@ export function evaluateBacktestAgainstProfile(
 
     if (targetHitNow) {
       const consistency = computeConsistencyState();
-      const minDaysMet = activeTradingDayKeys.size >= profile.minTradingDays;
-      const minTradesMet = tradeCursor >= profile.minTrades;
-      const recoveryOk = !recoveryTriggered || scaledBalance >= profile.initialBalance - 1e-6;
+      const minDaysMet = !minTradingDaysEnabled || activeTradingDayKeys.size >= profile.minTradingDays;
+      const minTradesMet = !minTradesEnabled || tradeCursor >= profile.minTrades;
+      const recoveryOk = !recoveryEnabled || !recoveryTriggered || scaledBalance >= startingBalance - 1e-6;
+      const allRulesRequired = profile.completionConditionMode !== 'profit_and_min_days_only';
+      const canPassNow = allRulesRequired
+        ? minDaysMet && minTradesMet && consistency.compliant && recoveryOk
+        : minDaysMet;
 
-      if (minDaysMet && minTradesMet && consistency.compliant && recoveryOk) {
+      if (canPassNow) {
         status = 'passed';
         passedTimestampUtc = ts;
         events.push({
@@ -1016,6 +1315,8 @@ export function evaluateBacktestAgainstProfile(
   return {
     profileId: profile.id,
     profileName: profile.name,
+    profileVersion: profile.version ?? 1,
+    profileVersionId: profile.versionId ?? `${profile.id}_v${profile.version ?? 1}`,
     profileSnapshot: { ...profile },
     status,
     failureReason,
@@ -1230,6 +1531,8 @@ export function sortAndFilterPropEvaluationResults(
 }
 
 export interface PropEvaluationBatchMetadata {
+  ownerId?: string;
+  sourceBacktestResultId?: string | null;
   sourceRunId?: string | null;
   sourcePassNumber?: number | null;
   evaluatedAtUtc?: string;
@@ -1246,7 +1549,7 @@ export function buildPropEvaluationBatchReport(
   const results = profiles.map((p) =>
     evaluateBacktestAgainstProfile(result, p, metadata?.completenessOptions)
   );
-  return assembleBatchReport(result, results, false, metadata);
+  return assembleBatchReport(result, results, false, profiles, metadata);
 }
 
 export async function evaluateBacktestAgainstProfilesAsync(
@@ -1271,25 +1574,51 @@ export async function evaluateBacktestAgainstProfilesAsync(
     }
   }
 
-  return assembleBatchReport(result, results, interrupted, metadata);
+  return assembleBatchReport(result, results, interrupted, profiles, metadata);
+}
+
+export function matchesEvaluationResultIdentity(
+  report: PropEvaluationBatchReport | null | undefined,
+  result: BacktestResult | null | undefined,
+  strategyId: string,
+  ownerId?: string
+): boolean {
+  if (!report || !result) return false;
+  if (report.strategyId !== strategyId) return false;
+  if (ownerId && report.ownerId && report.ownerId !== ownerId) return false;
+
+  const resultFp = computeConfigFingerprint(result.config, result.config.strategyId);
+  const datasetFp = result.dataQuality?.summary?.fingerprint || 'no_dataset_fp';
+
+  if (report.sourceBacktestResultId && result.id) {
+    if (report.sourceBacktestResultId !== result.id) return false;
+  }
+  if (report.sourceConfigFingerprint !== resultFp) return false;
+  if (report.datasetFingerprint !== datasetFp) return false;
+  return true;
 }
 
 function assembleBatchReport(
   result: BacktestResult | null | undefined,
   results: PropEvaluationRunResult[],
   interrupted: boolean,
+  profiles: PropEvaluationProfile[],
   metadata?: Omit<PropEvaluationBatchMetadata, 'signal' | 'onProgress'>
 ): PropEvaluationBatchReport {
   const summary = computePropEvaluationSummary(results);
   const cfg = result?.config;
   const sourceFp = cfg ? computeConfigFingerprint(cfg, cfg.strategyId) : 'no_config';
   const datasetFp = result?.dataQuality?.summary?.fingerprint || 'no_dataset_fp';
+  const sourceBtId = metadata?.sourceBacktestResultId ?? result?.id ?? null;
+  const profileVersionSetKey = computeProfileVersionSetKey(profiles);
 
   const batchHash = fnv1aHash(
     JSON.stringify({
       engine: PROP_EVALUATION_ENGINE_VERSION,
+      sourceBtId,
       sourceFp,
       datasetFp,
+      profileVersionSetKey,
       interrupted,
       hashes: results.map((r) => r.simulationHash),
     }),
@@ -1298,6 +1627,7 @@ function assembleBatchReport(
 
   return {
     id: `PEVAL-${batchHash.toUpperCase()}`,
+    ownerId: metadata?.ownerId,
     engineVersion: PROP_EVALUATION_ENGINE_VERSION,
     evaluatedAtUtc: metadata?.evaluatedAtUtc || new Date().toISOString(),
     strategyId: cfg?.strategyId || 'unknown',
@@ -1306,9 +1636,11 @@ function assembleBatchReport(
     timeframe: cfg?.timeframe || 'H1',
     dateFrom: cfg?.dateFrom || '',
     dateTo: cfg?.dateTo || '',
+    sourceBacktestResultId: sourceBtId,
     sourceRunId: metadata?.sourceRunId ?? null,
     sourcePassNumber: metadata?.sourcePassNumber ?? null,
     sourceConfigFingerprint: sourceFp,
+    profileVersionSetKey,
     datasetProvider: result?.dataQuality?.provider || cfg?.provider || 'Unknown Provider',
     datasetProvenanceType: result?.provenanceType || 'synthetic',
     isSyntheticData: Boolean(result?.isSyntheticData ?? true),

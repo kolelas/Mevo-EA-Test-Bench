@@ -109,7 +109,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
         {/* Center: Horizontal Navigation */}
         <nav
           aria-label="Primary sections"
-          className="hidden xl:flex items-center gap-1 2xl:gap-1.5 min-w-0"
+          className="hidden xl:flex items-center gap-1 2xl:gap-1.5 min-w-0 flex-1 justify-center overflow-x-auto [scrollbar-width:none]"
         >
           {visibleNavItems.map((item) => {
             const active = activeSection === item.id;
@@ -118,7 +118,9 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
                 key={item.id}
                 type="button"
                 onClick={() => onSelectSection(item.id)}
-                className={`px-2.5 2xl:px-3 py-1.5 rounded-full text-xs font-medium whitespace-nowrap transition-all cursor-pointer border ${
+                className={`${
+                  isAdmin ? 'px-2 2xl:px-3 text-[11px] 2xl:text-xs' : 'px-2.5 2xl:px-3 text-xs'
+                } py-1.5 rounded-full font-medium whitespace-nowrap transition-all cursor-pointer border shrink-0 ${
                   active
                     ? isLightHeader
                       ? 'bg-sky-50 border-sky-400 text-sky-700 shadow-xs'
@@ -141,7 +143,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
         {/* Right: Active EA Context + User Identity + Primary CTA */}
         <div className="flex items-center gap-2 shrink-0">
           <div
-            className={`hidden lg:flex items-center gap-2 text-xs px-2.5 py-1.5 rounded-full border max-w-[190px] ${
+            className={`${isAdmin ? 'hidden 2xl:flex' : 'hidden lg:flex'} items-center gap-2 text-xs px-2.5 py-1.5 rounded-full border max-w-[190px] ${
               isLightHeader
                 ? 'bg-slate-50 border-slate-200 text-slate-600'
                 : 'bg-[#081525]/80 border-white/10 text-slate-300'

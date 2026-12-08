@@ -14,12 +14,14 @@ export const ALL_NAV_SECTIONS: NavSectionItem[] = [
   { id: 'optimisation', label: 'Optimisation' },
   { id: 'analytics', label: 'Analytics' },
   { id: 'admin-archive', label: 'Archive Vault', adminOnly: true },
+  { id: 'admin-evaluation', label: 'Eval Profiles', adminOnly: true },
   { id: 'supervisor', label: 'Supervisor', adminOnly: true },
   { id: 'roadmap', label: 'Roadmap', adminOnly: true },
 ];
 
 export const ADMIN_ONLY_SECTIONS: ReadonlySet<AppSection> = new Set([
   'admin-archive',
+  'admin-evaluation',
   'supervisor',
   'roadmap',
 ]);

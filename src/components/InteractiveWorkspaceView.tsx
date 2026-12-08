@@ -111,6 +111,10 @@ export interface InteractiveWorkspaceViewProps {
   config: BacktestConfig;
   savedSummary?: OptimisationSearchSummary | null;
   persistenceUserKey?: string;
+  userEmail?: string;
+  userDisplayName?: string;
+  isAdmin?: boolean;
+  isE2eFixture?: boolean;
   autoRunTrigger?: number;
   onEnsureTicksForRange?: (
     symbol: string,
@@ -177,6 +181,10 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
   config,
   savedSummary = null,
   persistenceUserKey = 'local',
+  userEmail = 'trader@mevo.local',
+  userDisplayName = 'Trader',
+  isAdmin = false,
+  isE2eFixture = false,
   autoRunTrigger = 0,
   onEnsureTicksForRange,
   onOptimisationComplete,
@@ -3516,6 +3524,10 @@ export const InteractiveWorkspaceView: React.FC<InteractiveWorkspaceViewProps> =
                 displayedWindowLabel={displayedWindowLabel}
                 selectedRun={selectedRun}
                 persistenceUserKey={persistenceUserKey}
+                userEmail={userEmail}
+                userDisplayName={userDisplayName}
+                isAdmin={isAdmin}
+                isE2eFixture={isE2eFixture}
                 strategyId={strategy.id}
                 strategyName={strategy.name}
               />

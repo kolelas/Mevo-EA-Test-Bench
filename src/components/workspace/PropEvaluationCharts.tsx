@@ -224,8 +224,8 @@ export const PropEvaluationCharts: React.FC<PropEvaluationChartsProps> = ({
 
   if (!selectedResult) {
     return (
-      <div className="bg-[#091829] border border-cyan-400/20 rounded-xl p-6 text-center text-xs text-slate-400">
-        Select or run an evaluation profile to render Equity Thresholds, Drawdown Progression, Profit Objective Timeline, and Multi-Profile Comparison charts.
+      <div className="card-purple-glass rounded-xl p-6 text-center text-xs text-purple-200/80">
+        Select or run an active evaluation profile to render Equity Thresholds, Drawdown Progression, Profit Objective Timeline, and Multi-Profile Comparison charts.
       </div>
     );
   }
@@ -233,14 +233,14 @@ export const PropEvaluationCharts: React.FC<PropEvaluationChartsProps> = ({
   return (
     <div data-testid="prop-eval-charts-grid" className="grid grid-cols-1 xl:grid-cols-2 gap-3.5">
       {/* Chart 1: Simulated Equity & Rules Thresholds */}
-      <div className="bg-[#091829] border border-cyan-400/20 rounded-xl p-3.5 space-y-2">
+      <div className="card-purple-glass rounded-xl p-3.5 space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
           <span className="font-semibold text-white">
             Simulated Equity &amp; Thresholds · {selectedResult.profileName}
           </span>
-          <div className="flex flex-wrap items-center gap-2.5 text-[10px] text-slate-400">
+          <div className="flex flex-wrap items-center gap-2.5 text-[10px] text-purple-200/80">
             <span className="inline-flex items-center gap-1">
-              <span className="w-2.5 h-0.5 bg-cyan-400 inline-block" /> Equity
+              <span className="w-2.5 h-0.5 bg-purple-400 inline-block" /> Equity
             </span>
             <span className="inline-flex items-center gap-1">
               <span className="w-2.5 h-0.5 bg-emerald-400 inline-block" /> Target (+
@@ -270,14 +270,14 @@ export const PropEvaluationCharts: React.FC<PropEvaluationChartsProps> = ({
                     x2={equityGeometry.w - equityGeometry.padR}
                     y1={y}
                     y2={y}
-                    stroke="rgba(148,163,184,0.14)"
+                    stroke="rgba(192,132,252,0.16)"
                     strokeWidth={1}
                   />
                   <text
                     x={equityGeometry.padL - 6}
                     y={y + 3}
                     textAnchor="end"
-                    fill="#94A3B8"
+                    fill="#D8B4FE"
                     fontSize="9"
                     fontFamily="JetBrains Mono, monospace"
                   >
@@ -298,7 +298,7 @@ export const PropEvaluationCharts: React.FC<PropEvaluationChartsProps> = ({
             <path
               d={equityGeometry.dailyFloorPath}
               fill="none"
-              stroke="rgba(251,191,36,0.55)"
+              stroke="rgba(251,191,36,0.65)"
               strokeDasharray="2,3"
               strokeWidth={1}
             />
@@ -312,14 +312,14 @@ export const PropEvaluationCharts: React.FC<PropEvaluationChartsProps> = ({
             <path
               d={equityGeometry.balancePath}
               fill="none"
-              stroke="rgba(52,211,153,0.65)"
+              stroke="rgba(52,211,153,0.68)"
               strokeWidth={1.4}
             />
             <path
               d={equityGeometry.equityPath}
               fill="none"
-              stroke="#14E2D8"
-              strokeWidth={2}
+              stroke="#C084FC"
+              strokeWidth={2.2}
             />
             {(selectedResult.status === 'failed' || selectedResult.status === 'passed') && (
               <circle
@@ -327,14 +327,14 @@ export const PropEvaluationCharts: React.FC<PropEvaluationChartsProps> = ({
                 cy={equityGeometry.lastEqY}
                 r={4.5}
                 fill={selectedResult.status === 'passed' ? '#10B981' : '#F43F5E'}
-                stroke="#061322"
+                stroke="#130929"
                 strokeWidth={1.5}
               />
             )}
             <text
               x={equityGeometry.padL}
               y={equityGeometry.h - 6}
-              fill="#64748B"
+              fill="#A78BFA"
               fontSize="9"
               fontFamily="JetBrains Mono, monospace"
             >
@@ -344,7 +344,7 @@ export const PropEvaluationCharts: React.FC<PropEvaluationChartsProps> = ({
               x={equityGeometry.w - equityGeometry.padR}
               y={equityGeometry.h - 6}
               textAnchor="end"
-              fill="#64748B"
+              fill="#A78BFA"
               fontSize="9"
               fontFamily="JetBrains Mono, monospace"
             >
@@ -352,19 +352,19 @@ export const PropEvaluationCharts: React.FC<PropEvaluationChartsProps> = ({
             </text>
           </svg>
         ) : (
-          <div className="h-44 flex items-center justify-center text-xs text-slate-500">
+          <div className="h-44 flex items-center justify-center text-xs text-purple-200/70">
             Insufficient timeline data for this profile ({selectedResult.status}).
           </div>
         )}
       </div>
 
       {/* Chart 2: Daily & Overall Drawdown + Underwater Curve */}
-      <div className="bg-[#091829] border border-cyan-400/20 rounded-xl p-3.5 space-y-2">
+      <div className="card-purple-glass rounded-xl p-3.5 space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
           <span className="font-semibold text-white">
             Daily &amp; Overall Drawdown Progression (Underwater)
           </span>
-          <div className="flex flex-wrap items-center gap-2.5 text-[10px] text-slate-400">
+          <div className="flex flex-wrap items-center gap-2.5 text-[10px] text-purple-200/80">
             <span className="inline-flex items-center gap-1">
               <span className="w-2.5 h-0.5 bg-amber-400 inline-block" /> Daily DD %
             </span>
@@ -372,7 +372,7 @@ export const PropEvaluationCharts: React.FC<PropEvaluationChartsProps> = ({
               <span className="w-2.5 h-0.5 bg-rose-400 inline-block" /> Overall DD %
             </span>
             <span className="inline-flex items-center gap-1">
-              <span className="w-2.5 h-2 bg-rose-500/25 inline-block" /> Underwater
+              <span className="w-2.5 h-2 bg-purple-400/35 inline-block" /> Underwater
             </span>
           </div>
         </div>
@@ -392,14 +392,14 @@ export const PropEvaluationCharts: React.FC<PropEvaluationChartsProps> = ({
                     x2={drawdownGeometry.w - drawdownGeometry.padR}
                     y1={y}
                     y2={y}
-                    stroke="rgba(148,163,184,0.14)"
+                    stroke="rgba(192,132,252,0.16)"
                     strokeWidth={1}
                   />
                   <text
                     x={drawdownGeometry.padL - 6}
                     y={y + 3}
                     textAnchor="end"
-                    fill="#94A3B8"
+                    fill="#D8B4FE"
                     fontSize="9"
                     fontFamily="JetBrains Mono, monospace"
                   >
@@ -408,7 +408,7 @@ export const PropEvaluationCharts: React.FC<PropEvaluationChartsProps> = ({
                 </g>
               );
             })}
-            <path d={drawdownGeometry.underwaterArea} fill="rgba(244,63,94,0.16)" />
+            <path d={drawdownGeometry.underwaterArea} fill="rgba(168,85,247,0.22)" />
             <line
               x1={drawdownGeometry.padL}
               x2={drawdownGeometry.w - drawdownGeometry.padR}
@@ -442,7 +442,7 @@ export const PropEvaluationCharts: React.FC<PropEvaluationChartsProps> = ({
             <text
               x={drawdownGeometry.padL}
               y={drawdownGeometry.h - 6}
-              fill="#64748B"
+              fill="#A78BFA"
               fontSize="9"
               fontFamily="JetBrains Mono, monospace"
             >
@@ -452,7 +452,7 @@ export const PropEvaluationCharts: React.FC<PropEvaluationChartsProps> = ({
               x={drawdownGeometry.w - drawdownGeometry.padR}
               y={drawdownGeometry.h - 6}
               textAnchor="end"
-              fill="#64748B"
+              fill="#A78BFA"
               fontSize="9"
               fontFamily="JetBrains Mono, monospace"
             >
@@ -460,19 +460,19 @@ export const PropEvaluationCharts: React.FC<PropEvaluationChartsProps> = ({
             </text>
           </svg>
         ) : (
-          <div className="h-44 flex items-center justify-center text-xs text-slate-500">
+          <div className="h-44 flex items-center justify-center text-xs text-purple-200/70">
             Insufficient drawdown points for this profile.
           </div>
         )}
       </div>
 
       {/* Chart 3: Profit Objective Progress & Evaluation Timeline */}
-      <div className="bg-[#091829] border border-cyan-400/20 rounded-xl p-3.5 space-y-2">
+      <div className="card-purple-glass rounded-xl p-3.5 space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
           <span className="font-semibold text-white">
             Profit Objective Progress Timeline
           </span>
-          <span className="font-mono text-[10px] text-cyan-300">
+          <span className="font-mono text-[10px] text-purple-300">
             {selectedResult.profitObjectiveProgressPct.toFixed(1)}% of +
             {selectedResult.profileSnapshot.profitObjectivePct}% target
           </span>
@@ -489,14 +489,14 @@ export const PropEvaluationCharts: React.FC<PropEvaluationChartsProps> = ({
               x2={progressGeometry.w - progressGeometry.padR}
               y1={progressGeometry.zeroY}
               y2={progressGeometry.zeroY}
-              stroke="rgba(148,163,184,0.25)"
+              stroke="rgba(192,132,252,0.28)"
               strokeWidth={1}
             />
             <text
               x={progressGeometry.padL - 6}
               y={progressGeometry.zeroY + 3}
               textAnchor="end"
-              fill="#94A3B8"
+              fill="#D8B4FE"
               fontSize="9"
               fontFamily="JetBrains Mono, monospace"
             >
@@ -524,13 +524,13 @@ export const PropEvaluationCharts: React.FC<PropEvaluationChartsProps> = ({
             <path
               d={progressGeometry.path}
               fill="none"
-              stroke="#38BDF8"
-              strokeWidth={2}
+              stroke="#A855F7"
+              strokeWidth={2.2}
             />
             <text
               x={progressGeometry.padL}
               y={progressGeometry.h - 6}
-              fill="#64748B"
+              fill="#A78BFA"
               fontSize="9"
               fontFamily="JetBrains Mono, monospace"
             >
@@ -540,7 +540,7 @@ export const PropEvaluationCharts: React.FC<PropEvaluationChartsProps> = ({
               x={progressGeometry.w - progressGeometry.padR}
               y={progressGeometry.h - 6}
               textAnchor="end"
-              fill="#64748B"
+              fill="#A78BFA"
               fontSize="9"
               fontFamily="JetBrains Mono, monospace"
             >
@@ -548,26 +548,26 @@ export const PropEvaluationCharts: React.FC<PropEvaluationChartsProps> = ({
             </text>
           </svg>
         ) : (
-          <div className="h-40 flex items-center justify-center text-xs text-slate-500">
+          <div className="h-40 flex items-center justify-center text-xs text-purple-200/70">
             Insufficient timeline points to plot progress.
           </div>
         )}
       </div>
 
       {/* Chart 4: Multi-Profile Comparison */}
-      <div className="bg-[#091829] border border-cyan-400/20 rounded-xl p-3.5 space-y-2.5">
+      <div className="card-purple-glass rounded-xl p-3.5 space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
           <span className="font-semibold text-white">
             Multi-Profile Comparison (Duration, DD, Progress)
           </span>
-          <div className="flex items-center gap-2.5 text-[10px] text-slate-400">
+          <div className="flex items-center gap-2.5 text-[10px] text-purple-200/80">
             <span className="inline-flex items-center gap-1">
               <span className="w-2 h-1.5 rounded-sm bg-emerald-400 inline-block" /> Duration
             </span>
             <span className="inline-flex items-center gap-1">
-              <span className="w-2 h-1.5 rounded-sm bg-sky-400 inline-block" /> Objective
+              <span className="w-2 h-1.5 rounded-sm bg-purple-400 inline-block" /> Objective
             </span>
-            <span className="font-mono text-slate-400">({comparisonResults.length})</span>
+            <span className="font-mono text-purple-300">({comparisonResults.length})</span>
           </div>
         </div>
         <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
@@ -579,7 +579,7 @@ export const PropEvaluationCharts: React.FC<PropEvaluationChartsProps> = ({
               row.status === 'passed'
                 ? 'bg-emerald-400'
                 : row.status === 'compliant_ended'
-                  ? 'bg-cyan-400'
+                  ? 'bg-purple-400'
                   : row.status === 'failed'
                     ? 'bg-rose-400'
                     : 'bg-amber-400';
@@ -591,15 +591,16 @@ export const PropEvaluationCharts: React.FC<PropEvaluationChartsProps> = ({
                 onClick={() => onSelectProfileId?.(row.profileId)}
                 className={`w-full text-left p-2 rounded-lg border transition-colors cursor-pointer space-y-1.5 ${
                   isSelected
-                    ? 'bg-cyan-400/15 border-cyan-400/50'
-                    : 'bg-[#061322] border-white/10 hover:border-cyan-400/30'
+                    ? 'bg-purple-500/25 border-purple-300/70 shadow-[0_0_16px_rgba(168,85,247,0.3)]'
+                    : 'card-purple-glass-inner hover:border-purple-400/50'
                 }`}
               >
                 <div className="flex items-start justify-between gap-2 text-[10px]">
-                  <span className="font-semibold text-slate-100 leading-tight">
+                  <span className="font-semibold text-white leading-tight">
                     {row.profileName}
+                    {row.profileVersion ? ` (v${row.profileVersion})` : ''}
                   </span>
-                  <span className="font-mono text-slate-300 shrink-0">
+                  <span className="font-mono text-purple-200 shrink-0">
                     {row.compliantCalendarDays.toFixed(1)}d · DD -{row.maxOverallDrawdownPct.toFixed(1)}% · Obj{' '}
                     {row.profitObjectiveProgressPct.toFixed(0)}%
                   </span>
@@ -613,7 +614,7 @@ export const PropEvaluationCharts: React.FC<PropEvaluationChartsProps> = ({
                   </div>
                   <div className="h-1.5 bg-white/10 rounded-full overflow-hidden" title="Profit objective progress">
                     <div
-                      className="h-full rounded-full bg-sky-400"
+                      className="h-full rounded-full bg-purple-400"
                       style={{ width: `${progPct}%` }}
                     />
                   </div>

@@ -539,7 +539,7 @@ test.describe('Mevo Quant Lab — Interactive Testing Loop & Workspace Acceptanc
     assertCleanRuntime(guards);
   });
 
-  test('9. Prop Firm Evaluation Simulator evaluates completed test, supports custom fictional profiles, charts, sorting, and persistence without mutating Optimizer results', async ({
+  test('9. Prop Firm Evaluation Simulator enforces read-only active profiles, user profile requests, pass-switch freshness, charts, sorting, and history persistence', async ({
     page,
   }) => {
     const guards = attachRuntimeErrorGuards(page);
@@ -571,46 +571,163 @@ test.describe('Mevo Quant Lab — Interactive Testing Loop & Workspace Acceptanc
     await expect(page.getByTestId('prop-eval-comparison-table')).toBeVisible();
     await expect(page.getByTestId('prop-eval-detail-panel')).toBeVisible();
 
-    // Expect 5 default fictional profiles evaluated
+    // Verify user-side profile creation/edit/clone/delete/reset controls are strictly absent
+    await expect(page.getByRole('button', { name: 'New Profile', exact: true })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Reset Defaults', exact: true })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Save Fictional Profile', exact: true })).toHaveCount(0);
+
+    // Expect 5 active admin-published profiles evaluated
     await expect(page.locator('[data-testid="prop-eval-comparison-table"] tbody tr')).toHaveCount(5);
 
-    // Create a custom fictional profile, first verifying invalid form validation
-    await page.getByRole('button', { name: 'New Profile', exact: true }).click();
-    await expect(page.getByTestId('prop-profile-editor-form')).toBeVisible();
-    await page.locator('#pf-bal').fill('-100');
-    await page.getByRole('button', { name: 'Save Fictional Profile', exact: true }).click();
-    await expect(page.getByTestId('prop-profile-form-errors')).toBeVisible();
+    // Open Available Profiles drawer (read-only selection, no edit/delete controls)
+    await page.getByTestId('toggle-available-profiles-btn').click();
+    await expect(page.getByTestId('prop-available-profiles-drawer')).toBeVisible();
+    await expect(
+      page.getByTestId('prop-available-profiles-drawer').getByRole('button', { name: /Edit|Delete|Clone/i })
+    ).toHaveCount(0);
 
-    // Fix validation and save
-    await page.locator('#pf-name').fill('Sim Custom E2E ($75k)');
-    await page.locator('#pf-bal').fill('75000');
-    await page.locator('#pf-daily-dd').fill('5');
-    await page.locator('#pf-overall-dd').fill('10');
-    await page.getByRole('button', { name: 'Save Fictional Profile', exact: true }).click();
-    await expect(page.getByTestId('prop-profile-form-errors')).toBeHidden();
+    // Submit a Profile Request: first verify URL safety validation blocks javascript: links
+    await page.getByTestId('open-profile-request-btn').click();
+    await expect(page.getByTestId('prop-profile-request-form')).toBeVisible();
+    await page.locator('#req-profile-name').fill('Sim Request Alpha ($75k)');
+    await page.locator('#req-website-url').fill('javascript:alert(1)');
+    await page.locator('#req-reason').fill('Need 4% daily equity loss with NY 17:00 daily cutoff.');
+    await page.getByTestId('submit-profile-request-btn').click();
+    await expect(page.getByTestId('prop-profile-request-errors')).toBeVisible();
 
-    // Re-run evaluation and confirm 6 profiles appear
-    await page.getByTestId('run-prop-evaluation-btn').click();
-    await expect(page.locator('[data-testid="prop-eval-comparison-table"] tbody tr')).toHaveCount(6);
-    await expect(page.getByTestId('prop-eval-comparison-table')).toContainText('Sim Custom E2E ($75k)');
+    // Fix URL and submit cleanly
+    await page.locator('#req-website-url').fill('https://example.com/eval-specs');
+    await page.locator('#req-extra').fill('Include 35% daily consistency rule');
+    await page.getByTestId('submit-profile-request-btn').click();
+    await expect(page.getByTestId('prop-request-success-notice')).toBeVisible();
+
+    // My Requests drawer opens automatically on submit; confirm submitted status + zero internal admin notes exposed
+    await expect(page.getByTestId('prop-user-requests-drawer')).toBeVisible();
+    await expect(page.getByTestId('prop-user-requests-drawer')).toContainText('Sim Request Alpha ($75k)');
+    await expect(page.getByTestId('prop-user-requests-drawer')).toContainText(/submitted/i);
+    await expect(page.getByTestId('prop-user-requests-drawer')).not.toContainText('adminNotes');
 
     // Test search filter & detail tab toggle (Events <-> Daily Ledger)
-    await page.getByLabel('Filter evaluation profiles').fill('Sim Custom E2E');
+    await page.getByLabel('Filter evaluation profiles').fill('Sprint 30-Day');
     await expect(page.locator('[data-testid="prop-eval-comparison-table"] tbody tr')).toHaveCount(1);
     await page.getByLabel('Filter evaluation profiles').fill('');
-    await expect(page.locator('[data-testid="prop-eval-comparison-table"] tbody tr')).toHaveCount(6);
+    await expect(page.locator('[data-testid="prop-eval-comparison-table"] tbody tr')).toHaveCount(5);
 
     await page.getByRole('button', { name: /Daily Ledger \(/i }).click();
     await expect(page.getByRole('columnheader', { name: 'Trading Day' })).toBeVisible();
     await page.getByRole('button', { name: /Chronological Events \(/i }).click();
     await expect(page.getByRole('columnheader', { name: 'Timestamp UTC' })).toBeVisible();
 
-    // Reload page and confirm original Optimizer pass count AND saved Prop Evaluation store persist cleanly
+    // Verify pass-switch identity freshness: capture Pass #1 badge, switch to Pass #2 -> badge updates & stale Pass #1 cleared
+    const firstSourceBadge = await page.getByTestId('prop-eval-source-badge').textContent();
+    const firstReportId = await page.getByTestId('prop-eval-report-id').textContent();
+    await page.getByRole('button', { name: /Strategies \(/i }).click();
+    await page
+      .locator('[data-testid="passes-results-table"] tbody tr')
+      .nth(1)
+      .getByRole('button')
+      .first()
+      .click();
+    await page.getByRole('button', { name: 'Prop Firm Evaluation', exact: true }).click();
+    await expect(page.getByTestId('prop-eval-source-badge')).not.toHaveText(firstSourceBadge || '');
+    const secondReportId = await page.getByTestId('prop-eval-report-id').textContent();
+    expect(secondReportId).toBeTruthy();
+    expect(secondReportId).not.toEqual(firstReportId);
+
+    // Saved history drawer shows both reports & persists across page reload
+    await page.getByTestId('toggle-eval-history-btn').click();
+    await expect(page.getByTestId('prop-eval-history-drawer')).toBeVisible();
+
     await page.reload();
     await expect(page.getByTestId('loop-status-badge')).toHaveText('EXHAUSTED');
     expect(await readCounterExecuted(page)).toBe(4);
     await page.getByRole('button', { name: 'Prop Firm Evaluation', exact: true }).click();
-    await expect(page.locator('[data-testid="prop-eval-comparison-table"] tbody tr')).toHaveCount(6);
+    await expect(page.locator('[data-testid="prop-eval-comparison-table"] tbody tr')).toHaveCount(5);
+
+    assertCleanRuntime(guards);
+  });
+
+  test('10. Admin Evaluation Profile Governance enforces RBAC, manages profile directory/versions, and opens approved requests as drafts', async ({
+    page,
+  }) => {
+    const guards = attachRuntimeErrorGuards(page);
+
+    // 1. Standard user cannot access admin-evaluation route and does not see Eval Profiles nav button
+    await page.goto('/?section=admin-evaluation&e2eRole=user');
+    await expect(page).toHaveURL(/section=dashboard/);
+    await expect(
+      page.getByRole('navigation', { name: 'Primary sections' }).getByRole('button', {
+        name: 'Eval Profiles',
+        exact: true,
+      })
+    ).toHaveCount(0);
+
+    // 2. Standard user submits a profile request first in Optimisation -> Prop Firm Evaluation
+    await page.goto('/?section=optimisation&e2eRole=user');
+    await expect(page.getByTestId('loop-status-badge')).toHaveText('IDLE');
+    await page.getByRole('button', { name: 'Prop Firm Evaluation', exact: true }).click();
+    await page.getByTestId('open-profile-request-btn').click();
+    await page.locator('#req-profile-name').fill('Admin Reviewed Tier 150K');
+    await page.locator('#req-website-url').fill('https://example.com/tier-150k');
+    await page.locator('#req-reason').fill('Requesting 150K simulation tier with 5% daily DD and 10% static overall DD.');
+    await page.getByTestId('submit-profile-request-btn').click();
+    await expect(page.getByTestId('prop-request-success-notice')).toBeVisible();
+
+    // 3. Switch to admin role and navigate to Admin Evaluation Profiles view
+    await page.goto('/?section=admin-evaluation&e2eRole=admin');
+    await expect(page.getByTestId('admin-evaluation-view')).toBeVisible();
+    await expect(page.getByTestId('admin-profile-directory-table')).toBeVisible();
+
+    // Create a new profile with validation check first
+    await page.getByTestId('admin-add-profile-btn').click();
+    await expect(page.getByTestId('admin-profile-config-form')).toBeVisible();
+    await page.locator('#adm-bal').fill('-500');
+    await page.getByTestId('admin-save-profile-btn').click();
+    await expect(page.getByTestId('admin-profile-form-errors')).toBeVisible();
+
+    // Fix validation, set active, add confidential admin notes, and save
+    await page.locator('#adm-name').fill('Sim Admin Governed ($75k)');
+    await page.locator('#adm-status').selectOption('active');
+    await page.locator('#adm-bal').fill('75000');
+    await page.locator('#adm-daily-dd').fill('4');
+    await page.locator('#adm-overall-dd').fill('8');
+    await page.locator('#adm-internal-notes').fill('Confidential governance note');
+    await page.getByTestId('admin-save-profile-btn').click();
+    await expect(page.getByTestId('admin-profile-form-errors')).toBeHidden();
+    await expect(page.getByTestId('admin-profile-directory-table')).toContainText('Sim Admin Governed ($75k)');
+
+    // Replace active profile configuration (v1 -> v2) and confirm Version History preserves both v1 superseded and v2 published
+    const replaceBtn = page.locator('[data-testid^="replace-version-sim_"]').last();
+    const replaceTestId = await replaceBtn.getAttribute('data-testid');
+    const createdProfileId = (replaceTestId || '').replace('replace-version-', '');
+    await replaceBtn.click();
+    await expect(page.getByTestId('admin-profile-config-form')).toBeVisible();
+    await page.locator('#adm-daily-dd').fill('3');
+    await page.locator('#adm-change-summary').fill('Tighten daily drawdown floor to 3%');
+    await page.getByTestId('admin-save-profile-btn').click();
+    await expect(page.getByTestId('admin-eval-banner')).toContainText('v2');
+
+    await page.getByTestId(`view-versions-${createdProfileId}`).click();
+    await expect(page.getByTestId('admin-version-history-panel')).toBeVisible();
+    await expect(page.getByTestId('admin-version-history-panel')).toContainText('v1');
+    await expect(page.getByTestId('admin-version-history-panel')).toContainText('superseded');
+    await expect(page.getByTestId('admin-version-history-panel')).toContainText('v2');
+    await expect(page.getByTestId('admin-version-history-panel')).toContainText('published');
+
+    // 4. Switch to Profile Requests tab, approve request -> verify editor opens strictly in DRAFT mode (never auto-active)
+    await page.getByTestId('admin-eval-tab-requests').click();
+    await expect(page.getByText('Admin Reviewed Tier 150K')).toBeVisible();
+    const approveBtn = page.locator('[data-testid^="approve-draft-request-"]').first();
+    await approveBtn.click();
+    await expect(page.getByTestId('admin-profile-config-form')).toBeVisible();
+    await expect(page.locator('#adm-status')).toHaveValue('draft');
+
+    // 5. Switch to Audit Log tab and verify recorded governance actions appear
+    await page.getByTestId('admin-eval-tab-audit').click();
+    await expect(page.getByTestId('admin-audit-log-table')).toBeVisible();
+    await expect(page.getByTestId('admin-audit-log-table')).toContainText('profile_created');
+    await expect(page.getByTestId('admin-audit-log-table')).toContainText('profile_version_replaced');
+    await expect(page.getByTestId('admin-audit-log-table')).toContainText('request_approved');
 
     assertCleanRuntime(guards);
   });

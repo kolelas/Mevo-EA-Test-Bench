@@ -73,6 +73,49 @@
   box-shadow: 0 14px 30px -16px rgba(15, 23, 42, 0.45);
 }
 
+/* Batch 12.5 Evaluation Simulator & Admin Governance Surface Tokens */
+.eval-white-foundation {
+  background: #ffffff;
+  color: #0f172a;
+  border: 1px solid rgba(168, 85, 247, 0.22);
+  box-shadow: 0 14px 36px -20px rgba(88, 28, 135, 0.18);
+}
+
+.card-eval-white {
+  background: #ffffff;
+  color: #0f172a;
+  border: 1px solid rgba(168, 85, 247, 0.22);
+  box-shadow: 0 10px 26px -16px rgba(88, 28, 135, 0.14);
+}
+
+.card-purple-glass {
+  background: radial-gradient(circle at 90% 10%, rgba(192, 132, 252, 0.18) 0%, transparent 48%),
+    linear-gradient(155deg, rgba(28, 13, 56, 0.94) 0%, rgba(19, 9, 41, 0.96) 62%, rgba(13, 6, 29, 0.98) 100%);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(192, 132, 252, 0.3);
+  box-shadow: 0 16px 38px -18px rgba(126, 34, 206, 0.5);
+  color: #f8fafc;
+}
+
+.card-purple-glass-inner {
+  background: rgba(13, 6, 29, 0.78);
+  border: 1px solid rgba(168, 85, 247, 0.25);
+  color: #f8fafc;
+}
+
+.btn-neon-purple {
+  background: linear-gradient(135deg, #9333ea 0%, #a855f7 55%, #c084fc 100%);
+  color: #ffffff;
+  border: 1px solid rgba(216, 180, 254, 0.45);
+  box-shadow: 0 6px 20px -6px rgba(168, 85, 247, 0.65);
+}
+
+.btn-neon-purple:hover:not(:disabled) {
+  background: linear-gradient(135deg, #a855f7 0%, #c084fc 60%, #d946ef 100%);
+  box-shadow: 0 8px 24px -4px rgba(192, 132, 252, 0.75);
+}
+
 /* Scrollbars */
 ::-webkit-scrollbar {
   width: 6px;

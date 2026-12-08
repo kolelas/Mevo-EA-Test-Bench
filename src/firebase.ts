@@ -34,6 +34,16 @@ import type {
   MarketArchiveChunkRecord,
   MarketArchiveSummary,
   OptimisationSearchSummary,
+  PropEvaluationAdminNoteRecord,
+  PropEvaluationAuditAction,
+  PropEvaluationAuditLogEntry,
+  PropEvaluationBatchReport,
+  PropEvaluationProfile,
+  PropEvaluationProfileRequest,
+  PropEvaluationProfileStatus,
+  PropEvaluationProfileVersion,
+  PropEvaluationRequestStatus,
+  PropEvaluationTimelinePoint,
   StrategyDefinition,
   TickRecord,
   UserDatasetChunkRecord,
@@ -56,6 +66,13 @@ import {
 } from './engine/tickArchive';
 import { removeChunkFromIndex } from './engine/archiveManagement';
 import { computeCloudChunksSha256 } from './engine/contentHash';
+import {
+  DEFAULT_PROP_EVALUATION_PROFILES,
+  diffProfileChangedParameters,
+  validateProfileRequestInput,
+  validatePropEvaluationProfile,
+} from './engine/propFirmEvaluator';
+import { sanitizeRequestForOrdinaryUser } from './utils/propGovernanceStore';
 import type { MvpRequirement } from './engine/presets';
 
 export const ADMIN_EMAIL = 'blacquebeat@gmail.com';
@@ -2006,3 +2023,801 @@ export async function deleteUserCloudDataset(
     };
   }
 }
+
+// -----------------------------------------------------------------------------
+// Batch 12.5: Admin-Controlled Prop Evaluation Profiles, Versions, Requests,
+// Admin-Only Notes, Audit Trail, and Lossless User Evaluation Reports
+// -----------------------------------------------------------------------------
+
+function stripProfileForPublicFirestore(profile: PropEvaluationProfile): PropEvaluationProfile {
+  return stripUndefinedForFirestore({
+    id: profile.id,
+    name: profile.name.trim().slice(0, 160),
+    description: (profile.description || '').trim().slice(0, 2000),
+    category: profile.category || 'custom_fictional',
+    status: profile.status || 'draft',
+    version: Math.max(1, Math.floor(profile.version ?? 1)),
+    versionId: profile.versionId || `${profile.id}_v${Math.max(1, Math.floor(profile.version ?? 1))}`,
+    createdAtUtc: profile.createdAtUtc || new Date().toISOString(),
+    updatedAtUtc: profile.updatedAtUtc || new Date().toISOString(),
+    effectiveDateUtc: profile.effectiveDateUtc ?? null,
+    publishedAtUtc: profile.publishedAtUtc ?? null,
+    createdByAdminId: profile.createdByAdminId || 'system_admin',
+    updatedByAdminId: profile.updatedByAdminId || 'system_admin',
+    usageCount: Math.max(0, Math.floor(profile.usageCount ?? 0)),
+    isFictional: true,
+    initialBalance: profile.initialBalance,
+    accountCurrency: (profile.accountCurrency || 'USD').toUpperCase().slice(0, 5),
+    startingBalance: profile.startingBalance ?? profile.initialBalance,
+    startingEquity: profile.startingEquity ?? profile.startingBalance ?? profile.initialBalance,
+    scalingFactor: profile.scalingFactor ?? 1,
+    ...(profile.accountMetadata ? { accountMetadata: profile.accountMetadata.slice(0, 500) } : {}),
+    maxCalendarDays: profile.maxCalendarDays ?? null,
+    maxTradingDays: profile.maxTradingDays ?? null,
+    dailyLossLimitPct: profile.dailyLossLimitPct,
+    dailyLossBasis: profile.dailyLossBasis,
+    ...(profile.dailyResetBoundaryMode ? { dailyResetBoundaryMode: profile.dailyResetBoundaryMode } : {}),
+    maxOverallLossPct: profile.maxOverallLossPct,
+    overallLossBasis: profile.overallLossBasis,
+    overallBreachBasis: profile.overallBreachBasis || 'equity',
+    ...(typeof profile.overallTrailingLockAtInitial === 'boolean'
+      ? { overallTrailingLockAtInitial: profile.overallTrailingLockAtInitial }
+      : {}),
+    profitObjectivePct: profile.profitObjectivePct,
+    ...(profile.stagedObjectives ? { stagedObjectives: profile.stagedObjectives } : {}),
+    ...(profile.completionConditionMode ? { completionConditionMode: profile.completionConditionMode } : {}),
+    minTradingDays: profile.minTradingDays,
+    minTrades: profile.minTrades,
+    maxSingleDayProfitSharePct: profile.maxSingleDayProfitSharePct ?? null,
+    ...(profile.consistencyMethod ? { consistencyMethod: profile.consistencyMethod } : {}),
+    recoveryRequiredAfterWarningPct: profile.recoveryRequiredAfterWarningPct ?? null,
+    warningThresholdPct: profile.warningThresholdPct ?? null,
+    ...(profile.tradingDayDefinition ? { tradingDayDefinition: profile.tradingDayDefinition } : {}),
+    ...(profile.rulePriority ? { rulePriority: profile.rulePriority } : {}),
+    ...(profile.ruleToggles ? { ruleToggles: profile.ruleToggles } : {}),
+    ...(profile.ruleDescriptions ? { ruleDescriptions: profile.ruleDescriptions } : {}),
+    resetTimezone: profile.resetTimezone || 'UTC',
+    resetHourLocal: profile.resetHourLocal ?? 0,
+    sourceTag: 'admin',
+  });
+}
+
+export async function listCloudEvaluationProfiles(
+  isAdminAccess: boolean
+): Promise<PropEvaluationProfile[]> {
+  const path = 'evaluation_profiles';
+  try {
+    const q = isAdminAccess
+      ? query(collection(db, path))
+      : query(collection(db, path), where('status', '==', 'active'));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => d.data() as PropEvaluationProfile)
+      .sort((a, b) => a.name.localeCompare(b.name));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function seedDefaultEvaluationProfilesIfEmpty(adminUid: string): Promise<boolean> {
+  if (!adminUid) return false;
+  try {
+    const existing = await getDocs(query(collection(db, 'evaluation_profiles')));
+    if (!existing.empty) return false;
+
+    const now = new Date().toISOString();
+    for (const preset of DEFAULT_PROP_EVALUATION_PROFILES) {
+      const cleanProfile = stripProfileForPublicFirestore({
+        ...preset,
+        status: 'active',
+        version: preset.version ?? 1,
+        versionId: preset.versionId ?? `${preset.id}_v1`,
+        createdAtUtc: preset.createdAtUtc ?? now,
+        updatedAtUtc: now,
+        publishedAtUtc: preset.publishedAtUtc ?? now,
+        effectiveDateUtc: preset.effectiveDateUtc ?? now,
+        createdByAdminId: adminUid,
+        updatedByAdminId: adminUid,
+        usageCount: 0,
+      });
+      const profileRef = doc(db, 'evaluation_profiles', cleanProfile.id);
+      await setDoc(profileRef, {
+        ...cleanProfile,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      const versionRef = doc(db, 'evaluation_profiles', cleanProfile.id, 'versions', cleanProfile.versionId!);
+      await setDoc(versionRef, {
+        versionId: cleanProfile.versionId!,
+        profileId: cleanProfile.id,
+        version: cleanProfile.version!,
+        publicationStatus: 'published',
+        publishedAtUtc: now,
+        createdAtUtc: now,
+        publishedByAdminId: adminUid,
+        changeSummary: 'Initial administrator baseline fictional profile seed',
+        snapshot: cleanProfile,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    return true;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, 'evaluation_profiles');
+  }
+}
+
+export async function listCloudEvaluationProfileVersions(
+  profileId: string,
+  isAdminAccess: boolean
+): Promise<PropEvaluationProfileVersion[]> {
+  const path = `evaluation_profiles/${profileId}/versions`;
+  try {
+    const q = isAdminAccess
+      ? query(collection(db, path))
+      : query(collection(db, path), where('publicationStatus', '==', 'published'));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => d.data() as PropEvaluationProfileVersion)
+      .sort((a, b) => b.version - a.version);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function saveCloudEvaluationProfile(params: {
+  adminUid: string;
+  profile: PropEvaluationProfile;
+  mode: 'create' | 'edit_draft' | 'replace_version' | 'duplicate';
+  changeSummary?: string;
+  adminNotes?: string;
+  requestId?: string | null;
+  previousProfile?: PropEvaluationProfile | null;
+}): Promise<{
+  profile: PropEvaluationProfile;
+  versionRecord: PropEvaluationProfileVersion;
+  auditLog: PropEvaluationAuditLogEntry;
+}> {
+  const { adminUid, profile, mode, changeSummary, adminNotes, requestId, previousProfile } = params;
+  const check = validatePropEvaluationProfile(profile);
+  if (!check.valid) {
+    throw new Error(`Invalid evaluation profile configuration: ${check.errors.join(' ')}`);
+  }
+
+  const profileRef = doc(db, 'evaluation_profiles', profile.id);
+  const existingSnap = await getDoc(profileRef);
+  const existing = existingSnap.exists()
+    ? (existingSnap.data() as PropEvaluationProfile)
+    : previousProfile ?? null;
+
+  if ((mode === 'create' || mode === 'duplicate') && existingSnap.exists()) {
+    throw new Error(`Evaluation profile ID "${profile.id}" already exists in Firestore.`);
+  }
+  if (mode === 'edit_draft' && existing?.status === 'active') {
+    throw new Error(
+      'Cannot edit an active profile in place. Use "Replace Configuration (New Version)" so historical versions and reports stay intact.'
+    );
+  }
+
+  const now = new Date().toISOString();
+  const nextStatus: PropEvaluationProfileStatus = profile.status || 'draft';
+  let nextVersion = existing ? existing.version ?? 1 : 1;
+  const prevVersion: number | null = existing ? existing.version ?? 1 : null;
+  let action: PropEvaluationAuditAction = 'profile_created';
+
+  if (mode === 'replace_version') {
+    nextVersion = (existing?.version ?? 0) + 1;
+    action = 'profile_version_replaced';
+  } else if (mode === 'duplicate') {
+    nextVersion = 1;
+    action = 'profile_duplicated';
+  } else if (mode === 'edit_draft') {
+    action = 'profile_updated_draft';
+  }
+
+  const versionId = `${profile.id}_v${nextVersion}`;
+  const publicationStatus: PropEvaluationProfileVersion['publicationStatus'] =
+    nextStatus === 'active'
+      ? 'published'
+      : nextStatus === 'archived'
+        ? 'archived'
+        : 'draft';
+
+  const savedProfile = stripProfileForPublicFirestore({
+    ...profile,
+    status: nextStatus,
+    version: nextVersion,
+    versionId,
+    createdAtUtc: existing?.createdAtUtc ?? now,
+    updatedAtUtc: now,
+    publishedAtUtc: nextStatus === 'active' ? now : existing?.publishedAtUtc ?? null,
+    effectiveDateUtc: profile.effectiveDateUtc ?? (nextStatus === 'active' ? now : null),
+    createdByAdminId: existing?.createdByAdminId ?? adminUid,
+    updatedByAdminId: adminUid,
+    usageCount: existing?.usageCount ?? 0,
+    sourceTag: 'admin',
+  });
+
+  try {
+    // 1. Write parent profile FIRST so version child rule exists(/evaluation_profiles/{id}) passes cleanly
+    if (!existingSnap.exists()) {
+      await setDoc(profileRef, {
+        ...savedProfile,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(profileRef, {
+        ...savedProfile,
+        createdAt: existingSnap.data().createdAt ?? serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    // 2. If replacing active configuration, supersede previously published versions immutably
+    if (mode === 'replace_version') {
+      const priorVersionsSnap = await getDocs(
+        query(collection(db, 'evaluation_profiles', savedProfile.id, 'versions'))
+      );
+      for (const vDoc of priorVersionsSnap.docs) {
+        const vData = vDoc.data() as PropEvaluationProfileVersion;
+        if (vData.publicationStatus === 'published' && vDoc.id !== versionId) {
+          await updateDoc(vDoc.ref, {
+            publicationStatus: 'superseded',
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+    }
+
+    // 3. Create/update current version document
+    const versionRef = doc(db, 'evaluation_profiles', savedProfile.id, 'versions', versionId);
+    const versionRecord: PropEvaluationProfileVersion = stripUndefinedForFirestore({
+      versionId,
+      profileId: savedProfile.id,
+      version: nextVersion,
+      publicationStatus,
+      publishedAtUtc: nextStatus === 'active' ? now : null,
+      createdAtUtc: now,
+      publishedByAdminId: adminUid,
+      changeSummary: (changeSummary || action).slice(0, 400),
+      snapshot: savedProfile,
+    });
+    const existingVerSnap = await getDoc(versionRef);
+    if (!existingVerSnap.exists()) {
+      await setDoc(versionRef, {
+        ...versionRecord,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(versionRef, {
+        ...versionRecord,
+        createdAt: existingVerSnap.data().createdAt ?? serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    // 4. Write strictly admin-only internal notes if provided
+    if (typeof adminNotes === 'string') {
+      const noteId = `profile_${savedProfile.id}`;
+      const noteRef = doc(db, 'evaluation_profile_admin_notes', noteId);
+      const noteSnap = await getDoc(noteRef);
+      const noteBody: PropEvaluationAdminNoteRecord = {
+        id: noteId,
+        targetType: 'profile',
+        targetId: savedProfile.id,
+        adminNotes: adminNotes.slice(0, 4000),
+        updatedAtUtc: now,
+        updatedByAdminId: adminUid,
+      };
+      if (!noteSnap.exists()) {
+        await setDoc(noteRef, {
+          ...noteBody,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await updateDoc(noteRef, {
+          ...noteBody,
+          createdAt: noteSnap.data().createdAt ?? serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    // 5. Append immutable audit log entry
+    const changedParameters = diffProfileChangedParameters(existing, savedProfile).slice(0, 80);
+    const logId = `audit_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    const auditLog: PropEvaluationAuditLogEntry = stripUndefinedForFirestore({
+      id: logId,
+      adminUid,
+      action,
+      profileId: savedProfile.id,
+      profileName: savedProfile.name,
+      previousVersion: mode === 'create' || mode === 'duplicate' ? null : prevVersion,
+      newVersion: nextVersion,
+      changedParameters,
+      timestampUtc: now,
+      publicationStatus: nextStatus,
+      ...(requestId ? { requestId } : {}),
+      ...(changeSummary ? { note: changeSummary.slice(0, 400) } : {}),
+    });
+    await setDoc(doc(db, 'evaluation_profile_audit_logs', logId), {
+      ...auditLog,
+      createdAt: serverTimestamp(),
+    });
+
+    // 6. Link request upon explicit activation if launched from an approved request
+    if (requestId && nextStatus === 'active') {
+      const reqRef = doc(db, 'evaluation_profile_requests', requestId);
+      const reqSnap = await getDoc(reqRef);
+      if (reqSnap.exists()) {
+        await updateDoc(reqRef, {
+          linkedProfileId: savedProfile.id,
+          linkedVersionId: savedProfile.versionId ?? null,
+          completedAtUtc: now,
+          updatedAtUtc: now,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    return { profile: savedProfile, versionRecord, auditLog };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `evaluation_profiles/${savedProfile.id}`);
+  }
+}
+
+export async function transitionCloudProfileStatus(params: {
+  adminUid: string;
+  profile: PropEvaluationProfile;
+  nextStatus: PropEvaluationProfileStatus;
+}): Promise<PropEvaluationProfile> {
+  const { adminUid, profile, nextStatus } = params;
+  if (nextStatus === 'active') {
+    const check = validatePropEvaluationProfile(profile);
+    if (!check.valid) {
+      throw new Error(`Cannot activate invalid profile: ${check.errors.join(' ')}`);
+    }
+  }
+  const now = new Date().toISOString();
+  const updated = stripProfileForPublicFirestore({
+    ...profile,
+    status: nextStatus,
+    updatedAtUtc: now,
+    updatedByAdminId: adminUid,
+    publishedAtUtc: nextStatus === 'active' ? now : profile.publishedAtUtc ?? null,
+  });
+
+  const profileRef = doc(db, 'evaluation_profiles', profile.id);
+  try {
+    const snap = await getDoc(profileRef);
+    if (!snap.exists()) {
+      await setDoc(profileRef, {
+        ...updated,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(profileRef, {
+        ...updated,
+        createdAt: snap.data().createdAt ?? serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    const verId = updated.versionId || `${updated.id}_v${updated.version ?? 1}`;
+    const verRef = doc(db, 'evaluation_profiles', updated.id, 'versions', verId);
+    const verSnap = await getDoc(verRef);
+    const nextPubStatus: PropEvaluationProfileVersion['publicationStatus'] =
+      nextStatus === 'active'
+        ? 'published'
+        : nextStatus === 'archived'
+          ? 'archived'
+          : 'draft';
+    if (verSnap.exists()) {
+      await updateDoc(verRef, {
+        publicationStatus: nextPubStatus,
+        publishedAtUtc: nextStatus === 'active' ? now : verSnap.data().publishedAtUtc ?? null,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    const action: PropEvaluationAuditAction =
+      nextStatus === 'active'
+        ? 'profile_activated'
+        : nextStatus === 'inactive'
+          ? 'profile_deactivated'
+          : nextStatus === 'archived'
+            ? 'profile_archived'
+            : 'profile_updated_draft';
+
+    const logId = `audit_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    const auditLog: PropEvaluationAuditLogEntry = {
+      id: logId,
+      adminUid,
+      action,
+      profileId: updated.id,
+      profileName: updated.name,
+      previousVersion: profile.version ?? 1,
+      newVersion: updated.version ?? 1,
+      changedParameters: ['status'],
+      timestampUtc: now,
+      publicationStatus: nextStatus,
+    };
+    await setDoc(doc(db, 'evaluation_profile_audit_logs', logId), {
+      ...auditLog,
+      createdAt: serverTimestamp(),
+    });
+    return updated;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `evaluation_profiles/${profile.id}`);
+  }
+}
+
+export async function submitCloudProfileRequest(params: {
+  uid: string;
+  displayName: string;
+  email: string;
+  requestedName: string;
+  reason: string;
+  websiteReference?: string;
+  additionalInfo?: string;
+}): Promise<PropEvaluationProfileRequest> {
+  const check = validateProfileRequestInput({
+    requestedName: params.requestedName,
+    reason: params.reason,
+    websiteReference: params.websiteReference,
+    additionalInfo: params.additionalInfo,
+  });
+  if (!check.valid) {
+    throw new Error(check.errors.join(' '));
+  }
+
+  const now = new Date().toISOString();
+  const id = `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const authEmail = auth.currentUser?.email || params.email || 'user@mevo.local';
+  const payload: PropEvaluationProfileRequest = {
+    id,
+    ownerId: params.uid,
+    requesterDisplayName: (params.displayName || authEmail.split('@')[0] || 'Trader').slice(0, 140),
+    requesterEmail: authEmail.slice(0, 254),
+    requestedName: params.requestedName.trim().slice(0, 140),
+    reason: params.reason.trim().slice(0, 1000),
+    websiteReference: check.sanitizedWebsite,
+    additionalInfo: (params.additionalInfo || '').trim().slice(0, 2000),
+    submittedAtUtc: now,
+    updatedAtUtc: now,
+    status: 'submitted',
+    statusMessageToUser: 'Request submitted for administrator review.',
+    linkedProfileId: null,
+    linkedVersionId: null,
+    completedAtUtc: null,
+  };
+
+  try {
+    await setDoc(doc(db, 'evaluation_profile_requests', id), {
+      ...payload,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return sanitizeRequestForOrdinaryUser(payload);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `evaluation_profile_requests/${id}`);
+  }
+}
+
+export async function listCloudProfileRequests(params: {
+  uid: string;
+  isAdminAccess: boolean;
+}): Promise<PropEvaluationProfileRequest[]> {
+  const path = 'evaluation_profile_requests';
+  try {
+    const q = params.isAdminAccess
+      ? query(collection(db, path))
+      : query(collection(db, path), where('ownerId', '==', params.uid));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => sanitizeRequestForOrdinaryUser(d.data() as PropEvaluationProfileRequest))
+      .sort((a, b) => b.submittedAtUtc.localeCompare(a.submittedAtUtc));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function updateCloudProfileRequestStatus(params: {
+  adminUid: string;
+  requestId: string;
+  nextStatus: PropEvaluationRequestStatus;
+  statusMessageToUser?: string;
+  adminNotes?: string;
+  linkedProfileId?: string | null;
+  linkedVersionId?: string | null;
+  markCompleted?: boolean;
+}): Promise<PropEvaluationProfileRequest> {
+  const {
+    adminUid,
+    requestId,
+    nextStatus,
+    statusMessageToUser,
+    adminNotes,
+    linkedProfileId,
+    linkedVersionId,
+    markCompleted,
+  } = params;
+  const reqRef = doc(db, 'evaluation_profile_requests', requestId);
+  try {
+    const reqSnap = await getDoc(reqRef);
+    if (!reqSnap.exists()) {
+      throw new Error(`Evaluation profile request "${requestId}" not found.`);
+    }
+    const existing = reqSnap.data() as PropEvaluationProfileRequest;
+    const now = new Date().toISOString();
+    const updated: PropEvaluationProfileRequest = stripUndefinedForFirestore({
+      ...existing,
+      status: nextStatus,
+      statusMessageToUser:
+        statusMessageToUser !== undefined
+          ? statusMessageToUser.trim().slice(0, 1000)
+          : existing.statusMessageToUser ?? '',
+      linkedProfileId: linkedProfileId !== undefined ? linkedProfileId : existing.linkedProfileId ?? null,
+      linkedVersionId: linkedVersionId !== undefined ? linkedVersionId : existing.linkedVersionId ?? null,
+      completedAtUtc: markCompleted ? now : existing.completedAtUtc ?? null,
+      updatedAtUtc: now,
+    });
+
+    await updateDoc(reqRef, {
+      ...updated,
+      createdAt: reqSnap.data().createdAt ?? serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    if (typeof adminNotes === 'string') {
+      const noteId = `request_${requestId}`;
+      const noteRef = doc(db, 'evaluation_profile_admin_notes', noteId);
+      const noteSnap = await getDoc(noteRef);
+      const noteBody: PropEvaluationAdminNoteRecord = {
+        id: noteId,
+        targetType: 'request',
+        targetId: requestId,
+        adminNotes: adminNotes.slice(0, 4000),
+        updatedAtUtc: now,
+        updatedByAdminId: adminUid,
+      };
+      if (!noteSnap.exists()) {
+        await setDoc(noteRef, {
+          ...noteBody,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await updateDoc(noteRef, {
+          ...noteBody,
+          createdAt: noteSnap.data().createdAt ?? serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    const action: PropEvaluationAuditAction = markCompleted
+      ? 'request_completed'
+      : nextStatus === 'approved'
+        ? 'request_approved'
+        : nextStatus === 'rejected'
+          ? 'request_rejected'
+          : nextStatus === 'more_info_required'
+            ? 'request_more_info'
+            : 'request_reviewed';
+
+    const logId = `audit_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    await setDoc(doc(db, 'evaluation_profile_audit_logs', logId), {
+      id: logId,
+      adminUid,
+      action,
+      profileId: updated.linkedProfileId || requestId,
+      profileName: updated.requestedName,
+      previousVersion: null,
+      newVersion: null,
+      changedParameters: ['request_status'],
+      timestampUtc: now,
+      publicationStatus: nextStatus,
+      requestId,
+      ...(statusMessageToUser ? { note: statusMessageToUser.slice(0, 400) } : {}),
+      createdAt: serverTimestamp(),
+    });
+
+    return sanitizeRequestForOrdinaryUser(updated);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `evaluation_profile_requests/${requestId}`);
+  }
+}
+
+export async function listCloudEvaluationAdminNotes(): Promise<
+  Record<string, PropEvaluationAdminNoteRecord>
+> {
+  const path = 'evaluation_profile_admin_notes';
+  try {
+    const snap = await getDocs(query(collection(db, path)));
+    const map: Record<string, PropEvaluationAdminNoteRecord> = {};
+    for (const d of snap.docs) {
+      map[d.id] = d.data() as PropEvaluationAdminNoteRecord;
+    }
+    return map;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function listCloudEvaluationAuditLogs(): Promise<PropEvaluationAuditLogEntry[]> {
+  const path = 'evaluation_profile_audit_logs';
+  try {
+    const snap = await getDocs(query(collection(db, path)));
+    return snap.docs
+      .map((d) => d.data() as PropEvaluationAuditLogEntry)
+      .sort((a, b) => b.timestampUtc.localeCompare(a.timestampUtc));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+const EVAL_TIMELINE_POINTS_PER_CHUNK = 1200;
+
+export async function saveCloudUserEvaluationReport(
+  uid: string,
+  report: PropEvaluationBatchReport
+): Promise<void> {
+  const reportRef = doc(db, 'users', uid, 'evaluation_reports', report.id);
+  const path = `users/${uid}/evaluation_reports/${report.id}`;
+
+  try {
+    const existingSnap = await getDoc(reportRef);
+    const totalPoints = report.results.reduce((sum, r) => sum + r.timeline.length, 0);
+    const estimatedBytes = new TextEncoder().encode(JSON.stringify(report)).length;
+    const needsChunking = estimatedBytes > 650_000 || totalPoints > 2500;
+
+    interface PendingChunk {
+      chunkId: string;
+      profileId: string;
+      chunkIndex: number;
+      timelineSlice: PropEvaluationTimelinePoint[];
+    }
+    const pendingChunks: PendingChunk[] = [];
+    const storedReport: PropEvaluationBatchReport = stripUndefinedForFirestore({
+      ...report,
+      results: report.results.map((res) => {
+        if (!needsChunking || res.timeline.length === 0) {
+          return res;
+        }
+        let idx = 0;
+        for (let offset = 0; offset < res.timeline.length; offset += EVAL_TIMELINE_POINTS_PER_CHUNK) {
+          pendingChunks.push({
+            chunkId: `${res.profileId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80)}_p${idx}`,
+            profileId: res.profileId,
+            chunkIndex: idx,
+            timelineSlice: res.timeline.slice(offset, offset + EVAL_TIMELINE_POINTS_PER_CHUNK),
+          });
+          idx += 1;
+        }
+        return {
+          ...res,
+          timeline: [],
+        };
+      }),
+    });
+
+    const docBody = {
+      ownerId: uid,
+      id: report.id,
+      strategyId: report.strategyId,
+      sourceBacktestResultId: report.sourceBacktestResultId ?? null,
+      sourceConfigFingerprint: report.sourceConfigFingerprint,
+      datasetFingerprint: report.datasetFingerprint,
+      evaluatedAtUtc: report.evaluatedAtUtc,
+      chunkCount: pendingChunks.length,
+      reportPayload: storedReport,
+    };
+
+    if (!existingSnap.exists()) {
+      await setDoc(reportRef, {
+        ...docBody,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(reportRef, {
+        evaluatedAtUtc: docBody.evaluatedAtUtc,
+        reportPayload: docBody.reportPayload,
+        chunkCount: docBody.chunkCount,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    if (pendingChunks.length > 0 && !existingSnap.exists()) {
+      for (let i = 0; i < pendingChunks.length; i += 10) {
+        const slice = pendingChunks.slice(i, i + 10);
+        const batch = writeBatch(db);
+        for (const ch of slice) {
+          const chRef = doc(db, 'users', uid, 'evaluation_reports', report.id, 'chunks', ch.chunkId);
+          batch.set(chRef, {
+            ownerId: uid,
+            reportId: report.id,
+            chunkId: ch.chunkId,
+            profileId: ch.profileId,
+            chunkIndex: ch.chunkIndex,
+            timelineSlice: ch.timelineSlice,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        await batch.commit();
+      }
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function loadCloudUserEvaluationReports(
+  uid: string,
+  strategyId?: string
+): Promise<PropEvaluationBatchReport[]> {
+  const path = `users/${uid}/evaluation_reports`;
+  try {
+    const q = strategyId
+      ? query(
+          collection(db, path),
+          where('ownerId', '==', uid),
+          where('strategyId', '==', strategyId)
+        )
+      : query(collection(db, path), where('ownerId', '==', uid));
+    const snap = await getDocs(q);
+    const reports: PropEvaluationBatchReport[] = [];
+
+    for (const d of snap.docs) {
+      const data = d.data() as {
+        chunkCount?: number;
+        reportPayload?: PropEvaluationBatchReport;
+      };
+      if (!data.reportPayload) continue;
+      let payload = data.reportPayload;
+      if ((data.chunkCount ?? 0) > 0) {
+        const chSnap = await getDocs(
+          query(
+            collection(db, 'users', uid, 'evaluation_reports', d.id, 'chunks'),
+            where('ownerId', '==', uid)
+          )
+        );
+        const chunksByProfile = new Map<string, { idx: number; pts: PropEvaluationTimelinePoint[] }[]>();
+        for (const chDoc of chSnap.docs) {
+          const ch = chDoc.data() as {
+            profileId: string;
+            chunkIndex: number;
+            timelineSlice: PropEvaluationTimelinePoint[];
+          };
+          const arr = chunksByProfile.get(ch.profileId) || [];
+          arr.push({ idx: ch.chunkIndex, pts: ch.timelineSlice || [] });
+          chunksByProfile.set(ch.profileId, arr);
+        }
+        payload = {
+          ...payload,
+          results: payload.results.map((r) => {
+            const slices = chunksByProfile.get(r.profileId);
+            if (!slices || slices.length === 0) return r;
+            slices.sort((a, b) => a.idx - b.idx);
+            return {
+              ...r,
+              timeline: slices.flatMap((s) => s.pts),
+            };
+          }),
+        };
+      }
+      reports.push(payload);
+    }
+
+    return reports.sort((a, b) => b.evaluatedAtUtc.localeCompare(a.evaluatedAtUtc));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+

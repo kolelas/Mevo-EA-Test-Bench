@@ -14,16 +14,31 @@ import {
   evaluateBacktestAgainstProfile,
   evaluateBacktestAgainstProfilesAsync,
   getTradingDayKey,
+  matchesEvaluationResultIdentity,
   sortAndFilterPropEvaluationResults,
   validateBacktestForPropEvaluation,
+  validateProfileRequestInput,
   validatePropEvaluationProfile,
 } from './propFirmEvaluator';
 import {
   buildPropEvaluationStorageKey,
   clearPropEvaluationStore,
   loadPropEvaluationStore,
+  mergeEvaluationReportHistory,
   savePropEvaluationStore,
 } from '../utils/propEvaluationStore';
+import {
+  getLocalAdminNotesMap,
+  listLocalAuditLogs,
+  listLocalEvaluationProfiles,
+  listLocalEvaluationProfileVersions,
+  listLocalProfileRequests,
+  saveLocalEvaluationProfile,
+  submitLocalProfileRequest,
+  transitionLocalProfileStatus,
+  updateLocalProfileRequestStatus,
+  type GovernanceActor,
+} from '../utils/propGovernanceStore';
 import type { StorageLike } from '../utils/testingLoopCheckpointStore';
 
 function createMemoryStorage(): StorageLike {
@@ -627,7 +642,6 @@ test('14. Reopening previously saved evaluation results restores exact configs, 
     'user_1',
     'strat_prop_1',
     {
-      profiles: DEFAULT_PROP_EVALUATION_PROFILES,
       selectedProfileIds: [DEFAULT_PROP_EVALUATION_PROFILES[0].id],
       savedReports: [report],
       activeReportId: report.id,
@@ -637,7 +651,7 @@ test('14. Reopening previously saved evaluation results restores exact configs, 
   assert.equal(saveRes.ok, true);
 
   const loaded = loadPropEvaluationStore('user_1', 'strat_prop_1', storage);
-  assert.equal(loaded.status, 'valid');
+  assert.equal(loaded.status, 'loaded');
   assert.equal(loaded.state.savedReports.length, 1);
   assert.equal(loaded.state.savedReports[0].batchHash, report.batchHash);
   assert.equal(loaded.state.savedReports[0].datasetFingerprint, 'fp_prop_test_123');
@@ -682,4 +696,372 @@ test('15. Deterministic reproducibility produces bit-identical hashes, events, a
   const resolver = createUnconfiguredAffiliateResolver();
   assert.deepEqual(resolver.listVerifiedPartners(), []);
   assert.equal(resolver.resolvePartnerUrl('any_firm'), null);
+});
+
+test('16. Admin governance RBAC blocks ordinary users from creating, updating, activating, or reading internal notes/audit logs', () => {
+  const storage = createMemoryStorage();
+  const userActor: GovernanceActor = {
+    uid: 'user_std_1',
+    email: 'trader@example.com',
+    displayName: 'Standard Trader',
+    isAdmin: false,
+  };
+  const adminActor: GovernanceActor = {
+    uid: 'admin_1',
+    email: 'blacquebeat@gmail.com',
+    displayName: 'Quant Admin',
+    isAdmin: true,
+  };
+
+  // Non-admin attempts MUST fail explicitly
+  assert.throws(
+    () =>
+      saveLocalEvaluationProfile({
+        actor: userActor,
+        profile: makeProfile({ id: 'forbidden_profile', status: 'active' }),
+        mode: 'create',
+        storageOverride: storage,
+      }),
+    /PERMISSION_DENIED/
+  );
+  assert.throws(
+    () =>
+      transitionLocalProfileStatus({
+        actor: userActor,
+        profileId: DEFAULT_PROP_EVALUATION_PROFILES[0].id,
+        nextStatus: 'inactive',
+        storageOverride: storage,
+      }),
+    /PERMISSION_DENIED/
+  );
+  assert.throws(() => getLocalAdminNotesMap(userActor, storage), /PERMISSION_DENIED/);
+  assert.throws(() => listLocalAuditLogs(userActor, storage), /PERMISSION_DENIED/);
+
+  // Non-admin user view strictly hides draft/inactive profiles
+  saveLocalEvaluationProfile({
+    actor: adminActor,
+    profile: makeProfile({ id: 'draft_only_sim', name: 'Draft Only Profile', status: 'draft' }),
+    mode: 'create',
+    adminNotes: 'TOP SECRET INTERNAL NOTE',
+    storageOverride: storage,
+  });
+
+  const userProfiles = listLocalEvaluationProfiles(userActor, storage);
+  const adminProfiles = listLocalEvaluationProfiles(adminActor, storage);
+  assert.equal(userProfiles.some((p) => p.id === 'draft_only_sim'), false);
+  assert.equal(adminProfiles.some((p) => p.id === 'draft_only_sim'), true);
+});
+
+test('17. User profile request validation, scoping, URL safety, and strict omission of internal adminNotes', () => {
+  const storage = createMemoryStorage();
+  const traderA: GovernanceActor = {
+    uid: 'trader_a',
+    email: 'a@example.com',
+    displayName: 'Trader A',
+    isAdmin: false,
+  };
+  const traderB: GovernanceActor = {
+    uid: 'trader_b',
+    email: 'b@example.com',
+    displayName: 'Trader B',
+    isAdmin: false,
+  };
+  const adminActor: GovernanceActor = {
+    uid: 'admin_1',
+    email: 'blacquebeat@gmail.com',
+    displayName: 'Quant Admin',
+    isAdmin: true,
+  };
+
+  assert.equal(
+    validateProfileRequestInput({
+      requestedName: 'Valid Name',
+      reason: 'Need a trailing drawdown rule variant.',
+      websiteReference: 'javascript:alert(1)',
+    }).valid,
+    false
+  );
+  assert.equal(
+    validateProfileRequestInput({
+      requestedName: 'Valid Name',
+      reason: 'Need a trailing drawdown rule variant.',
+      websiteReference: 'data:text/html,evil',
+    }).valid,
+    false
+  );
+  assert.equal(
+    validateProfileRequestInput({
+      requestedName: 'Valid Name',
+      reason: 'Need a trailing drawdown rule variant.',
+      websiteReference: 'https://example.com/rules',
+    }).valid,
+    true
+  );
+
+  const created = submitLocalProfileRequest({
+    actor: traderA,
+    requestedName: 'Custom 4% Daily / 8% Trailing Variant',
+    reason: 'Benchmark intraday scalper under stricter daily equity cutoff.',
+    websiteReference: 'https://example.com/specs',
+    additionalInfo: 'NY 17:00 daily reset',
+    storageOverride: storage,
+  });
+  assert.equal(created.status, 'submitted');
+  assert.equal(created.ownerId, 'trader_a');
+  assert.equal('adminNotes' in created, false);
+
+  // Trader B cannot change status and cannot see Trader A's request
+  assert.throws(
+    () =>
+      updateLocalProfileRequestStatus({
+        actor: traderB,
+        requestId: created.id,
+        nextStatus: 'approved',
+        storageOverride: storage,
+      }),
+    /PERMISSION_DENIED/
+  );
+  assert.equal(listLocalProfileRequests(traderB, storage).length, 0);
+
+  // Admin writes an internal note + public message; Trader A gets statusMessageToUser ONLY, never adminNotes
+  const updatedByAdmin = updateLocalProfileRequestStatus({
+    actor: adminActor,
+    requestId: created.id,
+    nextStatus: 'under_review',
+    statusMessageToUser: 'Reviewing requested drawdown parameters.',
+    adminNotes: 'Internal pricing & compliance review note - confidential.',
+    storageOverride: storage,
+  });
+  assert.equal('adminNotes' in updatedByAdmin, false);
+
+  const traderAReqs = listLocalProfileRequests(traderA, storage);
+  assert.equal(traderAReqs.length, 1);
+  assert.equal(traderAReqs[0].status, 'under_review');
+  assert.equal(traderAReqs[0].statusMessageToUser, 'Reviewing requested drawdown parameters.');
+  assert.equal('adminNotes' in traderAReqs[0], false);
+
+  const adminNotes = getLocalAdminNotesMap(adminActor, storage);
+  assert.ok(adminNotes[`request_${created.id}`].adminNotes.includes('confidential'));
+});
+
+test('18. Request approval never auto-activates a profile, and version replacement preserves v1 snapshots & historical reports', () => {
+  const storage = createMemoryStorage();
+  const trader: GovernanceActor = {
+    uid: 'trader_1',
+    email: 'trader@example.com',
+    displayName: 'Trader One',
+    isAdmin: false,
+  };
+  const admin: GovernanceActor = {
+    uid: 'admin_1',
+    email: 'blacquebeat@gmail.com',
+    displayName: 'Quant Admin',
+    isAdmin: true,
+  };
+
+  const beforeProfilesCount = listLocalEvaluationProfiles(trader, storage).length;
+  const req = submitLocalProfileRequest({
+    actor: trader,
+    requestedName: 'Requested 2-Step Balanced',
+    reason: 'Evaluate swing system over 45 days.',
+    storageOverride: storage,
+  });
+
+  // Approving request alone NEVER creates or activates an active profile
+  updateLocalProfileRequestStatus({
+    actor: admin,
+    requestId: req.id,
+    nextStatus: 'approved',
+    statusMessageToUser: 'Approved for admin configuration.',
+    storageOverride: storage,
+  });
+  assert.equal(listLocalEvaluationProfiles(trader, storage).length, beforeProfilesCount);
+
+  // Admin saves request-backed profile as Draft -> still NOT active
+  const draftProfile = makeProfile({
+    id: 'sim_req_balanced',
+    name: 'Sim Requested Balanced',
+    status: 'draft',
+    dailyLossLimitPct: 4,
+    profitObjectivePct: 8,
+  });
+  saveLocalEvaluationProfile({
+    actor: admin,
+    profile: draftProfile,
+    mode: 'create',
+    requestId: req.id,
+    storageOverride: storage,
+  });
+  assert.equal(
+    listLocalEvaluationProfiles(trader, storage).some((p) => p.id === 'sim_req_balanced'),
+    false
+  );
+
+  // Explicit activation publishes v1
+  transitionLocalProfileStatus({
+    actor: admin,
+    profileId: 'sim_req_balanced',
+    nextStatus: 'active',
+    storageOverride: storage,
+  });
+  const activeV1 = listLocalEvaluationProfiles(trader, storage).find(
+    (p) => p.id === 'sim_req_balanced'
+  )!;
+  assert.equal(activeV1.version, 1);
+
+  // User runs evaluation against v1 and gets a historical report
+  const bt = makeBacktestResult(
+    [
+      { iso: '2026-09-01T00:00:00Z', balance: 100_000, equity: 100_000 },
+      { iso: '2026-09-02T12:00:00Z', balance: 104_500, equity: 104_500 },
+      { iso: '2026-09-03T12:00:00Z', balance: 109_000, equity: 109_000 },
+    ],
+    [
+      makeTrade('T1', '2026-09-01T09:00:00Z', '2026-09-02T12:00:00Z', 4500),
+      makeTrade('T2', '2026-09-03T09:00:00Z', '2026-09-03T12:00:00Z', 4500),
+    ]
+  );
+  const historicalReport = buildPropEvaluationBatchReport(bt, [activeV1], {
+    ownerId: trader.uid,
+    evaluatedAtUtc: '2026-09-10T00:00:00.000Z',
+  });
+  assert.equal(historicalReport.results[0].profileSnapshot.version, 1);
+  assert.equal(historicalReport.results[0].profileSnapshot.dailyLossLimitPct, 4);
+
+  // Admin replaces active configuration with v2 (stricter 2% daily drawdown)
+  const replaced = saveLocalEvaluationProfile({
+    actor: admin,
+    profile: { ...activeV1, dailyLossLimitPct: 2 },
+    mode: 'replace_version',
+    changeSummary: 'Tighten daily loss limit to 2%',
+    storageOverride: storage,
+  });
+  assert.equal(replaced.profile.version, 2);
+
+  // Immutable v1 version snapshot & historical report v1 snapshot remain uncorrupted
+  const versions = listLocalEvaluationProfileVersions('sim_req_balanced', admin, storage);
+  const v1Rec = versions.find((v) => v.version === 1)!;
+  const v2Rec = versions.find((v) => v.version === 2)!;
+  assert.equal(v1Rec.publicationStatus, 'superseded');
+  assert.equal(v1Rec.snapshot.dailyLossLimitPct, 4);
+  assert.equal(v2Rec.publicationStatus, 'published');
+  assert.equal(v2Rec.snapshot.dailyLossLimitPct, 2);
+  assert.equal(historicalReport.results[0].profileSnapshot.version, 1);
+  assert.equal(historicalReport.results[0].profileSnapshot.dailyLossLimitPct, 4);
+});
+
+test('19. Lossless evaluation history preserves >15 reports and >1000 timeline points without truncation, and QuotaExceededError is non-destructive', () => {
+  const storage = createMemoryStorage();
+  const points: EquityPoint[] = [];
+  const start = Date.parse('2026-01-01T00:00:00Z');
+  for (let i = 0; i < 1200; i++) {
+    const eq = 100_000 + i * 7;
+    points.push({ time: start + i * 3600_000, balance: eq, equity: eq, drawdownAbs: 0, drawdownPct: 0 });
+  }
+  const bt = makeBacktestResult([], [
+    makeTrade('T1', '2026-01-02T10:00:00Z', '2026-01-03T10:00:00Z', 4000),
+  ]);
+  bt.equityCurve = points;
+
+  const manyReports = Array.from({ length: 20 }, (_, idx) =>
+    buildPropEvaluationBatchReport(bt, [makeProfile({ id: `p_${idx}` })], {
+      ownerId: 'user_lossless',
+      sourceRunId: `pass_${idx + 1}`,
+      sourcePassNumber: idx + 1,
+      evaluatedAtUtc: `2026-09-${String(idx + 1).padStart(2, '0')}T12:00:00.000Z`,
+    })
+  );
+
+  const saveOk = savePropEvaluationStore(
+    'user_lossless',
+    'strat_prop_1',
+    {
+      selectedProfileIds: ['p_0'],
+      savedReports: manyReports,
+      activeReportId: manyReports[0].id,
+    },
+    storage
+  );
+  assert.equal(saveOk.ok, true);
+
+  const reloaded = loadPropEvaluationStore('user_lossless', 'strat_prop_1', storage);
+  assert.equal(reloaded.status, 'loaded');
+  assert.equal(reloaded.state.savedReports.length, 20);
+  assert.equal(reloaded.state.savedReports[0].results[0].timeline.length, 1200);
+
+  // Simulate QuotaExceededError on next write -> existing 20 reports remain untouched in storage
+  const quotaStorage: StorageLike = {
+    getItem: (k) => storage.getItem(k),
+    removeItem: (k) => storage.removeItem(k),
+    setItem: () => {
+      const err = new Error('QuotaExceededError');
+      (err as Error & { name: string }).name = 'QuotaExceededError';
+      throw err;
+    },
+  };
+  const extraReport = buildPropEvaluationBatchReport(bt, [makeProfile({ id: 'p_21' })], {
+    ownerId: 'user_lossless',
+    evaluatedAtUtc: '2026-09-29T12:00:00.000Z',
+  });
+  const saveFail = savePropEvaluationStore(
+    'user_lossless',
+    'strat_prop_1',
+    {
+      selectedProfileIds: ['p_0'],
+      savedReports: [extraReport, ...manyReports],
+      activeReportId: extraReport.id,
+    },
+    quotaStorage
+  );
+  assert.equal(saveFail.ok, false);
+  assert.equal(saveFail.quotaExceeded, true);
+  assert.equal(loadPropEvaluationStore('user_lossless', 'strat_prop_1', storage).state.savedReports.length, 20);
+
+  // Merge helper deduplicates while preserving both local + cloud items
+  const merged = mergeEvaluationReportHistory(manyReports, [extraReport]);
+  assert.equal(merged.length, 21);
+});
+
+test('20. Strict evaluation identity matching prevents stale report bleed-through when switching Optimizer passes', () => {
+  const pass1Bt = makeBacktestResult(
+    [
+      { iso: '2026-09-01T00:00:00Z', balance: 100_000, equity: 100_000 },
+      { iso: '2026-09-02T12:00:00Z', balance: 109_000, equity: 109_000 },
+    ],
+    [makeTrade('T1', '2026-09-01T09:00:00Z', '2026-09-02T12:00:00Z', 9000)],
+    { id: 'BT-PASS-1' }
+  );
+  const pass2Bt = makeBacktestResult(
+    [
+      { iso: '2026-09-01T00:00:00Z', balance: 100_000, equity: 100_000 },
+      { iso: '2026-09-02T12:00:00Z', balance: 96_000, equity: 96_000 },
+    ],
+    [makeTrade('T2', '2026-09-01T09:00:00Z', '2026-09-02T12:00:00Z', -4000)],
+    {
+      id: 'BT-PASS-2',
+      config: {
+        ...pass1Bt.config,
+        params: { fast: 20, slow: 60 },
+      },
+    }
+  );
+
+  const reportPass1 = buildPropEvaluationBatchReport(pass1Bt, DEFAULT_PROP_EVALUATION_PROFILES.slice(0, 2), {
+    ownerId: 'trader_1',
+    sourceBacktestResultId: pass1Bt.id,
+    sourcePassNumber: 1,
+  });
+
+  assert.equal(
+    matchesEvaluationResultIdentity(reportPass1, pass1Bt, 'strat_prop_1', 'trader_1'),
+    true
+  );
+  assert.equal(
+    matchesEvaluationResultIdentity(reportPass1, pass2Bt, 'strat_prop_1', 'trader_1'),
+    false
+  );
+  assert.equal(
+    matchesEvaluationResultIdentity(reportPass1, pass1Bt, 'strat_prop_1', 'other_user'),
+    false
+  );
 });

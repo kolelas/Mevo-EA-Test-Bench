@@ -154,6 +154,91 @@ function canUserAccess(opts: {
     return { allowed: true, reason: 'owner/admin generation chunk access' };
   }
 
+  if (collection === 'evaluation_profiles') {
+    if (op === 'get' || op === 'list') {
+      if (isAdmin) return { allowed: true, reason: 'admin profile read' };
+      if (existing?.status === 'active') return { allowed: true, reason: 'active public profile' };
+      return { allowed: false, reason: 'PERMISSION_DENIED: ordinary users cannot read draft/inactive/archived profiles' };
+    }
+    if (!isAdmin) {
+      return { allowed: false, reason: 'PERMISSION_DENIED: only admins may mutate evaluation profiles' };
+    }
+    return { allowed: true, reason: 'admin profile mutation' };
+  }
+
+  if (collection === 'evaluation_profile_versions') {
+    if (op === 'delete') {
+      return { allowed: false, reason: 'PERMISSION_DENIED: immutable version history cannot be deleted' };
+    }
+    if (op === 'get' || op === 'list') {
+      if (isAdmin) return { allowed: true, reason: 'admin version read' };
+      if (existing?.publicationStatus === 'published' && existing?.parentStatus === 'active') {
+        return { allowed: true, reason: 'published active version read' };
+      }
+      return { allowed: false, reason: 'PERMISSION_DENIED: non-admin cannot read non-published/draft versions' };
+    }
+    if (!isAdmin) {
+      return { allowed: false, reason: 'PERMISSION_DENIED: only admins may create/update profile versions' };
+    }
+    return { allowed: true, reason: 'admin version write' };
+  }
+
+  if (collection === 'evaluation_profile_requests') {
+    if (op === 'get' || op === 'list') {
+      if (isAdmin || existing?.ownerId === auth.uid) {
+        return { allowed: true, reason: 'owner or admin request read' };
+      }
+      return { allowed: false, reason: 'PERMISSION_DENIED: cross-user request read denied' };
+    }
+    if (op === 'create' && incoming) {
+      if (
+        incoming.ownerId !== auth.uid ||
+        incoming.requesterEmail !== auth.email ||
+        incoming.status !== 'submitted'
+      ) {
+        return { allowed: false, reason: 'PERMISSION_DENIED: forged owner/email or non-submitted status rejected' };
+      }
+      if (
+        typeof incoming.websiteReference === 'string' &&
+        incoming.websiteReference.length > 0 &&
+        !/^https?:\/\//.test(incoming.websiteReference)
+      ) {
+        return { allowed: false, reason: 'PERMISSION_DENIED: unsafe URL scheme rejected' };
+      }
+      if (incoming.linkedProfileId != null || incoming.linkedVersionId != null || incoming.completedAtUtc != null) {
+        return { allowed: false, reason: 'PERMISSION_DENIED: ordinary user cannot pre-link or complete requests' };
+      }
+      return { allowed: true, reason: 'verified requester submit' };
+    }
+    if (op === 'update' || op === 'delete') {
+      return isAdmin
+        ? { allowed: true, reason: 'admin request management' }
+        : { allowed: false, reason: 'PERMISSION_DENIED: ordinary users cannot update or approve requests' };
+    }
+  }
+
+  if (collection === 'evaluation_profile_admin_notes') {
+    return isAdmin
+      ? { allowed: true, reason: 'admin note access' }
+      : { allowed: false, reason: 'PERMISSION_DENIED: internal admin notes are admin-only' };
+  }
+
+  if (collection === 'evaluation_profile_audit_logs') {
+    if (op === 'update' || op === 'delete') {
+      return { allowed: false, reason: 'PERMISSION_DENIED: audit logs are append-only' };
+    }
+    return isAdmin
+      ? { allowed: true, reason: 'admin audit access' }
+      : { allowed: false, reason: 'PERMISSION_DENIED: audit logs are admin-only' };
+  }
+
+  if (collection === 'user_evaluation_reports' || collection === 'user_evaluation_report_chunks') {
+    if (!targetUserId || auth.uid !== targetUserId) {
+      return { allowed: false, reason: 'PERMISSION_DENIED: evaluation report owner isolation' };
+    }
+    return { allowed: true, reason: 'owner evaluation report access' };
+  }
+
   if (collection === 'admin_config' || collection === 'supervisor_logs') {
     return isAdmin ? { allowed: true, reason: 'admin' } : { allowed: false, reason: 'PERMISSION_DENIED: admin-only resource' };
   }
@@ -404,4 +489,103 @@ test('Firestore Rules Structure & Dirty Dozen Security TDD', () => {
   assert.ok(rulesContent.includes("'chunkIndex', 'chunkType', 'count', 'runs', 'fingerprints', 'updatedAt'"));
   assert.ok(rulesContent.includes('allow get: if isValidId(userId) && isValidId(strategyId) && isValidId(chunkId)'));
   assert.ok(rulesContent.includes("get(/databases/$(database)/documents/users/$(userId)/optimisations/$(strategyId)/generations/$(generationId)).data.status == 'staging'"));
+
+  // Batch 12.5: Evaluation Profile Governance, Profile Requests, Admin Notes, Audit Logs & Reports Rules
+  assert.ok(rulesContent.includes('match /evaluation_profiles/{profileId}'));
+  assert.ok(rulesContent.includes('match /versions/{versionId}'));
+  assert.ok(rulesContent.includes('match /evaluation_profile_requests/{requestId}'));
+  assert.ok(rulesContent.includes('match /evaluation_profile_admin_notes/{noteId}'));
+  assert.ok(rulesContent.includes('match /evaluation_profile_audit_logs/{logId}'));
+  assert.ok(rulesContent.includes('match /evaluation_reports/{reportId}'));
+  assert.ok(rulesContent.includes('isValidEvaluationProfile'));
+  assert.ok(rulesContent.includes('isValidEvaluationProfileVersion'));
+  assert.ok(rulesContent.includes('isValidEvaluationProfileRequest'));
+  assert.ok(rulesContent.includes('isValidEvaluationAdminNote'));
+  assert.ok(rulesContent.includes('isValidEvaluationAuditLog'));
+  assert.ok(rulesContent.includes('isValidUserEvaluationReport'));
+  assert.ok(rulesContent.includes('isValidUserEvaluationReportChunk'));
+  assert.ok(rulesContent.includes("data.websiteReference.matches('^https?://.*')"));
+
+  // Ordinary users blocked from writing/activating evaluation profiles, reading drafts, reading admin notes, or mutating requests
+  assert.equal(
+    canUserAccess({ collection: 'evaluation_profiles', op: 'create', auth: trader, docId: 'sim_evil' }).allowed,
+    false
+  );
+  assert.equal(
+    canUserAccess({ collection: 'evaluation_profiles', op: 'get', auth: trader, docId: 'sim_draft', existing: { status: 'draft' } }).allowed,
+    false
+  );
+  assert.equal(
+    canUserAccess({ collection: 'evaluation_profiles', op: 'get', auth: trader, docId: 'sim_active', existing: { status: 'active' } }).allowed,
+    true
+  );
+  assert.equal(
+    canUserAccess({ collection: 'evaluation_profile_versions', op: 'delete', auth: realAdmin, docId: 'v1' }).allowed,
+    false
+  );
+  assert.equal(
+    canUserAccess({ collection: 'evaluation_profile_admin_notes', op: 'list', auth: trader }).allowed,
+    false
+  );
+  assert.equal(
+    canUserAccess({ collection: 'evaluation_profile_admin_notes', op: 'list', auth: realAdmin }).allowed,
+    true
+  );
+  assert.equal(
+    canUserAccess({ collection: 'evaluation_profile_audit_logs', op: 'update', auth: realAdmin, docId: 'log_1' }).allowed,
+    false
+  );
+  assert.equal(
+    canUserAccess({
+      collection: 'evaluation_profile_requests',
+      op: 'create',
+      auth: trader,
+      docId: 'req_1',
+      incoming: {
+        ownerId: 'trader_1',
+        requesterEmail: 'trader@example.com',
+        status: 'approved',
+        websiteReference: 'https://example.com',
+      },
+    }).allowed,
+    false
+  );
+  assert.equal(
+    canUserAccess({
+      collection: 'evaluation_profile_requests',
+      op: 'create',
+      auth: trader,
+      docId: 'req_1',
+      incoming: {
+        ownerId: 'trader_1',
+        requesterEmail: 'trader@example.com',
+        status: 'submitted',
+        websiteReference: 'javascript:alert(1)',
+      },
+    }).allowed,
+    false
+  );
+  assert.equal(
+    canUserAccess({
+      collection: 'evaluation_profile_requests',
+      op: 'create',
+      auth: trader,
+      docId: 'req_1',
+      incoming: {
+        ownerId: 'trader_1',
+        requesterEmail: 'trader@example.com',
+        status: 'submitted',
+        websiteReference: 'https://example.com/rules',
+      },
+    }).allowed,
+    true
+  );
+  assert.equal(
+    canUserAccess({ collection: 'user_evaluation_reports', op: 'get', auth: trader, targetUserId: 'trader_2', docId: 'r1' }).allowed,
+    false
+  );
+  assert.equal(
+    canUserAccess({ collection: 'user_evaluation_reports', op: 'get', auth: trader, targetUserId: 'trader_1', docId: 'r1' }).allowed,
+    true
+  );
 });

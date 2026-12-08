@@ -970,6 +970,7 @@ export type AppSection =
   | 'optimisation'
   | 'analytics'
   | 'admin-archive'
+  | 'admin-evaluation'
   | 'supervisor'
   | 'roadmap';
 
@@ -1076,6 +1077,18 @@ export type PropEvaluationDailyLossBasis = 'balance' | 'equity' | 'max_balance_e
 
 export type PropEvaluationOverallLossBasis = 'initial_balance' | 'trailing_high_water';
 
+export type PropEvaluationOverallBreachBasis = 'equity' | 'balance' | 'min_balance_equity';
+
+export type PropEvaluationProfileStatus = 'draft' | 'active' | 'inactive' | 'archived';
+
+export type PropEvaluationProfileCategory =
+  | 'two_step'
+  | 'one_step'
+  | 'sprint'
+  | 'consistency'
+  | 'swing'
+  | 'custom_fictional';
+
 export type PropEvaluationStatus = 'passed' | 'failed' | 'compliant_ended' | 'incomplete';
 
 export type PropEvaluationFailureCategory =
@@ -1088,26 +1101,153 @@ export type PropEvaluationFailureCategory =
   | 'incomplete_data'
   | 'invalid_profile';
 
+export interface PropEvaluationRuleToggles {
+  dailyLossEnabled?: boolean;
+  overallLossEnabled?: boolean;
+  profitObjectiveEnabled?: boolean;
+  minTradingDaysEnabled?: boolean;
+  minTradesEnabled?: boolean;
+  consistencyEnabled?: boolean;
+  recoveryEnabled?: boolean;
+  durationLimitEnabled?: boolean;
+}
+
+export interface PropEvaluationRuleDescriptions {
+  daily?: string;
+  overall?: string;
+  profit?: string;
+  consistency?: string;
+  recovery?: string;
+  duration?: string;
+}
+
+export interface PropEvaluationStagedObjectives {
+  phase1Pct: number;
+  phase2Pct?: number | null;
+}
+
 export interface PropEvaluationProfile {
   id: string;
   name: string;
   description?: string;
+  category?: PropEvaluationProfileCategory;
+  status?: PropEvaluationProfileStatus;
+  version?: number;
+  versionId?: string;
+  createdAtUtc?: string;
+  updatedAtUtc?: string;
+  effectiveDateUtc?: string | null;
+  publishedAtUtc?: string | null;
+  createdByAdminId?: string;
+  updatedByAdminId?: string;
+  usageCount?: number;
   isFictional: true;
   initialBalance: number;
+  accountCurrency?: string;
+  startingEquity?: number;
+  startingBalance?: number;
+  scalingFactor?: number;
+  accountMetadata?: string;
   maxCalendarDays: number | null;
   maxTradingDays: number | null;
   dailyLossLimitPct: number;
   dailyLossBasis: PropEvaluationDailyLossBasis;
+  dailyResetBoundaryMode?: 'calendar_day' | 'session_cutoff';
   maxOverallLossPct: number;
   overallLossBasis: PropEvaluationOverallLossBasis;
+  overallBreachBasis?: PropEvaluationOverallBreachBasis;
+  overallTrailingLockAtInitial?: boolean;
   profitObjectivePct: number;
+  stagedObjectives?: PropEvaluationStagedObjectives | null;
+  completionConditionMode?: 'all_required_rules' | 'profit_and_min_days_only';
   minTradingDays: number;
   minTrades: number;
   maxSingleDayProfitSharePct: number | null;
+  consistencyMethod?: 'positive_day_share' | 'net_profit_share';
   recoveryRequiredAfterWarningPct: number | null;
+  warningThresholdPct?: number | null;
+  tradingDayDefinition?: 'entry_or_exit_trade' | 'closed_trade_day';
+  rulePriority?: 'loss_before_profit' | 'strict_chronological';
+  ruleToggles?: PropEvaluationRuleToggles;
+  ruleDescriptions?: PropEvaluationRuleDescriptions;
   resetTimezone: string;
   resetHourLocal: number;
-  sourceTag?: 'preset' | 'custom';
+  sourceTag?: 'preset' | 'admin' | 'custom';
+}
+
+export interface PropEvaluationProfileVersion {
+  versionId: string;
+  profileId: string;
+  version: number;
+  publicationStatus: 'draft' | 'published' | 'superseded' | 'archived';
+  publishedAtUtc: string | null;
+  createdAtUtc: string;
+  publishedByAdminId: string;
+  changeSummary?: string;
+  snapshot: PropEvaluationProfile;
+}
+
+export type PropEvaluationRequestStatus =
+  | 'submitted'
+  | 'under_review'
+  | 'approved'
+  | 'rejected'
+  | 'more_info_required';
+
+export interface PropEvaluationProfileRequest {
+  id: string;
+  ownerId: string;
+  requesterDisplayName: string;
+  requesterEmail: string;
+  requestedName: string;
+  reason: string;
+  websiteReference: string;
+  additionalInfo: string;
+  submittedAtUtc: string;
+  updatedAtUtc: string;
+  status: PropEvaluationRequestStatus;
+  statusMessageToUser?: string;
+  linkedProfileId?: string | null;
+  linkedVersionId?: string | null;
+  completedAtUtc?: string | null;
+}
+
+export interface PropEvaluationAdminNoteRecord {
+  id: string;
+  targetType: 'profile' | 'request';
+  targetId: string;
+  adminNotes: string;
+  updatedAtUtc: string;
+  updatedByAdminId: string;
+}
+
+export type PropEvaluationAuditAction =
+  | 'profile_created'
+  | 'profile_updated_draft'
+  | 'profile_duplicated'
+  | 'profile_version_replaced'
+  | 'profile_activated'
+  | 'profile_deactivated'
+  | 'profile_archived'
+  | 'request_reviewed'
+  | 'request_more_info'
+  | 'request_approved'
+  | 'request_rejected'
+  | 'request_completed';
+
+export interface PropEvaluationAuditLogEntry {
+  id: string;
+  adminUid: string;
+  action: PropEvaluationAuditAction;
+  profileId: string;
+  profileName?: string;
+  previousVersion: number | null;
+  newVersion: number | null;
+  changedParameters: string[];
+  timestampUtc: string;
+  publicationStatus: string;
+  requestId?: string | null;
+  note?: string;
 }
 
 export type PropEvaluationEventType =
@@ -1170,6 +1310,8 @@ export interface PropEvaluationDailySnapshot {
 export interface PropEvaluationRunResult {
   profileId: string;
   profileName: string;
+  profileVersion?: number;
+  profileVersionId?: string;
   profileSnapshot: PropEvaluationProfile;
   status: PropEvaluationStatus;
   failureReason: string | null;
@@ -1221,6 +1363,7 @@ export interface PropEvaluationSummaryStats {
 
 export interface PropEvaluationBatchReport {
   id: string;
+  ownerId?: string;
   engineVersion: string;
   evaluatedAtUtc: string;
   strategyId: string;
@@ -1229,9 +1372,11 @@ export interface PropEvaluationBatchReport {
   timeframe: Timeframe;
   dateFrom: string;
   dateTo: string;
+  sourceBacktestResultId?: string | null;
   sourceRunId: string | null;
   sourcePassNumber: number | null;
   sourceConfigFingerprint: string;
+  profileVersionSetKey?: string;
   datasetProvider: string;
   datasetProvenanceType: DatasetProvenanceType;
   isSyntheticData: boolean;

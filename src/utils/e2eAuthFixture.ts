@@ -9,6 +9,7 @@ export interface E2eAuthFixtureEnv {
 }
 
 const LOCALHOST_HOSTNAMES = new Set(['localhost', '127.0.0.1']);
+export const E2E_ROLE_STORAGE_KEY = 'mevo_e2e_role_override';
 
 /**
  * Playwright / automated browser test authentication fixture guard.
@@ -24,19 +25,44 @@ export function isE2eAuthFixtureAllowed(env: E2eAuthFixtureEnv): boolean {
   return LOCALHOST_HOSTNAMES.has(normalizedHost);
 }
 
-export function createE2eFixtureUser(): { firebaseUser: User; profile: AuthUserProfile } {
+export function resolveE2eFixtureRole(): 'user' | 'admin' {
+  if (typeof window === 'undefined') return 'user';
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const paramRole = params.get('e2eRole');
+    if (paramRole === 'admin' || paramRole === 'user') {
+      window.localStorage?.setItem(E2E_ROLE_STORAGE_KEY, paramRole);
+      return paramRole;
+    }
+    const stored = window.localStorage?.getItem(E2E_ROLE_STORAGE_KEY);
+    if (stored === 'admin') return 'admin';
+  } catch {
+    return 'user';
+  }
+  return 'user';
+}
+
+export function createE2eFixtureUser(
+  roleOverride?: 'user' | 'admin'
+): { firebaseUser: User; profile: AuthUserProfile } {
+  const role = roleOverride ?? resolveE2eFixtureRole();
+  const isAdmin = role === 'admin';
+  const uid = isAdmin ? 'e2e_admin_1' : 'e2e_trader_1';
+  const email = isAdmin ? 'blacquebeat@gmail.com' : 'e2e@mevo.local';
+  const displayName = isAdmin ? 'E2E Quant Admin' : 'E2E Quant Trader';
+
   const firebaseUser = {
-    uid: 'e2e_trader_1',
-    email: 'e2e@mevo.local',
-    displayName: 'E2E Quant Trader',
+    uid,
+    email,
+    displayName,
     emailVerified: true,
   } as unknown as User;
 
   const profile: AuthUserProfile = {
-    uid: 'e2e_trader_1',
-    email: 'e2e@mevo.local',
-    displayName: 'E2E Quant Trader',
-    role: 'user',
+    uid,
+    email,
+    displayName,
+    role,
   };
 
   return { firebaseUser, profile };

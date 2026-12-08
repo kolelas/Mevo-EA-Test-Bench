@@ -1,36 +1,40 @@
 import type {
   PropEvaluationBatchReport,
   PropEvaluationProfile,
-  PropEvaluationTimelinePoint,
+  PropEvaluationRunResult,
 } from '../types/quant';
-import {
-  DEFAULT_PROP_EVALUATION_PROFILES,
-  validatePropEvaluationProfile,
-} from '../engine/propFirmEvaluator';
+import { DEFAULT_PROP_EVALUATION_PROFILES } from '../engine/propFirmEvaluator';
 import type { StorageLike } from './testingLoopCheckpointStore';
 
-export const PROP_EVAL_STORE_SCHEMA_VERSION = 1;
-const PROP_EVAL_PREFIX = 'mevo_prop_eval_v1';
-const MAX_SAVED_REPORTS = 15;
-const MAX_STORED_TIMELINE_POINTS = 360;
+export const PROP_EVALUATION_STORE_VERSION = 2;
 
 export interface PropEvaluationStoreState {
-  schemaVersion: number;
-  savedAtUtc: string;
-  profiles: PropEvaluationProfile[];
   selectedProfileIds: string[];
   savedReports: PropEvaluationBatchReport[];
   activeReportId: string | null;
 }
 
-export type PropEvaluationLoadResult =
-  | { status: 'empty'; state: PropEvaluationStoreState }
-  | { status: 'valid'; state: PropEvaluationStoreState }
-  | { status: 'corrupt'; state: PropEvaluationStoreState; reason: string }
-  | { status: 'incompatible_version'; state: PropEvaluationStoreState; reason: string };
+export interface PropEvaluationStoreEnvelope {
+  envelopeVersion: number;
+  updatedAtUtc: string;
+  selectedProfileIds: string[];
+  savedReports: PropEvaluationBatchReport[];
+  activeReportId: string | null;
+}
 
-function resolveStorage(override?: StorageLike | null): StorageLike | null {
-  if (override !== undefined) return override;
+export type PropEvaluationStoreLoadResult =
+  | { status: 'empty'; state: PropEvaluationStoreState }
+  | { status: 'loaded'; state: PropEvaluationStoreState }
+  | { status: 'corrupt'; reason: string; state: PropEvaluationStoreState }
+  | { status: 'incompatible_version'; reason: string; state: PropEvaluationStoreState };
+
+export interface PropEvaluationStoreSaveResult {
+  ok: boolean;
+  quotaExceeded?: boolean;
+  error?: string;
+}
+
+function resolveDefaultStorage(): StorageLike | null {
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
       return window.localStorage;
@@ -41,54 +45,57 @@ function resolveStorage(override?: StorageLike | null): StorageLike | null {
   return null;
 }
 
-export function buildPropEvaluationStorageKey(userKey: string, strategyId: string): string {
-  const safeUser = (userKey || 'local').replace(/[^a-zA-Z0-9._-]/g, '_');
-  const safeStrat = (strategyId || 'default').replace(/[^a-zA-Z0-9._-]/g, '_');
-  return `${PROP_EVAL_PREFIX}::${safeUser}::${safeStrat}`;
+export function buildPropEvaluationStorageKey(
+  userKey: string,
+  strategyId: string
+): string {
+  const safeUser = (userKey || 'local').trim() || 'local';
+  const safeStrategy = (strategyId || 'default').trim() || 'default';
+  return `mevo_prop_eval_v1::${safeUser}::${safeStrategy}`;
 }
 
-export function createDefaultPropEvaluationStoreState(): PropEvaluationStoreState {
-  const defaults = DEFAULT_PROP_EVALUATION_PROFILES.map((p) => ({ ...p }));
+export function createDefaultPropEvaluationStoreState(
+  availableProfiles: PropEvaluationProfile[] = DEFAULT_PROP_EVALUATION_PROFILES
+): PropEvaluationStoreState {
+  const activeDefaults = availableProfiles.filter(
+    (p) => !p.status || p.status === 'active'
+  );
+  const base = activeDefaults.length > 0 ? activeDefaults : DEFAULT_PROP_EVALUATION_PROFILES;
   return {
-    schemaVersion: PROP_EVAL_STORE_SCHEMA_VERSION,
-    savedAtUtc: '',
-    profiles: defaults,
-    selectedProfileIds: defaults.map((p) => p.id),
+    selectedProfileIds: base.map((p) => p.id),
     savedReports: [],
     activeReportId: null,
   };
 }
 
-function compactTimelineForStorage(
-  timeline: PropEvaluationTimelinePoint[],
-  maxPoints = MAX_STORED_TIMELINE_POINTS
-): PropEvaluationTimelinePoint[] {
-  if (!Array.isArray(timeline) || timeline.length <= maxPoints) return timeline || [];
-  const step = (timeline.length - 1) / (maxPoints - 1);
-  const pickedIndices = new Set<number>([0, timeline.length - 1]);
-  for (let k = 1; k < maxPoints - 1; k++) {
-    pickedIndices.add(Math.round(k * step));
-  }
-  // Always keep max equity peak and deepest drawdown trough
-  let peakIdx = 0;
-  let maxDdIdx = 0;
-  for (let i = 1; i < timeline.length; i++) {
-    if (timeline[i].scaledEquity > timeline[peakIdx].scaledEquity) peakIdx = i;
-    if (timeline[i].overallDrawdownPct > timeline[maxDdIdx].overallDrawdownPct) maxDdIdx = i;
-  }
-  pickedIndices.add(peakIdx);
-  pickedIndices.add(maxDdIdx);
-  return Array.from(pickedIndices)
-    .sort((a, b) => a - b)
-    .map((idx) => timeline[idx]);
+function isQuotaExceededError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const anyErr = err as { name?: string; code?: number; message?: string };
+  return (
+    anyErr.name === 'QuotaExceededError' ||
+    anyErr.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+    anyErr.code === 22 ||
+    anyErr.code === 1014 ||
+    Boolean(anyErr.message && anyErr.message.toLowerCase().includes('quota'))
+  );
 }
 
-function sanitizeReportForStorage(report: PropEvaluationBatchReport): PropEvaluationBatchReport {
+/**
+ * Losslessly clone a batch report for local persistence — preserves EVERY timeline point,
+ * daily snapshot, event, and exact profileSnapshot used during simulation.
+ */
+function preserveLosslessReportForStorage(
+  report: PropEvaluationBatchReport
+): PropEvaluationBatchReport {
   return {
     ...report,
-    results: report.results.map((r) => ({
+    results: report.results.map((r: PropEvaluationRunResult) => ({
       ...r,
-      timeline: compactTimelineForStorage(r.timeline),
+      profileSnapshot: { ...r.profileSnapshot },
+      timeline: [...r.timeline],
+      dailySnapshots: [...r.dailySnapshots],
+      events: [...r.events],
+      validationErrors: [...r.validationErrors],
     })),
   };
 }
@@ -96,46 +103,40 @@ function sanitizeReportForStorage(report: PropEvaluationBatchReport): PropEvalua
 export function savePropEvaluationStore(
   userKey: string,
   strategyId: string,
-  state: Omit<PropEvaluationStoreState, 'schemaVersion' | 'savedAtUtc'>,
+  state: PropEvaluationStoreState,
   storageOverride?: StorageLike | null
-): { ok: boolean; error?: string } {
-  const store = resolveStorage(storageOverride);
-  if (!store) return { ok: false, error: 'Browser localStorage is unavailable.' };
+): PropEvaluationStoreSaveResult {
+  const storage = storageOverride === undefined ? resolveDefaultStorage() : storageOverride;
+  if (!storage) {
+    return { ok: false, error: 'Browser localStorage is unavailable.' };
+  }
 
-  const compactedReports = state.savedReports
-    .slice(0, MAX_SAVED_REPORTS)
-    .map(sanitizeReportForStorage);
-
-  const payload: PropEvaluationStoreState = {
-    schemaVersion: PROP_EVAL_STORE_SCHEMA_VERSION,
-    savedAtUtc: new Date().toISOString(),
-    profiles: state.profiles,
-    selectedProfileIds: state.selectedProfileIds,
-    savedReports: compactedReports,
+  const key = buildPropEvaluationStorageKey(userKey, strategyId);
+  const envelope: PropEvaluationStoreEnvelope = {
+    envelopeVersion: PROP_EVALUATION_STORE_VERSION,
+    updatedAtUtc: new Date().toISOString(),
+    selectedProfileIds: [...state.selectedProfileIds],
+    savedReports: state.savedReports.map((r) => preserveLosslessReportForStorage(r)),
     activeReportId: state.activeReportId,
   };
 
   try {
-    store.setItem(buildPropEvaluationStorageKey(userKey, strategyId), JSON.stringify(payload));
+    storage.setItem(key, JSON.stringify(envelope));
     return { ok: true };
   } catch (err) {
-    // Fallback: keep fewer historical reports if quota tight
-    try {
-      const trimmedPayload: PropEvaluationStoreState = {
-        ...payload,
-        savedReports: compactedReports.slice(0, 3),
-      };
-      store.setItem(
-        buildPropEvaluationStorageKey(userKey, strategyId),
-        JSON.stringify(trimmedPayload)
-      );
-      return { ok: true };
-    } catch {
+    // Non-destructive handling: never overwrite or truncate existing historical reports on quota error
+    if (isQuotaExceededError(err)) {
       return {
         ok: false,
-        error: err instanceof Error ? err.message : 'Unable to save Prop Firm Evaluation history.',
+        quotaExceeded: true,
+        error:
+          'Local browser storage quota reached. Existing evaluation history was preserved untouched; new report remains in active memory and cloud history (when signed in). Export JSON to archive locally.',
       };
     }
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Unable to save evaluation history.',
+    };
   }
 }
 
@@ -143,82 +144,94 @@ export function loadPropEvaluationStore(
   userKey: string,
   strategyId: string,
   storageOverride?: StorageLike | null
-): PropEvaluationLoadResult {
-  const store = resolveStorage(storageOverride);
+): PropEvaluationStoreLoadResult {
   const fallback = createDefaultPropEvaluationStoreState();
-  if (!store) return { status: 'empty', state: fallback };
+  const storage = storageOverride === undefined ? resolveDefaultStorage() : storageOverride;
+  if (!storage) return { status: 'empty', state: fallback };
 
-  const raw = store.getItem(buildPropEvaluationStorageKey(userKey, strategyId));
+  const key = buildPropEvaluationStorageKey(userKey, strategyId);
+  let raw: string | null = null;
+  try {
+    raw = storage.getItem(key);
+  } catch {
+    return { status: 'empty', state: fallback };
+  }
   if (!raw) return { status: 'empty', state: fallback };
 
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
-  } catch {
+  } catch (err) {
     return {
       status: 'corrupt',
+      reason: `Stored evaluation configuration JSON is unreadable (${err instanceof Error ? err.message : 'parse error'}).`,
       state: fallback,
-      reason: 'Saved Prop Firm Evaluation history JSON is malformed or truncated.',
     };
   }
 
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+  if (!parsed || typeof parsed !== 'object') {
     return {
       status: 'corrupt',
+      reason: 'Stored evaluation store root payload is not an object.',
       state: fallback,
-      reason: 'Saved Prop Firm Evaluation payload is invalid.',
     };
   }
 
-  const rec = parsed as Partial<PropEvaluationStoreState>;
+  const obj = parsed as Partial<PropEvaluationStoreEnvelope> & {
+    profiles?: PropEvaluationProfile[];
+  };
   if (
-    typeof rec.schemaVersion === 'number' &&
-    Number.isInteger(rec.schemaVersion) &&
-    rec.schemaVersion > PROP_EVAL_STORE_SCHEMA_VERSION
+    typeof obj.envelopeVersion === 'number' &&
+    obj.envelopeVersion > PROP_EVALUATION_STORE_VERSION
   ) {
     return {
       status: 'incompatible_version',
+      reason: `Stored evaluation format v${obj.envelopeVersion} is newer than supported v${PROP_EVALUATION_STORE_VERSION}.`,
       state: fallback,
-      reason: `Saved Prop Evaluation schema v${rec.schemaVersion} is newer than supported v${PROP_EVAL_STORE_SCHEMA_VERSION}.`,
     };
   }
 
-  if (!Array.isArray(rec.profiles) || !Array.isArray(rec.savedReports)) {
-    return {
-      status: 'corrupt',
-      state: fallback,
-      reason: 'Saved Prop Evaluation state is missing profiles or savedReports arrays.',
-    };
-  }
-
-  const validProfiles = rec.profiles.filter((p) => validatePropEvaluationProfile(p).valid);
-  const profiles = validProfiles.length > 0 ? validProfiles : fallback.profiles;
-  const profileIdSet = new Set(profiles.map((p) => p.id));
-  const selectedIds = Array.isArray(rec.selectedProfileIds)
-    ? rec.selectedProfileIds.filter((id) => typeof id === 'string' && profileIdSet.has(id))
-    : profiles.map((p) => p.id);
-
-  const savedReports = rec.savedReports.filter(
-    (r): r is PropEvaluationBatchReport =>
-      Boolean(r && typeof r === 'object' && typeof r.id === 'string' && Array.isArray(r.results))
-  );
-
-  const activeReportId =
-    typeof rec.activeReportId === 'string' && savedReports.some((r) => r.id === rec.activeReportId)
-      ? rec.activeReportId
-      : savedReports[0]?.id ?? null;
+  const savedReports = Array.isArray(obj.savedReports) ? obj.savedReports : [];
+  const validSelected = Array.isArray(obj.selectedProfileIds)
+    ? obj.selectedProfileIds.filter((id): id is string => typeof id === 'string')
+    : fallback.selectedProfileIds;
 
   return {
-    status: 'valid',
+    status: 'loaded',
     state: {
-      schemaVersion: PROP_EVAL_STORE_SCHEMA_VERSION,
-      savedAtUtc: typeof rec.savedAtUtc === 'string' ? rec.savedAtUtc : '',
-      profiles,
-      selectedProfileIds: selectedIds.length > 0 ? selectedIds : profiles.map((p) => p.id),
+      selectedProfileIds:
+        validSelected.length > 0 ? validSelected : fallback.selectedProfileIds,
       savedReports,
-      activeReportId,
+      activeReportId:
+        typeof obj.activeReportId === 'string' &&
+        savedReports.some((r) => r.id === obj.activeReportId)
+          ? obj.activeReportId
+          : null,
     },
   };
+}
+
+export function mergeEvaluationReportHistory(
+  localReports: PropEvaluationBatchReport[],
+  cloudReports: PropEvaluationBatchReport[]
+): PropEvaluationBatchReport[] {
+  const byId = new Map<string, PropEvaluationBatchReport>();
+  for (const r of [...cloudReports, ...localReports]) {
+    if (!r || !r.id) continue;
+    const existing = byId.get(r.id);
+    if (!existing) {
+      byId.set(r.id, r);
+    } else {
+      const existingLen = existing.results.reduce((s, item) => s + item.timeline.length, 0);
+      const nextLen = r.results.reduce((s, item) => s + item.timeline.length, 0);
+      if (nextLen > existingLen || r.evaluatedAtUtc > existing.evaluatedAtUtc) {
+        byId.set(r.id, r);
+      }
+    }
+  }
+  return Array.from(byId.values()).sort((a, b) =>
+    b.evaluatedAtUtc.localeCompare(a.evaluatedAtUtc)
+  );
 }
 
 export function clearPropEvaluationStore(
@@ -226,7 +239,11 @@ export function clearPropEvaluationStore(
   strategyId: string,
   storageOverride?: StorageLike | null
 ): void {
-  const store = resolveStorage(storageOverride);
-  if (!store) return;
-  store.removeItem(buildPropEvaluationStorageKey(userKey, strategyId));
+  const storage = storageOverride === undefined ? resolveDefaultStorage() : storageOverride;
+  if (!storage) return;
+  try {
+    storage.removeItem(buildPropEvaluationStorageKey(userKey, strategyId));
+  } catch {
+    // ignore storage errors
+  }
 }

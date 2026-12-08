@@ -1,21 +1,21 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUpDown,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Clock,
-  Copy,
   Download,
-  Edit3,
+  FilePlus2,
   History,
   Info,
+  ListFilter,
   Play,
-  Plus,
-  RotateCcw,
+  RefreshCw,
   Search,
   ShieldCheck,
   Square,
-  Trash2,
   XCircle,
 } from 'lucide-react';
 import type {
@@ -23,27 +23,39 @@ import type {
   OptimisationRun,
   PropEvaluationBatchReport,
   PropEvaluationDailyLossBasis,
-  PropEvaluationOverallLossBasis,
   PropEvaluationProfile,
+  PropEvaluationProfileRequest,
+  PropEvaluationRequestStatus,
   PropEvaluationStatus,
 } from '../../types/quant';
 import {
-  COMMON_PROP_TIMEZONES,
   DEFAULT_PROP_EVALUATION_PROFILES,
   PROP_SIMULATION_DISCLAIMER,
   createUnconfiguredAffiliateResolver,
   evaluateBacktestAgainstProfilesAsync,
+  matchesEvaluationResultIdentity,
   sortAndFilterPropEvaluationResults,
   validateBacktestForPropEvaluation,
-  validatePropEvaluationProfile,
+  validateProfileRequestInput,
   type PropComparisonSortKey,
 } from '../../engine/propFirmEvaluator';
+import { computeConfigFingerprint } from '../../engine/workspaceHelpers';
 import {
   clearPropEvaluationStore,
   createDefaultPropEvaluationStoreState,
   loadPropEvaluationStore,
+  mergeEvaluationReportHistory,
   savePropEvaluationStore,
 } from '../../utils/propEvaluationStore';
+import {
+  fetchCloudUserEvaluationReports,
+  fetchEvaluationProfileRequests,
+  fetchEvaluationProfilesCatalog,
+  recordProfileSimulationUsage,
+  submitUserProfileRequest,
+  syncCloudUserEvaluationReport,
+  type GovernanceRuntimeContext,
+} from '../../utils/propGovernanceClient';
 import { downloadTextFile } from '../../engine/reportExports';
 import { PropEvaluationCharts } from './PropEvaluationCharts';
 
@@ -52,9 +64,15 @@ interface PropFirmEvaluationPanelProps {
   displayedWindowLabel: string;
   selectedRun: OptimisationRun | null;
   persistenceUserKey: string;
+  userEmail?: string;
+  userDisplayName?: string;
+  isAdmin?: boolean;
+  isE2eFixture?: boolean;
   strategyId: string;
   strategyName: string;
 }
+
+const HISTORY_PAGE_SIZE = 10;
 
 const STATUS_BADGE_MAP: Record<
   PropEvaluationStatus,
@@ -62,19 +80,45 @@ const STATUS_BADGE_MAP: Record<
 > = {
   passed: {
     label: 'PASSED',
-    badgeClass: 'bg-emerald-500/20 border-emerald-400/45 text-emerald-200',
+    badgeClass: 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200',
   },
   failed: {
     label: 'FAILED',
-    badgeClass: 'bg-rose-500/20 border-rose-400/45 text-rose-200',
+    badgeClass: 'bg-rose-500/20 border-rose-400/50 text-rose-200',
   },
   compliant_ended: {
     label: 'COMPLIANT ENDED',
-    badgeClass: 'bg-cyan-500/20 border-cyan-400/45 text-cyan-200',
+    badgeClass: 'bg-purple-500/25 border-purple-300/60 text-purple-100',
   },
   incomplete: {
     label: 'INCOMPLETE',
-    badgeClass: 'bg-amber-500/20 border-amber-400/45 text-amber-200',
+    badgeClass: 'bg-amber-500/20 border-amber-400/50 text-amber-200',
+  },
+};
+
+const REQUEST_STATUS_BADGE_MAP: Record<
+  PropEvaluationRequestStatus,
+  { label: string; badgeClass: string }
+> = {
+  submitted: {
+    label: 'SUBMITTED',
+    badgeClass: 'bg-purple-100 border-purple-300 text-purple-800',
+  },
+  under_review: {
+    label: 'UNDER REVIEW',
+    badgeClass: 'bg-indigo-100 border-indigo-300 text-indigo-800',
+  },
+  more_info_required: {
+    label: 'MORE INFO REQUIRED',
+    badgeClass: 'bg-amber-100 border-amber-300 text-amber-900',
+  },
+  approved: {
+    label: 'APPROVED',
+    badgeClass: 'bg-emerald-100 border-emerald-300 text-emerald-800',
+  },
+  rejected: {
+    label: 'REJECTED',
+    badgeClass: 'bg-rose-100 border-rose-300 text-rose-800',
   },
 };
 
@@ -100,6 +144,8 @@ function formatEventTypeLabel(type: string): string {
       return 'Duration Limit';
     case 'profit_target_reached':
       return 'Target Reached';
+    case 'profit_objective_reached':
+      return 'Target Reached';
     case 'evaluation_passed':
       return 'Passed';
     case 'evaluation_compliant_ended':
@@ -118,26 +164,67 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
   displayedWindowLabel,
   selectedRun,
   persistenceUserKey,
+  userEmail = 'trader@mevo.local',
+  userDisplayName = 'Trader',
+  isAdmin = false,
+  isE2eFixture = false,
   strategyId,
   strategyName,
 }) => {
-  const [profiles, setProfiles] = useState<PropEvaluationProfile[]>(() =>
-    DEFAULT_PROP_EVALUATION_PROFILES.map((p) => ({ ...p }))
+  const governanceCtx: GovernanceRuntimeContext = useMemo(
+    () => ({
+      actor: {
+        uid: persistenceUserKey || 'local',
+        email: userEmail,
+        displayName: userDisplayName,
+        isAdmin,
+      },
+      useCloud: Boolean(!isE2eFixture && persistenceUserKey && persistenceUserKey !== 'local'),
+    }),
+    [persistenceUserKey, userEmail, userDisplayName, isAdmin, isE2eFixture]
   );
+
+  // Admin-published active evaluation profiles (strictly read-only to ordinary users)
+  const [profiles, setProfiles] = useState<PropEvaluationProfile[]>(() =>
+    DEFAULT_PROP_EVALUATION_PROFILES.map((p) => ({ ...p, status: 'active' }))
+  );
+  const [profilesLoading, setProfilesLoading] = useState(false);
   const [selectedProfileIds, setSelectedProfileIds] = useState<string[]>(() =>
     DEFAULT_PROP_EVALUATION_PROFILES.map((p) => p.id)
   );
+  const [showProfilesDrawer, setShowProfilesDrawer] = useState(false);
+
+  // Saved evaluation reports history (unbounded, paginated)
   const [savedReports, setSavedReports] = useState<PropEvaluationBatchReport[]>([]);
   const [activeReportId, setActiveReportId] = useState<string | null>(null);
+  const [historyPage, setHistoryPage] = useState(1);
+  const [showHistoryDrawer, setShowHistoryDrawer] = useState(false);
   const [storeRecoveryNote, setStoreRecoveryNote] = useState<string | null>(null);
+  const [storageQuotaWarning, setStorageQuotaWarning] = useState<string | null>(null);
   const [hydratedKey, setHydratedKey] = useState<string | null>(null);
 
+  // User profile request state + own request history
+  const [showRequestForm, setShowRequestForm] = useState(false);
+  const [userRequests, setUserRequests] = useState<PropEvaluationProfileRequest[]>([]);
+  const [showRequestsDrawer, setShowRequestsDrawer] = useState(false);
+  const [reqName, setReqName] = useState('');
+  const [reqReason, setReqReason] = useState('');
+  const [reqWebsite, setReqWebsite] = useState('');
+  const [reqAdditionalInfo, setReqAdditionalInfo] = useState('');
+  const [reqErrors, setReqErrors] = useState<string[]>([]);
+  const [reqSubmitting, setReqSubmitting] = useState(false);
+  const [reqNotice, setReqNotice] = useState<string | null>(null);
+
+  // Evaluation runner state & monotonic race guard
   const [isEvaluating, setIsEvaluating] = useState(false);
   const [evalProgress, setEvalProgress] = useState<{ done: number; total: number }>({
     done: 0,
     total: 0,
   });
   const evalAbortRef = useRef<AbortController | null>(null);
+  const evalSeqRef = useRef(0);
+  const loadSeqRef = useRef(0);
+  const autoEvaluatedIdentitiesRef = useRef<Set<string>>(new Set());
 
   // Table filter, search & sort state
   const [statusFilter, setStatusFilter] = useState<PropEvaluationStatus | 'all'>('all');
@@ -147,118 +234,288 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
   const [inspectedProfileId, setInspectedProfileId] = useState<string | null>(null);
   const [detailTab, setDetailTab] = useState<'events' | 'daily'>('events');
 
-  // Profile editor state
-  const [showProfileManager, setShowProfileManager] = useState(false);
-  const [editingProfile, setEditingProfile] = useState<PropEvaluationProfile | null>(null);
-  const [profileFormErrors, setProfileFormErrors] = useState<string[]>([]);
-
   const affiliateResolver = useMemo(() => createUnconfiguredAffiliateResolver(), []);
   const verifiedPartners = useMemo(
     () => affiliateResolver.listVerifiedPartners(),
     [affiliateResolver]
   );
 
-  // Hydrate independent local store on strategy/user change
+  // Identity key uniquely binding the currently selected backtest/pass/window
+  const currentResultIdentityKey = useMemo(() => {
+    if (!displayedResult) return null;
+    const cfgFp = computeConfigFingerprint(displayedResult.config, displayedResult.config.strategyId);
+    const dsFp = displayedResult.dataQuality?.summary?.fingerprint || 'no_dataset_fp';
+    return `${persistenceUserKey}::${strategyId}::${displayedResult.id}::${cfgFp}::${dsFp}`;
+  }, [displayedResult, persistenceUserKey, strategyId]);
+
+  const reloadCatalogAndRequests = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+    setProfilesLoading(true);
+    try {
+      const [catalog, requests] = await Promise.all([
+        fetchEvaluationProfilesCatalog(governanceCtx),
+        fetchEvaluationProfileRequests(governanceCtx).catch(() => [] as PropEvaluationProfileRequest[]),
+      ]);
+      if (loadSeqRef.current !== seq) return;
+      const activeOnly = catalog.filter((p) => !p.status || p.status === 'active');
+      setProfiles(activeOnly);
+      setSelectedProfileIds((prev) => {
+        const activeIdSet = new Set(activeOnly.map((p) => p.id));
+        const kept = prev.filter((id) => activeIdSet.has(id));
+        return kept.length > 0 ? kept : activeOnly.map((p) => p.id);
+      });
+      setUserRequests(requests);
+    } finally {
+      if (loadSeqRef.current === seq) {
+        setProfilesLoading(false);
+      }
+    }
+  }, [governanceCtx]);
+
+  // Hydrate governance catalog + requests + lossless evaluation history on user/strategy switch
   useEffect(() => {
     evalAbortRef.current?.abort();
+    evalSeqRef.current += 1;
     const key = `${persistenceUserKey}::${strategyId}`;
+    setHydratedKey(null);
+    setActiveReportId(null);
+    setInspectedProfileId(null);
+    setStorageQuotaWarning(null);
+    autoEvaluatedIdentitiesRef.current.clear();
+
     const loaded = loadPropEvaluationStore(persistenceUserKey, strategyId);
-    setProfiles(loaded.state.profiles);
-    setSelectedProfileIds(loaded.state.selectedProfileIds);
     setSavedReports(loaded.state.savedReports);
-    setActiveReportId(loaded.state.activeReportId);
     if (loaded.status === 'corrupt' || loaded.status === 'incompatible_version') {
       setStoreRecoveryNote(loaded.reason);
     } else {
       setStoreRecoveryNote(null);
     }
-    setHydratedKey(key);
-  }, [persistenceUserKey, strategyId]);
 
-  // Persist independent store updates
+    let cancelled = false;
+    void (async () => {
+      await reloadCatalogAndRequests();
+      if (governanceCtx.useCloud) {
+        const cloudReports = await fetchCloudUserEvaluationReports(
+          governanceCtx,
+          strategyId
+        ).catch(() => [] as PropEvaluationBatchReport[]);
+        if (!cancelled && cloudReports.length > 0) {
+          setSavedReports((prev) => mergeEvaluationReportHistory(prev, cloudReports));
+        }
+      }
+      if (!cancelled) {
+        setHydratedKey(key);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [persistenceUserKey, strategyId, governanceCtx, reloadCatalogAndRequests]);
+
+  // Persist evaluation selection & history non-destructively (never truncates, handles quota errors cleanly)
   useEffect(() => {
     const key = `${persistenceUserKey}::${strategyId}`;
     if (hydratedKey !== key || storeRecoveryNote) return;
-    savePropEvaluationStore(persistenceUserKey, strategyId, {
-      profiles,
+    const res = savePropEvaluationStore(persistenceUserKey, strategyId, {
       selectedProfileIds,
       savedReports,
       activeReportId,
     });
+    if (!res.ok && res.quotaExceeded) {
+      setStorageQuotaWarning(
+        res.error ||
+          'Local storage quota reached; existing evaluation history was preserved untouched.'
+      );
+    } else if (res.ok) {
+      setStorageQuotaWarning(null);
+    }
   }, [
     hydratedKey,
     persistenceUserKey,
     strategyId,
-    profiles,
     selectedProfileIds,
     savedReports,
     activeReportId,
     storeRecoveryNote,
   ]);
 
-  const activeReport: PropEvaluationBatchReport | null = useMemo(() => {
-    if (savedReports.length === 0) return null;
-    return savedReports.find((r) => r.id === activeReportId) || savedReports[0];
-  }, [savedReports, activeReportId]);
-
   const dataCheck = useMemo(
     () => validateBacktestForPropEvaluation(displayedResult),
     [displayedResult]
   );
 
+  // Strict stale-report prevention:
+  // ONLY match activeReport if it strictly satisfies matchesEvaluationResultIdentity for displayedResult!
+  const activeReport: PropEvaluationBatchReport | null = useMemo(() => {
+    if (!displayedResult) return null;
+    if (activeReportId) {
+      const explicit = savedReports.find((r) => r.id === activeReportId);
+      if (
+        explicit &&
+        matchesEvaluationResultIdentity(explicit, displayedResult, strategyId, persistenceUserKey)
+      ) {
+        return explicit;
+      }
+    }
+    return (
+      savedReports.find((r) =>
+        matchesEvaluationResultIdentity(r, displayedResult, strategyId, persistenceUserKey)
+      ) || null
+    );
+  }, [savedReports, activeReportId, displayedResult, strategyId, persistenceUserKey]);
+
   const selectedProfiles = useMemo(
-    () => profiles.filter((p) => selectedProfileIds.includes(p.id)),
+    () => profiles.filter((p) => selectedProfileIds.includes(p.id) && (!p.status || p.status === 'active')),
     [profiles, selectedProfileIds]
   );
 
   const runPropEvaluation = async (profilesOverride?: PropEvaluationProfile[]) => {
-    if (isEvaluating) return;
     const targets = profilesOverride ?? (selectedProfiles.length > 0 ? selectedProfiles : profiles);
     if (targets.length === 0) return;
 
     evalAbortRef.current?.abort();
     const controller = new AbortController();
     evalAbortRef.current = controller;
+    const seq = ++evalSeqRef.current;
+    const targetIdentitySnapshot = currentResultIdentityKey;
+
     setIsEvaluating(true);
     setEvalProgress({ done: 0, total: targets.length });
 
     try {
       const report = await evaluateBacktestAgainstProfilesAsync(displayedResult, targets, {
+        ownerId: persistenceUserKey,
+        sourceBacktestResultId: displayedResult?.id ?? null,
         sourceRunId: selectedRun?.id ?? null,
         sourcePassNumber: selectedRun?.passNumber ?? null,
         signal: controller.signal,
-        onProgress: (done, total) => setEvalProgress({ done, total }),
+        onProgress: (done, total) => {
+          if (evalSeqRef.current === seq) {
+            setEvalProgress({ done, total });
+          }
+        },
       });
+
+      // Discard stale async completion if user switched backtest/strategy/pass while running
+      if (evalSeqRef.current !== seq || targetIdentitySnapshot !== currentResultIdentityKey) {
+        return;
+      }
 
       setSavedReports((prev) => {
         const deduped = prev.filter((r) => r.id !== report.id);
-        return [report, ...deduped].slice(0, 15);
+        return [report, ...deduped];
       });
       setActiveReportId(report.id);
-      if (report.results[0]) {
-        setInspectedProfileId(report.results[0].profileId);
-      }
+      setHistoryPage(1);
+      setInspectedProfileId(report.results[0]?.profileId ?? null);
       setStoreRecoveryNote(null);
+
+      void recordProfileSimulationUsage(
+        governanceCtx,
+        targets.map((p) => p.id)
+      );
+      if (governanceCtx.useCloud) {
+        void syncCloudUserEvaluationReport(governanceCtx, report).catch(() => {});
+      }
     } finally {
-      evalAbortRef.current = null;
-      setIsEvaluating(false);
+      if (evalSeqRef.current === seq) {
+        evalAbortRef.current = null;
+        setIsEvaluating(false);
+      }
     }
   };
 
-  // Auto-evaluate current completed backtest if valid & no report yet exists for current strategy
-  const autoEvaluatedFingerprintRef = useRef<string | null>(null);
+  // Clear stale selection immediately whenever displayedResult changes, and auto-run if valid & absent
   useEffect(() => {
+    evalAbortRef.current?.abort();
+    evalSeqRef.current += 1;
+    setIsEvaluating(false);
+
     const key = `${persistenceUserKey}::${strategyId}`;
-    if (hydratedKey !== key || isEvaluating || !displayedResult || !dataCheck.valid) return;
-    if (activeReport && activeReport.strategyId === strategyId) {
-      autoEvaluatedFingerprintRef.current = displayedResult.id;
+    if (hydratedKey !== key) return;
+
+    if (!displayedResult || !dataCheck.valid) {
+      setActiveReportId(null);
+      setInspectedProfileId(null);
       return;
     }
-    if (autoEvaluatedFingerprintRef.current === displayedResult.id) return;
-    autoEvaluatedFingerprintRef.current = displayedResult.id;
-    void runPropEvaluation();
+
+    const matchingSaved = savedReports.find((r) =>
+      matchesEvaluationResultIdentity(r, displayedResult, strategyId, persistenceUserKey)
+    );
+    if (matchingSaved) {
+      setActiveReportId(matchingSaved.id);
+      setInspectedProfileId(matchingSaved.results[0]?.profileId ?? null);
+      if (currentResultIdentityKey) {
+        autoEvaluatedIdentitiesRef.current.add(currentResultIdentityKey);
+      }
+      return;
+    }
+
+    // No saved report for this exact backtest/pass: clear previous report immediately
+    setActiveReportId(null);
+    setInspectedProfileId(null);
+
+    if (
+      currentResultIdentityKey &&
+      selectedProfiles.length > 0 &&
+      !autoEvaluatedIdentitiesRef.current.has(currentResultIdentityKey)
+    ) {
+      autoEvaluatedIdentitiesRef.current.add(currentResultIdentityKey);
+      void runPropEvaluation(selectedProfiles);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hydratedKey, displayedResult?.id, dataCheck.valid, activeReport?.id, strategyId]);
+  }, [hydratedKey, currentResultIdentityKey, dataCheck.valid, strategyId, persistenceUserKey]);
+
+  const handleResetHistoryOnly = () => {
+    clearPropEvaluationStore(persistenceUserKey, strategyId);
+    const def = createDefaultPropEvaluationStoreState(profiles);
+    setSelectedProfileIds(def.selectedProfileIds);
+    setSavedReports([]);
+    setActiveReportId(null);
+    setStoreRecoveryNote(null);
+    setStorageQuotaWarning(null);
+  };
+
+  const handleSubmitProfileRequest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setReqNotice(null);
+    const check = validateProfileRequestInput({
+      requestedName: reqName,
+      reason: reqReason,
+      websiteReference: reqWebsite,
+      additionalInfo: reqAdditionalInfo,
+    });
+    if (!check.valid) {
+      setReqErrors(check.errors);
+      return;
+    }
+    setReqErrors([]);
+    setReqSubmitting(true);
+    try {
+      const created = await submitUserProfileRequest(governanceCtx, {
+        requestedName: reqName,
+        reason: reqReason,
+        websiteReference: reqWebsite,
+        additionalInfo: reqAdditionalInfo,
+      });
+      setUserRequests((prev) => [created, ...prev]);
+      setReqName('');
+      setReqReason('');
+      setReqWebsite('');
+      setReqAdditionalInfo('');
+      setShowRequestForm(false);
+      setShowRequestsDrawer(true);
+      setReqNotice(
+        `Request "${created.requestedName}" submitted (${created.status}). An administrator will review and configure any approved profile as a draft before activation.`
+      );
+    } catch (err) {
+      setReqErrors([err instanceof Error ? err.message : 'Unable to submit profile request.']);
+    } finally {
+      setReqSubmitting(false);
+    }
+  };
 
   const filteredResults = useMemo(() => {
     if (!activeReport) return [];
@@ -288,91 +545,34 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
     }
   };
 
-  const openNewProfileForm = () => {
-    setProfileFormErrors([]);
-    setEditingProfile({
-      id: `sim_custom_${Date.now().toString(36)}`,
-      name: `Sim Custom Profile ${profiles.length + 1}`,
-      description: 'User-configured fictional evaluation rule profile.',
-      isFictional: true,
-      initialBalance: 100_000,
-      maxCalendarDays: 30,
-      maxTradingDays: null,
-      dailyLossLimitPct: 5,
-      dailyLossBasis: 'balance',
-      maxOverallLossPct: 10,
-      overallLossBasis: 'initial_balance',
-      profitObjectivePct: 8,
-      minTradingDays: 4,
-      minTrades: 1,
-      maxSingleDayProfitSharePct: null,
-      recoveryRequiredAfterWarningPct: null,
-      resetTimezone: 'UTC',
-      resetHourLocal: 0,
-      sourceTag: 'custom',
-    });
-    setShowProfileManager(true);
-  };
-
-  const handleSaveProfile = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!editingProfile) return;
-    const validation = validatePropEvaluationProfile(editingProfile);
-    if (!validation.valid) {
-      setProfileFormErrors(validation.errors);
-      return;
-    }
-    setProfileFormErrors([]);
-    setProfiles((prev) => {
-      const exists = prev.some((p) => p.id === editingProfile.id);
-      if (exists) {
-        return prev.map((p) => (p.id === editingProfile.id ? editingProfile : p));
-      }
-      return [...prev, editingProfile];
-    });
-    setSelectedProfileIds((prev) =>
-      prev.includes(editingProfile.id) ? prev : [...prev, editingProfile.id]
-    );
-    setEditingProfile(null);
-  };
-
-  const handleDeleteProfile = (id: string) => {
-    if (profiles.length <= 1) return;
-    setProfiles((prev) => prev.filter((p) => p.id !== id));
-    setSelectedProfileIds((prev) => prev.filter((pid) => pid !== id));
-  };
-
-  const handleResetDefaults = () => {
-    clearPropEvaluationStore(persistenceUserKey, strategyId);
-    const def = createDefaultPropEvaluationStoreState();
-    setProfiles(def.profiles);
-    setSelectedProfileIds(def.selectedProfileIds);
-    setSavedReports([]);
-    setActiveReportId(null);
-    setEditingProfile(null);
-    setProfileFormErrors([]);
-    setStoreRecoveryNote(null);
-  };
+  const totalHistoryPages = Math.max(1, Math.ceil(savedReports.length / HISTORY_PAGE_SIZE));
+  const pagedHistoryReports = useMemo(() => {
+    const start = (historyPage - 1) * HISTORY_PAGE_SIZE;
+    return savedReports.slice(start, start + HISTORY_PAGE_SIZE);
+  }, [savedReports, historyPage]);
 
   const summary = activeReport?.summary;
   const totalTested = summary?.totalProfilesTested ?? 0;
 
   return (
-    <div data-testid="prop-firm-evaluation-panel" className="space-y-4">
-      {/* Simulation Disclaimer & Data Provenance Banner */}
-      <div className="bg-[#091829] border border-cyan-400/20 rounded-xl p-3 space-y-2">
-        <div className="flex flex-wrap items-start justify-between gap-2">
-          <div className="space-y-1 max-w-3xl">
+    <div
+      data-testid="prop-firm-evaluation-panel"
+      className="eval-white-foundation rounded-2xl p-4 sm:p-5 space-y-4"
+    >
+      {/* Top Banner: Simulation Disclaimer, Data Provenance & Read-Only Governance Controls */}
+      <div className="card-purple-glass rounded-xl p-4 space-y-3">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="space-y-1.5 max-w-3xl">
             <div className="flex flex-wrap items-center gap-2 text-xs">
-              <ShieldCheck className="w-4 h-4 text-cyan-400 shrink-0" />
-              <span className="font-bold text-white">
-                Prop Firm Evaluation Simulator (Configurable Fictional Profiles)
+              <ShieldCheck className="w-4 h-4 text-purple-300 shrink-0" />
+              <span className="font-bold text-white text-sm">
+                Prop Firm Evaluation Simulator (Admin-Managed Profiles)
               </span>
               <span
                 className={`px-2 py-0.5 rounded-full text-[10px] font-mono border ${
                   (activeReport?.isSyntheticData ?? displayedResult?.isSyntheticData ?? true)
-                    ? 'bg-amber-500/15 border-amber-400/40 text-amber-200'
-                    : 'bg-emerald-500/15 border-emerald-400/40 text-emerald-200'
+                    ? 'bg-amber-500/20 border-amber-400/45 text-amber-200'
+                    : 'bg-emerald-500/20 border-emerald-400/45 text-emerald-200'
                 }`}
               >
                 {(activeReport?.isSyntheticData ?? displayedResult?.isSyntheticData ?? true)
@@ -380,38 +580,58 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
                   : 'IMPORTED / HISTORICAL DATASET'}
               </span>
               {selectedRun && (
-                <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-cyan-400/15 border border-cyan-400/35 text-cyan-200">
+                <span
+                  data-testid="prop-eval-source-badge"
+                  className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-purple-500/30 border border-purple-300/60 text-purple-100"
+                >
                   Source: Pass #{selectedRun.passNumber} · {displayedWindowLabel}
                 </span>
               )}
             </div>
-            <p className="text-[11px] text-slate-300 leading-relaxed">
-              {PROP_SIMULATION_DISCLAIMER}
+            <p className="text-[11px] text-purple-100/80 leading-relaxed">
+              {PROP_SIMULATION_DISCLAIMER} Evaluation profiles are centrally governed by administrators; users select active published profiles or submit requests for new profiles.
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
             <button
               type="button"
-              onClick={() => setShowProfileManager((s) => !s)}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-cyan-400/25 text-cyan-200 font-semibold cursor-pointer"
+              data-testid="toggle-available-profiles-btn"
+              onClick={() => setShowProfilesDrawer((s) => !s)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white/10 hover:bg-white/20 border border-purple-300/35 text-purple-100 font-semibold cursor-pointer"
             >
-              <Edit3 className="w-3.5 h-3.5" />
-              <span>Profiles ({selectedProfiles.length}/{profiles.length})</span>
+              <ListFilter className="w-3.5 h-3.5 text-purple-300" />
+              <span>Available Profiles ({selectedProfiles.length}/{profiles.length})</span>
             </button>
+
             <button
               type="button"
-              onClick={openNewProfileForm}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-white/15 text-slate-200 font-semibold cursor-pointer"
+              data-testid="open-profile-request-btn"
+              onClick={() => {
+                setShowRequestForm((s) => !s);
+                setReqErrors([]);
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-purple-500/25 hover:bg-purple-500/40 border border-purple-300/50 text-white font-semibold cursor-pointer"
             >
-              <Plus className="w-3.5 h-3.5" />
-              <span>New Profile</span>
+              <FilePlus2 className="w-3.5 h-3.5 text-purple-200" />
+              <span>Request an Evaluation Profile</span>
             </button>
+
+            <button
+              type="button"
+              data-testid="toggle-my-requests-btn"
+              onClick={() => setShowRequestsDrawer((s) => !s)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white/10 hover:bg-white/20 border border-purple-300/30 text-purple-100 font-semibold cursor-pointer"
+            >
+              <History className="w-3.5 h-3.5 text-purple-300" />
+              <span>My Requests ({userRequests.length})</span>
+            </button>
+
             {isEvaluating ? (
               <button
                 type="button"
                 onClick={() => evalAbortRef.current?.abort()}
-                className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-full bg-rose-500/80 hover:bg-rose-500 text-white font-semibold cursor-pointer"
+                className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-full bg-rose-500 hover:bg-rose-400 text-white font-semibold cursor-pointer"
               >
                 <Square className="w-3 h-3 fill-current" />
                 <span>
@@ -423,8 +643,8 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
                 type="button"
                 data-testid="run-prop-evaluation-btn"
                 onClick={() => void runPropEvaluation()}
-                disabled={selectedProfiles.length === 0}
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-gradient-to-r from-cyan-400 to-sky-500 hover:from-cyan-300 hover:to-sky-400 text-[#051220] font-semibold cursor-pointer disabled:opacity-45"
+                disabled={selectedProfiles.length === 0 || !displayedResult}
+                className="btn-neon-purple inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full font-semibold cursor-pointer disabled:opacity-45"
               >
                 <Play className="w-3.5 h-3.5 fill-current" />
                 <span>Run Evaluation</span>
@@ -433,25 +653,40 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
           </div>
         </div>
 
-        {/* Saved History Switcher & Provenance Line */}
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-cyan-400/15 text-[10px] font-mono text-slate-400">
-          <div className="flex flex-wrap items-center gap-2">
-            <span>
-              Strategy: <strong className="text-slate-200">{activeReport?.strategyName || strategyName}</strong>
+        {/* Active Result Identity & Lossless History Controls */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-purple-300/20 text-[10px] font-mono text-purple-200/80 min-w-0 max-w-full">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0 max-w-full overflow-hidden">
+            <span className="truncate max-w-full">
+              Strategy: <strong className="text-white">{activeReport?.strategyName || strategyName}</strong>
             </span>
             <span>·</span>
-            <span>
+            <span className="truncate max-w-[260px]">
               Feed:{' '}
-              <strong className="text-slate-200">
+              <strong className="text-white">
                 {activeReport?.datasetProvider || displayedResult?.dataQuality?.provider || 'No backtest loaded'}
               </strong>
             </span>
             {activeReport && (
               <>
                 <span>·</span>
-                <span>Hash: {activeReport.batchHash}</span>
+                <span data-testid="prop-eval-report-id" className="whitespace-nowrap">
+                  Report: {activeReport.id}
+                </span>
+                <span>·</span>
+                <span className="whitespace-nowrap">Hash: {activeReport.batchHash}</span>
+                {activeReport.profileVersionSetKey && (
+                  <>
+                    <span>·</span>
+                    <span
+                      className="inline-block truncate max-w-[220px] align-bottom text-purple-200/75"
+                      title={activeReport.profileVersionSetKey}
+                    >
+                      VersionSet: {activeReport.results.length} profiles
+                    </span>
+                  </>
+                )}
                 {activeReport.interrupted && (
-                  <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-400/40">
+                  <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-200 border border-amber-400/40">
                     INTERRUPTED ({activeReport.results.length} completed)
                   </span>
                 )}
@@ -461,30 +696,15 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
 
           <div className="flex flex-wrap items-center gap-1.5">
             {savedReports.length > 0 && (
-              <label className="inline-flex items-center gap-1.5">
-                <History className="w-3 h-3 text-cyan-400" />
-                <span className="sr-only">Saved Prop Evaluation Reports</span>
-                <select
-                  aria-label="Saved prop evaluation reports"
-                  value={activeReport?.id || ''}
-                  onChange={(e) => {
-                    const found = savedReports.find((r) => r.id === e.target.value);
-                    if (found) {
-                      setActiveReportId(found.id);
-                      setInspectedProfileId(found.results[0]?.profileId ?? null);
-                    }
-                  }}
-                  className="bg-[#061322] border border-cyan-400/25 rounded-lg px-2 py-1 text-[10px] text-cyan-200 max-w-[260px]"
-                >
-                  {savedReports.map((rep) => (
-                    <option key={rep.id} value={rep.id}>
-                      {rep.symbol} {rep.timeframe} · {rep.summary.simulatedPasses}/
-                      {rep.summary.totalProfilesTested} pass ·{' '}
-                      {rep.evaluatedAtUtc.slice(0, 16).replace('T', ' ')}
-                    </option>
-                  ))}
-                </select>
-              </label>
+              <button
+                type="button"
+                data-testid="toggle-eval-history-btn"
+                onClick={() => setShowHistoryDrawer((s) => !s)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 border border-purple-300/30 text-purple-100 cursor-pointer"
+              >
+                <History className="w-3 h-3 text-purple-300" />
+                <span>History ({savedReports.length})</span>
+              </button>
             )}
             {activeReport && (
               <button
@@ -496,9 +716,9 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
                     'application/json'
                   )
                 }
-                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-cyan-400/20 text-cyan-200 cursor-pointer"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 border border-purple-300/30 text-purple-100 cursor-pointer"
               >
-                <Download className="w-3 h-3" />
+                <Download className="w-3 h-3 text-purple-300" />
                 <span>Export JSON</span>
               </button>
             )}
@@ -506,29 +726,436 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
         </div>
       </div>
 
-      {storeRecoveryNote && (
+      {/* Notices & Recovery Alerts */}
+      {reqNotice && (
         <div
-          role="alert"
-          className="bg-amber-950/50 border border-amber-400/40 rounded-xl p-3 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-2"
+          role="status"
+          data-testid="prop-request-success-notice"
+          className="rounded-xl border border-purple-300 bg-purple-50 px-3.5 py-2.5 text-xs text-purple-950 flex items-center justify-between gap-2"
         >
-          <span>{storeRecoveryNote}</span>
+          <span>{reqNotice}</span>
           <button
             type="button"
-            onClick={handleResetDefaults}
-            className="px-2.5 py-1 rounded bg-amber-400 text-[#051220] font-semibold cursor-pointer"
+            onClick={() => setReqNotice(null)}
+            className="text-[11px] font-semibold text-purple-700 hover:text-purple-950 cursor-pointer"
           >
-            Reset Evaluation Store
+            Dismiss
           </button>
         </div>
       )}
 
-      {!displayedResult && !activeReport && (
-        <div className="bg-[#091829] border border-cyan-400/20 rounded-xl p-6 text-center space-y-2">
+      {storageQuotaWarning && (
+        <div
+          role="status"
+          data-testid="prop-eval-quota-warning"
+          className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950 flex items-center justify-between gap-2"
+        >
+          <span>{storageQuotaWarning}</span>
+          <button
+            type="button"
+            onClick={() => setStorageQuotaWarning(null)}
+            className="text-[11px] font-semibold text-amber-800 cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {storeRecoveryNote && (
+        <div
+          role="alert"
+          className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2"
+        >
+          <span>{storeRecoveryNote}</span>
+          <button
+            type="button"
+            onClick={handleResetHistoryOnly}
+            className="px-3 py-1 rounded-lg bg-amber-500 text-white font-semibold cursor-pointer"
+          >
+            Clear Corrupted History
+          </button>
+        </div>
+      )}
+
+      {/* User-Side Request an Evaluation Profile Form */}
+      {showRequestForm && (
+        <form
+          onSubmit={(e) => void handleSubmitProfileRequest(e)}
+          data-testid="prop-profile-request-form"
+          className="card-eval-white rounded-xl p-4 space-y-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-purple-100 pb-2.5">
+            <div>
+              <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wider">
+                Request a New Evaluation Profile
+              </h3>
+              <p className="text-[11px] text-slate-600">
+                Submit rule preferences or reference documentation to administrators. Approved profiles are reviewed, configured as drafts, and explicitly published by admins.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setShowRequestForm(false);
+                setReqErrors([]);
+              }}
+              className="text-xs text-slate-500 hover:text-slate-900 cursor-pointer"
+            >
+              Cancel
+            </button>
+          </div>
+
+          {reqErrors.length > 0 && (
+            <div
+              role="alert"
+              data-testid="prop-profile-request-errors"
+              className="rounded-lg bg-rose-50 border border-rose-300 p-2.5 text-xs text-rose-800 space-y-0.5"
+            >
+              {reqErrors.map((err, i) => (
+                <div key={i}>• {err}</div>
+              ))}
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+            <div>
+              <label htmlFor="req-profile-name" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                Requested Profile / Provider Name *
+              </label>
+              <input
+                id="req-profile-name"
+                type="text"
+                required
+                value={reqName}
+                onChange={(e) => setReqName(e.target.value)}
+                placeholder="e.g. Institutional Swing 150K Rule Set"
+                className="w-full rounded-lg border border-purple-200 bg-white px-3 py-2 text-slate-900 focus:outline-none focus:border-purple-500"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="req-website-url" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                Optional Website / Rule Specification URL (https://)
+              </label>
+              <input
+                id="req-website-url"
+                type="text"
+                value={reqWebsite}
+                onChange={(e) => setReqWebsite(e.target.value)}
+                placeholder="https://example.com/rules"
+                className="w-full rounded-lg border border-purple-200 bg-white px-3 py-2 text-slate-900 focus:outline-none focus:border-purple-500"
+              />
+            </div>
+
+            <div className="md:col-span-2">
+              <label htmlFor="req-reason" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                Reason / Desired Rule Summary *
+              </label>
+              <textarea
+                id="req-reason"
+                rows={2}
+                required
+                value={reqReason}
+                onChange={(e) => setReqReason(e.target.value)}
+                placeholder="Describe why you need this rule profile (e.g., daily loss basis, trailing drawdown lock, profit target, reset timezone)."
+                className="w-full rounded-lg border border-purple-200 bg-white px-3 py-2 text-slate-900 focus:outline-none focus:border-purple-500"
+              />
+            </div>
+
+            <div className="md:col-span-2">
+              <label htmlFor="req-extra" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                Additional Information (Optional)
+              </label>
+              <textarea
+                id="req-extra"
+                rows={2}
+                value={reqAdditionalInfo}
+                onChange={(e) => setReqAdditionalInfo(e.target.value)}
+                placeholder="Account balance tiers, min trading days, consistency cap notes..."
+                className="w-full rounded-lg border border-purple-200 bg-white px-3 py-2 text-slate-900 focus:outline-none focus:border-purple-500"
+              />
+            </div>
+          </div>
+
+          <div className="flex justify-end gap-2">
+            <button
+              type="submit"
+              data-testid="submit-profile-request-btn"
+              disabled={reqSubmitting}
+              className="btn-neon-purple px-4 py-2 rounded-full text-xs font-semibold cursor-pointer disabled:opacity-50"
+            >
+              {reqSubmitting ? 'Submitting...' : 'Submit Profile Request'}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* User's Own Profile Request History / Status Tracking (Strictly Scoped; Zero Admin Notes) */}
+      {showRequestsDrawer && (
+        <div
+          data-testid="prop-user-requests-drawer"
+          className="card-eval-white rounded-xl p-4 space-y-3"
+        >
+          <div className="flex items-center justify-between border-b border-purple-100 pb-2">
+            <div>
+              <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wider">
+                My Evaluation Profile Requests
+              </h3>
+              <p className="text-[11px] text-slate-600">
+                Track administrator review progress on your submitted profile requests.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void reloadCatalogAndRequests()}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-purple-200 text-xs text-purple-700 hover:bg-purple-50 cursor-pointer"
+            >
+              <RefreshCw className="w-3 h-3" />
+              <span>Refresh</span>
+            </button>
+          </div>
+
+          {userRequests.length === 0 ? (
+            <div className="text-xs text-slate-500 py-3">
+              You have not submitted any evaluation profile requests yet.
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {userRequests.map((req) => {
+                const badge = REQUEST_STATUS_BADGE_MAP[req.status];
+                return (
+                  <div
+                    key={req.id}
+                    className="rounded-xl border border-purple-100 bg-slate-50/70 p-3 text-xs space-y-1.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-bold text-slate-900">{req.requestedName}</span>
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${badge.badgeClass}`}
+                        >
+                          {badge.label}
+                        </span>
+                        <span className="font-mono text-[10px] text-slate-500">
+                          {req.submittedAtUtc.slice(0, 16).replace('T', ' ')} UTC
+                        </span>
+                      </div>
+                    </div>
+                    <p className="text-slate-700">{req.reason}</p>
+                    {req.websiteReference && (
+                      <div className="text-[11px] font-mono text-purple-700 break-all">
+                        Ref: {req.websiteReference}
+                      </div>
+                    )}
+                    {req.statusMessageToUser && (
+                      <div className="text-[11px] text-purple-900 bg-purple-50 border border-purple-200 rounded-lg px-2.5 py-1.5">
+                        Status Note: {req.statusMessageToUser}
+                      </div>
+                    )}
+                    {req.linkedProfileId && (
+                      <div className="text-[10px] font-mono text-emerald-700">
+                        Published Profile: {req.linkedProfileId}
+                        {req.linkedVersionId ? ` (${req.linkedVersionId})` : ''}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Available Evaluation Profiles (Strictly Read-Only Selection for Simulation) */}
+      {showProfilesDrawer && (
+        <div
+          data-testid="prop-available-profiles-drawer"
+          className="card-eval-white rounded-xl p-4 space-y-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-purple-100 pb-2.5">
+            <div>
+              <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wider">
+                Available Evaluation Profiles (Admin-Published Active Catalog)
+              </h3>
+              <p className="text-[11px] text-slate-600">
+                Select which published fictional evaluation profiles to simulate. Profile parameters are governed by administrators.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setSelectedProfileIds(profiles.map((p) => p.id))}
+                className="px-2.5 py-1 rounded-full border border-purple-200 bg-purple-50 text-purple-800 font-semibold hover:bg-purple-100 cursor-pointer"
+              >
+                Select All Active
+              </button>
+              <button
+                type="button"
+                onClick={() => void reloadCatalogAndRequests()}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-purple-200 bg-white text-slate-700 hover:bg-purple-50 cursor-pointer"
+              >
+                <RefreshCw className={`w-3 h-3 ${profilesLoading ? 'animate-spin' : ''}`} />
+                <span>Sync Catalog</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+            {profiles.map((p) => {
+              const checked = selectedProfileIds.includes(p.id);
+              return (
+                <label
+                  key={p.id}
+                  className={`p-3 rounded-xl border text-xs flex items-start gap-2.5 cursor-pointer transition-colors ${
+                    checked
+                      ? 'bg-purple-50/70 border-purple-400'
+                      : 'bg-slate-50 border-slate-200 opacity-75'
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={(e) => {
+                      setSelectedProfileIds((prev) =>
+                        e.target.checked
+                          ? [...prev, p.id]
+                          : prev.filter((id) => id !== p.id)
+                      );
+                    }}
+                    className="mt-0.5 accent-purple-600"
+                  />
+                  <div className="min-w-0 space-y-0.5 flex-1">
+                    <div className="flex flex-wrap items-center justify-between gap-1">
+                      <span className="font-bold text-slate-900 truncate">{p.name}</span>
+                      <span className="px-1.5 py-0.5 rounded-full text-[9px] font-mono font-semibold bg-purple-100 text-purple-800 border border-purple-200">
+                        v{p.version ?? 1}
+                      </span>
+                    </div>
+                    <div className="font-mono text-[10px] text-slate-700">
+                      {p.accountCurrency || 'USD'} {p.initialBalance.toLocaleString()} · Obj +
+                      {p.profitObjectivePct}% · Daily {p.dailyLossLimitPct}% ({p.dailyLossBasis}) ·
+                      Overall {p.maxOverallLossPct}% (
+                      {p.overallLossBasis === 'trailing_high_water' ? 'Trailing HWM' : 'Static'})
+                    </div>
+                    <div className="font-mono text-[10px] text-slate-500">
+                      Min {p.minTradingDays}d / {p.minTrades} trd · Reset {p.resetTimezone}{' '}
+                      {String(p.resetHourLocal).padStart(2, '0')}:00
+                      {p.maxCalendarDays !== null ? ` · Max ${p.maxCalendarDays}d` : ''}
+                      {p.maxSingleDayProfitSharePct !== null
+                        ? ` · Consistency ≤${p.maxSingleDayProfitSharePct}%`
+                        : ''}
+                    </div>
+                  </div>
+                </label>
+              );
+            })}
+            {profiles.length === 0 && (
+              <div className="col-span-2 text-xs text-slate-500 py-4 text-center">
+                No active evaluation profiles are currently published.
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Paginated Lossless Evaluation Report History Drawer */}
+      {showHistoryDrawer && savedReports.length > 0 && (
+        <div
+          data-testid="prop-eval-history-drawer"
+          className="card-eval-white rounded-xl p-4 space-y-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-purple-100 pb-2">
+            <div>
+              <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wider">
+                Saved Evaluation History ({savedReports.length} Total · Lossless)
+              </h3>
+              <p className="text-[11px] text-slate-600">
+                Historical reports preserve exact simulated timelines and embedded rule snapshots across profile version updates.
+              </p>
+            </div>
+            <div className="flex items-center gap-1.5 text-xs">
+              <button
+                type="button"
+                disabled={historyPage <= 1}
+                onClick={() => setHistoryPage((p) => Math.max(1, p - 1))}
+                className="p-1 rounded border border-purple-200 text-purple-700 disabled:opacity-40 cursor-pointer"
+                aria-label="Previous history page"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+              </button>
+              <span className="font-mono text-[11px] text-slate-700">
+                Page {historyPage}/{totalHistoryPages}
+              </span>
+              <button
+                type="button"
+                disabled={historyPage >= totalHistoryPages}
+                onClick={() => setHistoryPage((p) => Math.min(totalHistoryPages, p + 1))}
+                className="p-1 rounded border border-purple-200 text-purple-700 disabled:opacity-40 cursor-pointer"
+                aria-label="Next history page"
+              >
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            {pagedHistoryReports.map((rep) => {
+              const matchesCurrent = matchesEvaluationResultIdentity(
+                rep,
+                displayedResult,
+                strategyId,
+                persistenceUserKey
+              );
+              const isSelected = activeReport?.id === rep.id;
+              return (
+                <button
+                  key={rep.id}
+                  type="button"
+                  onClick={() => {
+                    if (matchesCurrent) {
+                      setActiveReportId(rep.id);
+                      setInspectedProfileId(rep.results[0]?.profileId ?? null);
+                    }
+                  }}
+                  disabled={!matchesCurrent}
+                  title={
+                    matchesCurrent
+                      ? 'Load report for the currently selected backtest result'
+                      : 'Bound to a different backtest pass/config; select that pass to view'
+                  }
+                  className={`w-full text-left px-3 py-2 rounded-lg border text-[11px] font-mono flex flex-wrap items-center justify-between gap-2 ${
+                    isSelected
+                      ? 'bg-purple-100 border-purple-500 text-purple-950 font-semibold'
+                      : matchesCurrent
+                        ? 'bg-white border-purple-200 text-slate-800 hover:bg-purple-50 cursor-pointer'
+                        : 'bg-slate-50 border-slate-200 text-slate-400 cursor-not-allowed'
+                  }`}
+                >
+                  <span>
+                    {rep.symbol} {rep.timeframe} · {rep.sourcePassNumber ? `Pass #${rep.sourcePassNumber}` : 'Manual'} ·{' '}
+                    {rep.summary.simulatedPasses}/{rep.summary.totalProfilesTested} pass
+                  </span>
+                  <span>
+                    {rep.evaluatedAtUtc.slice(0, 16).replace('T', ' ')} · {rep.batchHash}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Empty / Incomplete States */}
+      {!displayedResult && (
+        <div
+          data-testid="prop-eval-empty-state"
+          className="card-purple-glass rounded-xl p-6 text-center space-y-2"
+        >
           <div className="text-sm font-semibold text-white">
             No Completed Optimizer Backtest Selected
           </div>
-          <p className="text-xs text-slate-400 max-w-lg mx-auto">
-            Run a Manual Config test or select a pass from the Strategies table above to evaluate its chronological equity curve and trades against configurable fictional evaluation profiles.
+          <p className="text-xs text-purple-200/80 max-w-lg mx-auto">
+            Run a Manual Config test or select a pass from the Strategies table above to evaluate its chronological equity curve and trades against active admin-managed evaluation profiles.
           </p>
         </div>
       )}
@@ -537,556 +1164,144 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
         <div
           role="alert"
           data-testid="prop-eval-incomplete-warning"
-          className="bg-amber-950/45 border border-amber-400/40 rounded-xl p-3 text-xs text-amber-200 flex items-start gap-2"
+          className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950 flex items-start gap-2"
         >
-          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
           <div>
             <div className="font-semibold">Incomplete Backtest / Dataset Detected</div>
-            <div className="text-[11px] text-amber-200/90 mt-0.5">{dataCheck.errors.join(' ')}</div>
+            <div className="text-[11px] text-amber-900 mt-0.5">{dataCheck.errors.join(' ')}</div>
           </div>
         </div>
       )}
 
-      {/* Fictional Profile Selector & Editor Drawer */}
-      {showProfileManager && (
+      {displayedResult && dataCheck.valid && !activeReport && !isEvaluating && (
         <div
-          data-testid="prop-profile-manager"
-          className="bg-[#091829] border border-cyan-400/30 rounded-xl p-4 space-y-3"
+          data-testid="prop-eval-pending-banner"
+          className="card-purple-glass rounded-xl p-5 flex flex-wrap items-center justify-between gap-3"
         >
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-cyan-400/15 pb-2.5">
-            <div>
-              <h3 className="text-xs font-bold text-white uppercase tracking-wider">
-                Configurable Fictional Evaluation Profiles
-              </h3>
-              <p className="text-[11px] text-slate-400">
-                Select, edit, clone, or create fictional rule sets. All evaluation checks are software simulations.
-              </p>
+          <div className="space-y-1">
+            <div className="text-xs font-bold text-white">
+              Ready to Evaluate Selected Backtest Result
             </div>
-            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-              <button
-                type="button"
-                onClick={() => setSelectedProfileIds(profiles.map((p) => p.id))}
-                className="px-2.5 py-1 rounded-full bg-white/5 border border-white/10 text-slate-200 hover:text-white cursor-pointer"
-              >
-                Select All
-              </button>
-              <button
-                type="button"
-                onClick={handleResetDefaults}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-white/5 border border-white/10 text-slate-300 hover:text-white cursor-pointer"
-              >
-                <RotateCcw className="w-3 h-3" />
-                <span>Reset Defaults</span>
-              </button>
+            <div className="text-[11px] text-purple-200/80">
+              {selectedRun ? `Pass #${selectedRun.passNumber}` : displayedWindowLabel} has not been evaluated against your selected profiles yet.
             </div>
           </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-            {profiles.map((p) => {
-              const checked = selectedProfileIds.includes(p.id);
-              return (
-                <div
-                  key={p.id}
-                  className={`p-2.5 rounded-xl border text-xs flex items-start justify-between gap-2 ${
-                    checked
-                      ? 'bg-[#061322] border-cyan-400/40'
-                      : 'bg-[#061322]/50 border-white/10 opacity-75'
-                  }`}
-                >
-                  <label className="flex items-start gap-2 cursor-pointer min-w-0 flex-1">
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={(e) => {
-                        setSelectedProfileIds((prev) =>
-                          e.target.checked
-                            ? [...prev, p.id]
-                            : prev.filter((id) => id !== p.id)
-                        );
-                      }}
-                      className="mt-0.5 accent-cyan-400"
-                    />
-                    <div className="min-w-0 space-y-0.5">
-                      <div className="font-semibold text-white truncate">{p.name}</div>
-                      <div className="font-mono text-[10px] text-slate-300">
-                        ${p.initialBalance.toLocaleString()} · Obj +{p.profitObjectivePct}% · Daily{' '}
-                        {p.dailyLossLimitPct}% ({p.dailyLossBasis}) · Overall {p.maxOverallLossPct}% (
-                        {p.overallLossBasis === 'trailing_high_water' ? 'Trailing HWM' : 'Static'})
-                      </div>
-                      <div className="font-mono text-[10px] text-slate-400">
-                        Min {p.minTradingDays}d / {p.minTrades} trd · Reset {p.resetTimezone}{' '}
-                        {String(p.resetHourLocal).padStart(2, '0')}:00
-                        {p.maxCalendarDays !== null ? ` · Max ${p.maxCalendarDays}d` : ''}
-                        {p.maxSingleDayProfitSharePct !== null
-                          ? ` · Consistency ≤${p.maxSingleDayProfitSharePct}%`
-                          : ''}
-                      </div>
-                    </div>
-                  </label>
-                  <div className="flex items-center gap-1 shrink-0">
-                    <button
-                      type="button"
-                      aria-label={`Edit ${p.name}`}
-                      onClick={() => {
-                        setProfileFormErrors([]);
-                        setEditingProfile({ ...p });
-                      }}
-                      className="p-1.5 rounded bg-white/5 hover:bg-white/15 text-cyan-200 cursor-pointer"
-                      title="Edit profile rules"
-                    >
-                      <Edit3 className="w-3 h-3" />
-                    </button>
-                    <button
-                      type="button"
-                      aria-label={`Clone ${p.name}`}
-                      onClick={() => {
-                        setProfileFormErrors([]);
-                        setEditingProfile({
-                          ...p,
-                          id: `sim_clone_${Date.now().toString(36)}`,
-                          name: `${p.name} (Copy)`,
-                          sourceTag: 'custom',
-                        });
-                      }}
-                      className="p-1.5 rounded bg-white/5 hover:bg-white/15 text-slate-200 cursor-pointer"
-                      title="Clone profile"
-                    >
-                      <Copy className="w-3 h-3" />
-                    </button>
-                    {profiles.length > 1 && (
-                      <button
-                        type="button"
-                        aria-label={`Delete ${p.name}`}
-                        onClick={() => handleDeleteProfile(p.id)}
-                        className="p-1.5 rounded bg-white/5 hover:bg-rose-500/25 text-rose-300 cursor-pointer"
-                        title="Delete profile"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                      </button>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-
-          {/* Profile Form Editor */}
-          {editingProfile && (
-            <form
-              onSubmit={handleSaveProfile}
-              data-testid="prop-profile-editor-form"
-              className="bg-[#061322] border border-cyan-400/35 rounded-xl p-3.5 space-y-3 text-xs"
-            >
-              <div className="flex items-center justify-between">
-                <span className="font-bold text-cyan-200">
-                  Edit Fictional Rule Profile: {editingProfile.name}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setEditingProfile(null);
-                    setProfileFormErrors([]);
-                  }}
-                  className="text-[11px] text-slate-400 hover:text-white cursor-pointer"
-                >
-                  Cancel
-                </button>
-              </div>
-
-              {profileFormErrors.length > 0 && (
-                <div
-                  role="alert"
-                  data-testid="prop-profile-form-errors"
-                  className="rounded-lg bg-rose-950/60 border border-rose-500/45 p-2.5 text-[11px] text-rose-200 space-y-0.5"
-                >
-                  {profileFormErrors.map((err, i) => (
-                    <div key={i}>• {err}</div>
-                  ))}
-                </div>
-              )}
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-                <div className="sm:col-span-2">
-                  <label htmlFor="pf-name" className="block text-[10px] text-slate-400 mb-0.5">
-                    Fictional Profile Name
-                  </label>
-                  <input
-                    id="pf-name"
-                    type="text"
-                    value={editingProfile.name}
-                    onChange={(e) =>
-                      setEditingProfile({ ...editingProfile, name: e.target.value })
-                    }
-                    className="w-full bg-[#091829] border border-cyan-400/25 rounded-lg px-2.5 py-1.5 text-white text-xs"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="pf-bal" className="block text-[10px] text-slate-400 mb-0.5">
-                    Account Balance ($)
-                  </label>
-                  <input
-                    id="pf-bal"
-                    type="number"
-                    value={editingProfile.initialBalance}
-                    onChange={(e) =>
-                      setEditingProfile({
-                        ...editingProfile,
-                        initialBalance: Number(e.target.value),
-                      })
-                    }
-                    className="w-full bg-[#091829] border border-cyan-400/25 rounded-lg px-2.5 py-1.5 text-white font-mono text-xs"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="pf-target" className="block text-[10px] text-slate-400 mb-0.5">
-                    Profit Objective (%)
-                  </label>
-                  <input
-                    id="pf-target"
-                    type="number"
-                    step="0.5"
-                    value={editingProfile.profitObjectivePct}
-                    onChange={(e) =>
-                      setEditingProfile({
-                        ...editingProfile,
-                        profitObjectivePct: Number(e.target.value),
-                      })
-                    }
-                    className="w-full bg-[#091829] border border-cyan-400/25 rounded-lg px-2.5 py-1.5 text-white font-mono text-xs"
-                  />
-                </div>
-
-                <div>
-                  <label htmlFor="pf-daily-dd" className="block text-[10px] text-slate-400 mb-0.5">
-                    Daily Loss Limit (%)
-                  </label>
-                  <input
-                    id="pf-daily-dd"
-                    type="number"
-                    step="0.5"
-                    value={editingProfile.dailyLossLimitPct}
-                    onChange={(e) =>
-                      setEditingProfile({
-                        ...editingProfile,
-                        dailyLossLimitPct: Number(e.target.value),
-                      })
-                    }
-                    className="w-full bg-[#091829] border border-cyan-400/25 rounded-lg px-2.5 py-1.5 text-white font-mono text-xs"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="pf-daily-basis" className="block text-[10px] text-slate-400 mb-0.5">
-                    Daily Limit Basis
-                  </label>
-                  <select
-                    id="pf-daily-basis"
-                    value={editingProfile.dailyLossBasis}
-                    onChange={(e) =>
-                      setEditingProfile({
-                        ...editingProfile,
-                        dailyLossBasis: e.target.value as PropEvaluationDailyLossBasis,
-                      })
-                    }
-                    className="w-full bg-[#091829] border border-cyan-400/25 rounded-lg px-2 py-1.5 text-white text-xs"
-                  >
-                    <option value="balance">Start-of-Day Balance</option>
-                    <option value="equity">Start-of-Day Equity</option>
-                    <option value="max_balance_equity">Max(Balance, Equity)</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label htmlFor="pf-overall-dd" className="block text-[10px] text-slate-400 mb-0.5">
-                    Overall Loss Limit (%)
-                  </label>
-                  <input
-                    id="pf-overall-dd"
-                    type="number"
-                    step="0.5"
-                    value={editingProfile.maxOverallLossPct}
-                    onChange={(e) =>
-                      setEditingProfile({
-                        ...editingProfile,
-                        maxOverallLossPct: Number(e.target.value),
-                      })
-                    }
-                    className="w-full bg-[#091829] border border-cyan-400/25 rounded-lg px-2.5 py-1.5 text-white font-mono text-xs"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="pf-overall-basis" className="block text-[10px] text-slate-400 mb-0.5">
-                    Overall DD Basis
-                  </label>
-                  <select
-                    id="pf-overall-basis"
-                    value={editingProfile.overallLossBasis}
-                    onChange={(e) =>
-                      setEditingProfile({
-                        ...editingProfile,
-                        overallLossBasis: e.target.value as PropEvaluationOverallLossBasis,
-                      })
-                    }
-                    className="w-full bg-[#091829] border border-cyan-400/25 rounded-lg px-2 py-1.5 text-white text-xs"
-                  >
-                    <option value="initial_balance">Static Initial Balance</option>
-                    <option value="trailing_high_water">Trailing High-Water Mark</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label htmlFor="pf-min-days" className="block text-[10px] text-slate-400 mb-0.5">
-                    Min Trading Days
-                  </label>
-                  <input
-                    id="pf-min-days"
-                    type="number"
-                    step="1"
-                    value={editingProfile.minTradingDays}
-                    onChange={(e) =>
-                      setEditingProfile({
-                        ...editingProfile,
-                        minTradingDays: Number(e.target.value),
-                      })
-                    }
-                    className="w-full bg-[#091829] border border-cyan-400/25 rounded-lg px-2.5 py-1.5 text-white font-mono text-xs"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="pf-max-cal" className="block text-[10px] text-slate-400 mb-0.5">
-                    Max Calendar Days (Blank = Unlim.)
-                  </label>
-                  <input
-                    id="pf-max-cal"
-                    type="number"
-                    value={editingProfile.maxCalendarDays ?? ''}
-                    placeholder="Unlimited"
-                    onChange={(e) =>
-                      setEditingProfile({
-                        ...editingProfile,
-                        maxCalendarDays: e.target.value === '' ? null : Number(e.target.value),
-                      })
-                    }
-                    className="w-full bg-[#091829] border border-cyan-400/25 rounded-lg px-2.5 py-1.5 text-white font-mono text-xs"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="pf-consistency" className="block text-[10px] text-slate-400 mb-0.5">
-                    Consistency Max Day % (Optional)
-                  </label>
-                  <input
-                    id="pf-consistency"
-                    type="number"
-                    value={editingProfile.maxSingleDayProfitSharePct ?? ''}
-                    placeholder="Disabled"
-                    onChange={(e) =>
-                      setEditingProfile({
-                        ...editingProfile,
-                        maxSingleDayProfitSharePct:
-                          e.target.value === '' ? null : Number(e.target.value),
-                      })
-                    }
-                    className="w-full bg-[#091829] border border-cyan-400/25 rounded-lg px-2.5 py-1.5 text-white font-mono text-xs"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="pf-recovery" className="block text-[10px] text-slate-400 mb-0.5">
-                    Recovery Warn DD % (Optional)
-                  </label>
-                  <input
-                    id="pf-recovery"
-                    type="number"
-                    step="0.5"
-                    value={editingProfile.recoveryRequiredAfterWarningPct ?? ''}
-                    placeholder="Disabled"
-                    onChange={(e) =>
-                      setEditingProfile({
-                        ...editingProfile,
-                        recoveryRequiredAfterWarningPct:
-                          e.target.value === '' ? null : Number(e.target.value),
-                      })
-                    }
-                    className="w-full bg-[#091829] border border-cyan-400/25 rounded-lg px-2.5 py-1.5 text-white font-mono text-xs"
-                  />
-                </div>
-
-                <div>
-                  <label htmlFor="pf-tz" className="block text-[10px] text-slate-400 mb-0.5">
-                    Reset Timezone
-                  </label>
-                  <select
-                    id="pf-tz"
-                    value={editingProfile.resetTimezone}
-                    onChange={(e) =>
-                      setEditingProfile({
-                        ...editingProfile,
-                        resetTimezone: e.target.value,
-                      })
-                    }
-                    className="w-full bg-[#091829] border border-cyan-400/25 rounded-lg px-2 py-1.5 text-white text-xs"
-                  >
-                    {COMMON_PROP_TIMEZONES.map((tz) => (
-                      <option key={tz} value={tz}>
-                        {tz}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label htmlFor="pf-reset-hr" className="block text-[10px] text-slate-400 mb-0.5">
-                    Daily Reset Hour (0–23 Local)
-                  </label>
-                  <input
-                    id="pf-reset-hr"
-                    type="number"
-                    min={0}
-                    max={23}
-                    value={editingProfile.resetHourLocal}
-                    onChange={(e) =>
-                      setEditingProfile({
-                        ...editingProfile,
-                        resetHourLocal: Number(e.target.value),
-                      })
-                    }
-                    className="w-full bg-[#091829] border border-cyan-400/25 rounded-lg px-2.5 py-1.5 text-white font-mono text-xs"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="pf-min-trd" className="block text-[10px] text-slate-400 mb-0.5">
-                    Min Trades Required
-                  </label>
-                  <input
-                    id="pf-min-trd"
-                    type="number"
-                    min={0}
-                    value={editingProfile.minTrades}
-                    onChange={(e) =>
-                      setEditingProfile({
-                        ...editingProfile,
-                        minTrades: Number(e.target.value),
-                      })
-                    }
-                    className="w-full bg-[#091829] border border-cyan-400/25 rounded-lg px-2.5 py-1.5 text-white font-mono text-xs"
-                  />
-                </div>
-                <div className="flex items-end">
-                  <button
-                    type="submit"
-                    className="w-full py-1.5 rounded-lg bg-cyan-400 hover:bg-cyan-300 text-[#051220] font-semibold cursor-pointer"
-                  >
-                    Save Fictional Profile
-                  </button>
-                </div>
-              </div>
-            </form>
-          )}
+          <button
+            type="button"
+            onClick={() => void runPropEvaluation()}
+            className="btn-neon-purple px-4 py-2 rounded-full text-xs font-semibold cursor-pointer"
+          >
+            Run Evaluation Now
+          </button>
         </div>
       )}
 
       {/* Main Evaluation Dashboard */}
       {activeReport && summary && (
         <>
-          {/* 9 Summary KPI Cards */}
+          {/* 9 Summary KPI Cards (Dark-Purple Glass + Neon-Purple Accents) */}
           <div
             data-testid="prop-eval-kpi-grid"
             className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5 text-xs"
           >
-            <div className="bg-[#091829] border border-cyan-400/20 rounded-xl p-3">
-              <div className="text-[10px] text-slate-400">Profiles Tested</div>
+            <div className="card-purple-glass rounded-xl p-3">
+              <div className="text-[10px] text-purple-200/75">Profiles Tested</div>
               <div className="text-base font-bold font-mono tabular-nums text-white mt-0.5">
                 {summary.totalProfilesTested}
               </div>
-              <div className="text-[10px] text-slate-400 mt-0.5">Fictional rule profiles</div>
+              <div className="text-[10px] text-purple-200/70 mt-0.5">Admin-published profiles</div>
             </div>
 
-            <div className="bg-[#091829] border border-cyan-400/20 rounded-xl p-3">
-              <div className="text-[10px] text-slate-400">Simulated Passes</div>
+            <div className="card-purple-glass rounded-xl p-3">
+              <div className="text-[10px] text-purple-200/75">Simulated Passes</div>
               <div className="text-base font-bold font-mono tabular-nums text-emerald-300 mt-0.5">
                 {summary.simulatedPasses}
               </div>
-              <div className="text-[10px] text-slate-400 mt-0.5">
+              <div className="text-[10px] text-purple-200/70 mt-0.5">
                 Compliant ended: {summary.compliantEndedCount}
               </div>
             </div>
 
-            <div className="bg-[#091829] border border-cyan-400/20 rounded-xl p-3">
-              <div className="text-[10px] text-slate-400">Simulated Failures</div>
-              <div className="text-base font-bold font-mono tabular-nums text-rose-400 mt-0.5">
+            <div className="card-purple-glass rounded-xl p-3">
+              <div className="text-[10px] text-purple-200/75">Simulated Failures</div>
+              <div className="text-base font-bold font-mono tabular-nums text-rose-300 mt-0.5">
                 {summary.simulatedFailures}
               </div>
-              <div className="text-[10px] text-slate-400 mt-0.5">Rule breach events</div>
+              <div className="text-[10px] text-purple-200/70 mt-0.5">Rule breach events</div>
             </div>
 
-            <div className="bg-[#091829] border border-cyan-400/20 rounded-xl p-3">
-              <div className="text-[10px] text-slate-400">Incomplete Evaluations</div>
+            <div className="card-purple-glass rounded-xl p-3">
+              <div className="text-[10px] text-purple-200/75">Incomplete Evaluations</div>
               <div className="text-base font-bold font-mono tabular-nums text-amber-300 mt-0.5">
                 {summary.incompleteEvaluations}
               </div>
-              <div className="text-[10px] text-slate-400 mt-0.5">Invalid config or dataset</div>
+              <div className="text-[10px] text-purple-200/70 mt-0.5">Invalid config or dataset</div>
             </div>
 
-            <div className="bg-[#091829] border border-cyan-400/20 rounded-xl p-3">
-              <div className="text-[10px] text-slate-400">Simulated Pass %</div>
-              <div className="text-base font-bold font-mono tabular-nums text-cyan-300 mt-0.5">
+            <div className="card-purple-glass rounded-xl p-3">
+              <div className="text-[10px] text-purple-200/75">Simulated Pass %</div>
+              <div className="text-base font-bold font-mono tabular-nums text-purple-300 mt-0.5">
                 {summary.simulatedPassRatePct.toFixed(1)}%
               </div>
-              <div className="text-[10px] text-slate-400 mt-0.5">Historical simulation only</div>
+              <div className="text-[10px] text-purple-200/70 mt-0.5">Historical simulation only</div>
             </div>
 
-            <div className="bg-[#091829] border border-cyan-400/20 rounded-xl p-3">
-              <div className="text-[10px] text-slate-400">Avg Compliant Duration</div>
+            <div className="card-purple-glass rounded-xl p-3">
+              <div className="text-[10px] text-purple-200/75">Avg Compliant Duration</div>
               <div className="text-base font-bold font-mono tabular-nums text-white mt-0.5">
                 {summary.averageDurationDays.toFixed(1)}d
               </div>
-              <div className="text-[10px] text-slate-400 mt-0.5">Mean across valid runs</div>
+              <div className="text-[10px] text-purple-200/70 mt-0.5">Mean across valid runs</div>
             </div>
 
-            <div className="bg-[#091829] border border-cyan-400/20 rounded-xl p-3">
-              <div className="text-[10px] text-slate-400">Longest Compliant Duration</div>
-              <div className="text-base font-bold font-mono tabular-nums text-cyan-200 mt-0.5">
+            <div className="card-purple-glass rounded-xl p-3">
+              <div className="text-[10px] text-purple-200/75">Longest Compliant Duration</div>
+              <div className="text-base font-bold font-mono tabular-nums text-purple-300 mt-0.5">
                 {summary.longestCompliantDurationDays.toFixed(1)}d
               </div>
-              <div className="text-[10px] text-slate-400 mt-0.5">Max pre-breach survival</div>
+              <div className="text-[10px] text-purple-200/70 mt-0.5">Max pre-breach survival</div>
             </div>
 
-            <div className="bg-[#091829] border border-cyan-400/20 rounded-xl p-3">
-              <div className="text-[10px] text-slate-400">Avg Max Drawdown</div>
+            <div className="card-purple-glass rounded-xl p-3">
+              <div className="text-[10px] text-purple-200/75">Avg Max Drawdown</div>
               <div className="text-base font-bold font-mono tabular-nums text-rose-300 mt-0.5">
                 -{summary.averageMaxDrawdownPct.toFixed(2)}%
               </div>
-              <div className="text-[10px] text-slate-400 mt-0.5">Overall drawdown peak</div>
+              <div className="text-[10px] text-purple-200/70 mt-0.5">Overall drawdown peak</div>
             </div>
 
-            <div className="col-span-2 sm:col-span-1 lg:col-span-2 bg-[#091829] border border-cyan-400/20 rounded-xl p-3">
-              <div className="text-[10px] text-slate-400">Most Common Simulated Failure Reason</div>
+            <div className="col-span-2 sm:col-span-1 lg:col-span-2 card-purple-glass rounded-xl p-3">
+              <div className="text-[10px] text-purple-200/75">Most Common Simulated Failure Reason</div>
               <div
                 className="text-xs font-bold font-mono text-rose-200 mt-1 truncate"
                 title={summary.mostCommonFailureReason}
               >
                 {summary.mostCommonFailureReason}
               </div>
-              <div className="text-[10px] text-slate-400 mt-0.5">
+              <div className="text-[10px] text-purple-200/70 mt-0.5">
                 Across evaluated fictional rule sets
               </div>
             </div>
           </div>
 
           {/* Survival & Duration Breakdown */}
-          <div className="bg-[#091829] border border-cyan-400/20 rounded-xl p-3.5 space-y-2">
+          <div className="card-purple-glass rounded-xl p-3.5 space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <span className="font-semibold text-white flex items-center gap-1.5">
-                <Clock className="w-3.5 h-3.5 text-cyan-400" />
+                <Clock className="w-3.5 h-3.5 text-purple-300" />
                 Survival &amp; Rule Outcome Distribution
               </span>
               <div className="flex flex-wrap items-center gap-3 text-[10px] font-mono">
                 <span className="text-emerald-300">Passed: {summary.simulatedPasses}</span>
-                <span className="text-cyan-300">
+                <span className="text-purple-200">
                   Compliant Until Ended: {summary.compliantEndedCount}
                 </span>
                 <span className="text-rose-300">Failed: {summary.simulatedFailures}</span>
                 <span className="text-amber-300">Incomplete: {summary.incompleteEvaluations}</span>
               </div>
             </div>
-            <div className="w-full h-2.5 rounded-full bg-[#061322] overflow-hidden flex border border-white/10">
+            <div className="w-full h-2.5 rounded-full bg-black/35 overflow-hidden flex border border-purple-300/20">
               {totalTested > 0 && (
                 <>
                   <div
@@ -1095,7 +1310,7 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
                     title={`Passed: ${summary.simulatedPasses}`}
                   />
                   <div
-                    className="h-full bg-cyan-400"
+                    className="h-full bg-purple-400"
                     style={{ width: `${(summary.compliantEndedCount / totalTested) * 100}%` }}
                     title={`Compliant Until Dataset Ended: ${summary.compliantEndedCount}`}
                   />
@@ -1122,7 +1337,7 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
           />
 
           {/* Comparison Table Controls & Sortable Table */}
-          <div className="bg-[#091829] border border-cyan-400/20 rounded-xl p-3.5 space-y-3">
+          <div className="card-purple-glass rounded-xl p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
                 {(
@@ -1138,10 +1353,10 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
                     key={tab.id}
                     type="button"
                     onClick={() => setStatusFilter(tab.id)}
-                    className={`px-2.5 py-1 rounded-full font-semibold border cursor-pointer ${
+                    className={`px-3 py-1 rounded-full font-semibold border cursor-pointer ${
                       statusFilter === tab.id
-                        ? 'bg-cyan-400 text-[#051220] border-cyan-300'
-                        : 'bg-[#061322] text-slate-300 border-white/10 hover:text-white'
+                        ? 'btn-neon-purple'
+                        : 'card-purple-glass-inner text-purple-200 hover:text-white'
                     }`}
                   >
                     {tab.label}
@@ -1150,15 +1365,15 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
               </div>
 
               <div className="flex flex-wrap items-center gap-2 text-xs">
-                <div className="flex items-center gap-1.5 bg-[#061322] border border-cyan-400/20 rounded-lg px-2 py-1">
-                  <Search className="w-3 h-3 text-slate-400" />
+                <div className="flex items-center gap-1.5 card-purple-glass-inner rounded-lg px-2.5 py-1">
+                  <Search className="w-3 h-3 text-purple-300" />
                   <input
                     type="search"
                     aria-label="Filter evaluation profiles"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                     placeholder="Search profiles or reasons..."
-                    className="bg-transparent text-[11px] text-white placeholder:text-slate-500 focus:outline-none w-40"
+                    className="bg-transparent text-[11px] text-white placeholder:text-purple-200/50 focus:outline-none w-40"
                   />
                 </div>
 
@@ -1166,7 +1381,7 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
                   aria-label="Sort evaluation comparison table"
                   value={sortBy}
                   onChange={(e) => setSortBy(e.target.value as PropComparisonSortKey)}
-                  className="bg-[#061322] border border-cyan-400/20 rounded-lg px-2 py-1 text-[11px] text-cyan-200"
+                  className="card-purple-glass-inner rounded-lg px-2 py-1 text-[11px] text-purple-100"
                 >
                   <option value="ruleCompliance">Sort: Rule Compliance</option>
                   <option value="status">Sort: Completion Status</option>
@@ -1180,9 +1395,9 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
                   type="button"
                   onClick={() => setSortDirection((d) => (d === 'desc' ? 'asc' : 'desc'))}
                   aria-label="Toggle sort direction"
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#061322] border border-cyan-400/20 text-[11px] text-slate-200 cursor-pointer"
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg card-purple-glass-inner text-[11px] text-purple-100 cursor-pointer"
                 >
-                  <ArrowUpDown className="w-3 h-3 text-cyan-400" />
+                  <ArrowUpDown className="w-3 h-3 text-purple-300" />
                   <span>{sortDirection.toUpperCase()}</span>
                 </button>
               </div>
@@ -1194,13 +1409,13 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
                 className="w-full text-left text-[11px] font-mono tabular-nums"
               >
                 <thead>
-                  <tr className="border-b border-cyan-400/15 text-slate-400 bg-[#061322]">
+                  <tr className="border-b border-purple-300/20 text-purple-200/80 bg-black/25">
                     <th className="py-2 px-1.5">Profile</th>
                     <th className="py-2 px-1.5">
                       <button
                         type="button"
                         onClick={() => toggleSortColumn('status')}
-                        className="hover:text-cyan-300 cursor-pointer"
+                        className="hover:text-purple-300 cursor-pointer"
                       >
                         Status
                       </button>
@@ -1209,7 +1424,7 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
                       <button
                         type="button"
                         onClick={() => toggleSortColumn('duration')}
-                        className="hover:text-cyan-300 cursor-pointer"
+                        className="hover:text-purple-300 cursor-pointer"
                       >
                         Duration
                       </button>
@@ -1218,7 +1433,7 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
                       <button
                         type="button"
                         onClick={() => toggleSortColumn('profitProgress')}
-                        className="hover:text-cyan-300 cursor-pointer"
+                        className="hover:text-purple-300 cursor-pointer"
                       >
                         Obj %
                       </button>
@@ -1228,7 +1443,7 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
                       <button
                         type="button"
                         onClick={() => toggleSortColumn('maxDrawdown')}
-                        className="hover:text-cyan-300 cursor-pointer"
+                        className="hover:text-purple-300 cursor-pointer"
                       >
                         Overall DD
                       </button>
@@ -1237,7 +1452,7 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
                       <button
                         type="button"
                         onClick={() => toggleSortColumn('ruleCompliance')}
-                        className="hover:text-cyan-300 cursor-pointer"
+                        className="hover:text-purple-300 cursor-pointer"
                       >
                         Score
                       </button>
@@ -1245,7 +1460,7 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
                     <th className="py-2 px-1.5">Outcome Reason</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-white/5">
+                <tbody className="divide-y divide-purple-300/10">
                   {filteredResults.map((row) => {
                     const isSelected = inspectedResult?.profileId === row.profileId;
                     const badge = STATUS_BADGE_MAP[row.status];
@@ -1253,13 +1468,18 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
                       <tr
                         key={row.profileId}
                         onClick={() => setInspectedProfileId(row.profileId)}
-                        className={`cursor-pointer transition-colors hover:bg-cyan-400/10 ${
-                          isSelected ? 'bg-cyan-400/15' : ''
+                        className={`cursor-pointer transition-colors hover:bg-purple-500/15 ${
+                          isSelected ? 'bg-purple-500/25' : ''
                         }`}
                       >
-                        <td className="py-2 px-1.5 font-sans min-w-[140px] max-w-[195px]">
-                          <div className="font-semibold text-white leading-snug">{row.profileName}</div>
-                          <div className="text-[10px] font-mono text-slate-400">
+                        <td className="py-2 px-1.5 font-sans min-w-[140px] max-w-[205px]">
+                          <div className="font-semibold text-white leading-snug">
+                            {row.profileName}{' '}
+                            <span className="text-[9px] font-mono text-purple-300">
+                              v{row.profileVersion ?? row.profileSnapshot.version ?? 1}
+                            </span>
+                          </div>
+                          <div className="text-[10px] font-mono text-purple-200/75">
                             ${row.profileSnapshot.initialBalance.toLocaleString()} ·{' '}
                             {formatDailyBasisLabel(row.profileSnapshot.dailyLossBasis)} ·{' '}
                             {row.profileSnapshot.overallLossBasis === 'trailing_high_water'
@@ -1274,33 +1494,33 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
                             {badge.label}
                           </span>
                         </td>
-                        <td className="py-2 px-1.5 text-right text-slate-200 whitespace-nowrap">
+                        <td className="py-2 px-1.5 text-right text-slate-100 whitespace-nowrap">
                           <div>{row.compliantCalendarDays.toFixed(1)}d</div>
-                          <div className="text-[9px] text-slate-400">{row.activeTradingDays}d trd</div>
+                          <div className="text-[9px] text-purple-200/70">{row.activeTradingDays}d trd</div>
                         </td>
                         <td
                           className={`py-2 px-1.5 text-right font-bold whitespace-nowrap ${
                             row.profitObjectiveProgressPct >= 100
                               ? 'text-emerald-300'
                               : row.profitObjectiveProgressPct >= 0
-                                ? 'text-cyan-300'
-                                : 'text-rose-400'
+                                ? 'text-purple-200'
+                                : 'text-rose-300'
                           }`}
                         >
                           {row.profitObjectiveProgressPct.toFixed(1)}%
                         </td>
                         <td className="py-2 px-1.5 text-right text-amber-300 whitespace-nowrap">
                           <div>-{row.maxDailyDrawdownPct.toFixed(2)}%</div>
-                          <div className="text-[9px] text-slate-400">/ {row.profileSnapshot.dailyLossLimitPct}%</div>
+                          <div className="text-[9px] text-purple-200/70">/ {row.profileSnapshot.dailyLossLimitPct}%</div>
                         </td>
                         <td className="py-2 px-1.5 text-right text-rose-300 whitespace-nowrap">
                           <div>-{row.maxOverallDrawdownPct.toFixed(2)}%</div>
-                          <div className="text-[9px] text-slate-400">/ {row.profileSnapshot.maxOverallLossPct}%</div>
+                          <div className="text-[9px] text-purple-200/70">/ {row.profileSnapshot.maxOverallLossPct}%</div>
                         </td>
                         <td className="py-2 px-1.5 text-right font-bold text-white whitespace-nowrap">
                           {row.ruleCompliancePct.toFixed(1)}%
                         </td>
-                        <td className="py-2 px-1.5 font-sans text-[10px] text-slate-300 min-w-[140px] max-w-[190px]">
+                        <td className="py-2 px-1.5 font-sans text-[10px] text-purple-100/85 min-w-[140px] max-w-[195px]">
                           <div
                             className="leading-snug line-clamp-2"
                             title={row.failureReason || 'All rules met'}
@@ -1316,7 +1536,7 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
                   })}
                   {filteredResults.length === 0 && (
                     <tr>
-                      <td colSpan={8} className="py-5 text-center text-slate-400 font-sans">
+                      <td colSpan={8} className="py-5 text-center text-purple-200/70 font-sans">
                         No evaluation profiles match the selected status or search filter.
                       </td>
                     </tr>
@@ -1330,13 +1550,13 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
           {inspectedResult && (
             <div
               data-testid="prop-eval-detail-panel"
-              className="bg-[#091829] border border-cyan-400/20 rounded-xl p-4 space-y-3"
+              className="card-purple-glass rounded-xl p-4 space-y-3"
             >
-              <div className="flex flex-wrap items-start justify-between gap-2 border-b border-cyan-400/15 pb-3">
+              <div className="flex flex-wrap items-start justify-between gap-2 border-b border-purple-300/20 pb-3">
                 <div className="space-y-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-xs font-bold text-white">
-                      Profile Audit: {inspectedResult.profileName}
+                      Profile Audit: {inspectedResult.profileName} (v{inspectedResult.profileVersion ?? 1})
                     </span>
                     <span
                       className={`px-2 py-0.5 rounded-full text-[9px] font-bold border ${
@@ -1345,24 +1565,24 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
                     >
                       {STATUS_BADGE_MAP[inspectedResult.status].label}
                     </span>
-                    <span className="font-mono text-[10px] text-slate-400">
+                    <span className="font-mono text-[10px] text-purple-200/75">
                       Hash: {inspectedResult.simulationHash}
                     </span>
                   </div>
-                  <div className="text-[11px] text-slate-300">
+                  <div className="text-[11px] text-purple-100/85">
                     {inspectedResult.failureReason ||
                       `Completed simulated profit objective (+${inspectedResult.profileSnapshot.profitObjectivePct}%) on ${inspectedResult.passedTimestampIso}.`}
                   </div>
                 </div>
 
-                <div className="flex items-center gap-1 p-0.5 bg-[#061322] border border-cyan-400/20 rounded-full text-[11px]">
+                <div className="flex items-center gap-1 p-0.5 card-purple-glass-inner rounded-full text-[11px]">
                   <button
                     type="button"
                     onClick={() => setDetailTab('events')}
                     className={`px-3 py-1 rounded-full font-semibold cursor-pointer ${
                       detailTab === 'events'
-                        ? 'bg-cyan-400 text-[#051220]'
-                        : 'text-slate-300 hover:text-white'
+                        ? 'btn-neon-purple'
+                        : 'text-purple-200 hover:text-white'
                     }`}
                   >
                     Chronological Events ({inspectedResult.events.length})
@@ -1372,8 +1592,8 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
                     onClick={() => setDetailTab('daily')}
                     className={`px-3 py-1 rounded-full font-semibold cursor-pointer ${
                       detailTab === 'daily'
-                        ? 'bg-cyan-400 text-[#051220]'
-                        : 'text-slate-300 hover:text-white'
+                        ? 'btn-neon-purple'
+                        : 'text-purple-200 hover:text-white'
                     }`}
                   >
                     Daily Ledger ({inspectedResult.dailySnapshots.length})
@@ -1424,7 +1644,7 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
                 ].map((chk) => (
                   <div
                     key={chk.label}
-                    className="bg-[#061322] border border-white/10 rounded-lg p-2.5 flex items-start gap-2"
+                    className="card-purple-glass-inner rounded-lg p-2.5 flex items-start gap-2"
                   >
                     {chk.ok ? (
                       <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
@@ -1432,7 +1652,7 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
                       <XCircle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
                     )}
                     <div className="min-w-0">
-                      <div className="text-[10px] text-slate-400">{chk.label}</div>
+                      <div className="text-[10px] text-purple-200/75">{chk.label}</div>
                       <div className="font-mono font-semibold text-white text-[11px] leading-snug">
                         {chk.detail}
                       </div>
@@ -1445,7 +1665,7 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
                 <div className="max-h-64 overflow-y-auto overflow-x-auto">
                   <table className="w-full text-left text-[11px] font-mono tabular-nums">
                     <thead>
-                      <tr className="border-b border-cyan-400/15 text-slate-400 bg-[#061322]">
+                      <tr className="border-b border-purple-300/20 text-purple-200/80 bg-black/25">
                         <th className="py-1.5 px-1.5 whitespace-nowrap">Timestamp UTC</th>
                         <th className="py-1.5 px-1.5 whitespace-nowrap">Day Key</th>
                         <th className="py-1.5 px-1.5 whitespace-nowrap">Event</th>
@@ -1454,35 +1674,35 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
                         <th className="py-1.5 px-1.5">Detail</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-white/5">
+                    <tbody className="divide-y divide-purple-300/10">
                       {inspectedResult.events.map((ev) => (
-                        <tr key={ev.id} className="hover:bg-white/[0.03]">
-                          <td className="py-1.5 px-1.5 text-slate-300 whitespace-nowrap">
+                        <tr key={ev.id} className="hover:bg-purple-500/10">
+                          <td className="py-1.5 px-1.5 text-purple-100 whitespace-nowrap">
                             {ev.timestampIso ? ev.timestampIso.slice(0, 16).replace('T', ' ') : '--'}
                           </td>
-                          <td className="py-1.5 px-1.5 text-cyan-300 whitespace-nowrap">
+                          <td className="py-1.5 px-1.5 text-purple-300 whitespace-nowrap">
                             {ev.tradingDayKey}
                           </td>
                           <td
                             className={`py-1.5 px-1.5 font-sans font-semibold whitespace-nowrap ${
                               ev.severity === 'fail'
-                                ? 'text-rose-400'
+                                ? 'text-rose-300'
                                 : ev.severity === 'pass'
                                   ? 'text-emerald-300'
                                   : ev.severity === 'warn'
                                     ? 'text-amber-300'
-                                    : 'text-slate-200'
+                                    : 'text-purple-100'
                             }`}
                           >
                             {formatEventTypeLabel(ev.type)}
                           </td>
-                          <td className="py-1.5 px-1.5 text-right text-slate-200 whitespace-nowrap">
+                          <td className="py-1.5 px-1.5 text-right text-white whitespace-nowrap">
                             ${ev.balance.toLocaleString(undefined, { maximumFractionDigits: 2 })}
                           </td>
-                          <td className="py-1.5 px-1.5 text-right text-slate-200 whitespace-nowrap">
+                          <td className="py-1.5 px-1.5 text-right text-white whitespace-nowrap">
                             ${ev.equity.toLocaleString(undefined, { maximumFractionDigits: 2 })}
                           </td>
-                          <td className="py-1.5 px-1.5 font-sans text-slate-300 leading-snug">
+                          <td className="py-1.5 px-1.5 font-sans text-purple-100/85 leading-snug">
                             {ev.message}
                           </td>
                         </tr>
@@ -1494,7 +1714,7 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
                 <div className="max-h-60 overflow-y-auto overflow-x-auto">
                   <table className="w-full text-left text-[11px] font-mono tabular-nums">
                     <thead>
-                      <tr className="border-b border-cyan-400/15 text-slate-400 bg-[#061322]">
+                      <tr className="border-b border-purple-300/20 text-purple-200/80 bg-black/25">
                         <th className="py-1.5 px-2">Day #</th>
                         <th className="py-1.5 px-2">Trading Day</th>
                         <th className="py-1.5 px-2 text-right">Start Bal</th>
@@ -1504,23 +1724,23 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
                         <th className="py-1.5 px-2 text-right">Max Daily DD</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-white/5">
+                    <tbody className="divide-y divide-purple-300/10">
                       {inspectedResult.dailySnapshots.map((snap) => (
                         <tr key={`${snap.dayNumber}_${snap.tradingDayKey}`}>
-                          <td className="py-1.5 px-2 text-slate-400">{snap.dayNumber}</td>
-                          <td className="py-1.5 px-2 text-cyan-300">{snap.tradingDayKey}</td>
-                          <td className="py-1.5 px-2 text-right text-slate-200">
+                          <td className="py-1.5 px-2 text-purple-200/75">{snap.dayNumber}</td>
+                          <td className="py-1.5 px-2 text-purple-300">{snap.tradingDayKey}</td>
+                          <td className="py-1.5 px-2 text-right text-white">
                             ${snap.startBalance.toLocaleString()}
                           </td>
                           <td className="py-1.5 px-2 text-right text-amber-300">
                             ${snap.dailyFloor.toLocaleString()}
                           </td>
-                          <td className="py-1.5 px-2 text-right text-slate-200">
+                          <td className="py-1.5 px-2 text-right text-white">
                             ${snap.endEquity.toLocaleString()}
                           </td>
                           <td
                             className={`py-1.5 px-2 text-right font-bold ${
-                              snap.dayPnl >= 0 ? 'text-emerald-300' : 'text-rose-400'
+                              snap.dayPnl >= 0 ? 'text-emerald-300' : 'text-rose-300'
                             }`}
                           >
                             {snap.dayPnl >= 0 ? '+' : '-'}${Math.abs(snap.dayPnl).toFixed(2)}
@@ -1540,8 +1760,8 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
       )}
 
       {/* Decoupled Modular Provider Architecture Disclosure */}
-      <div className="bg-[#061322] border border-white/10 rounded-xl px-3.5 py-2.5 flex items-start gap-2 text-[10px] text-slate-400">
-        <Info className="w-3.5 h-3.5 text-cyan-400 shrink-0 mt-0.5" />
+      <div className="rounded-xl border border-purple-200 bg-purple-50/70 px-3.5 py-2.5 flex items-start gap-2 text-[10px] text-slate-700">
+        <Info className="w-3.5 h-3.5 text-purple-600 shrink-0 mt-0.5" />
         <span>
           Provider integration architecture is decoupled from rule simulation math ({verifiedPartners.length} external partner links active). No real-firm pass-rate claims, endorsements, rankings, or external affiliate URLs are embedded in simulation results.
         </span>

@@ -472,6 +472,212 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidEvaluationProfile(data, profileId) {
+      return data.keys().hasAll([
+          'id', 'name', 'description', 'category', 'status', 'version', 'versionId',
+          'isFictional', 'initialBalance', 'accountCurrency', 'dailyLossLimitPct',
+          'dailyLossBasis', 'maxOverallLossPct', 'overallLossBasis', 'profitObjectivePct',
+          'minTradingDays', 'minTrades', 'resetTimezone', 'resetHourLocal',
+          'createdByAdminId', 'updatedByAdminId', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'name', 'description', 'category', 'status', 'version', 'versionId',
+          'createdAtUtc', 'updatedAtUtc', 'effectiveDateUtc', 'publishedAtUtc',
+          'createdByAdminId', 'updatedByAdminId', 'usageCount', 'isFictional',
+          'initialBalance', 'accountCurrency', 'startingBalance', 'startingEquity',
+          'scalingFactor', 'accountMetadata', 'maxCalendarDays', 'maxTradingDays',
+          'dailyLossLimitPct', 'dailyLossBasis', 'dailyResetBoundaryMode',
+          'maxOverallLossPct', 'overallLossBasis', 'overallBreachBasis',
+          'overallTrailingLockAtInitial', 'profitObjectivePct', 'stagedObjectives',
+          'completionConditionMode', 'minTradingDays', 'minTrades',
+          'maxSingleDayProfitSharePct', 'consistencyMethod',
+          'recoveryRequiredAfterWarningPct', 'warningThresholdPct',
+          'tradingDayDefinition', 'rulePriority', 'ruleToggles', 'ruleDescriptions',
+          'resetTimezone', 'resetHourLocal', 'sourceTag', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == profileId
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 160
+        && data.description is string && data.description.size() <= 2000
+        && data.category in ['two_step', 'one_step', 'sprint', 'consistency', 'swing', 'custom_fictional']
+        && data.status in ['draft', 'active', 'inactive', 'archived']
+        && data.version is number && data.version >= 1
+        && isValidId(data.versionId)
+        && data.isFictional == true
+        && data.initialBalance is number && data.initialBalance > 0
+        && data.accountCurrency is string && data.accountCurrency.size() >= 3 && data.accountCurrency.size() <= 5
+        && (!('startingBalance' in data) || (data.startingBalance is number && data.startingBalance > 0))
+        && (!('startingEquity' in data) || (data.startingEquity is number && data.startingEquity > 0))
+        && (!('scalingFactor' in data) || (data.scalingFactor is number && data.scalingFactor > 0 && data.scalingFactor <= 100))
+        && (!('maxCalendarDays' in data) || data.maxCalendarDays == null || (data.maxCalendarDays is number && data.maxCalendarDays > 0))
+        && (!('maxTradingDays' in data) || data.maxTradingDays == null || (data.maxTradingDays is number && data.maxTradingDays > 0))
+        && data.dailyLossLimitPct is number && data.dailyLossLimitPct > 0 && data.dailyLossLimitPct < 100
+        && data.dailyLossBasis in ['balance', 'equity', 'max_balance_equity']
+        && data.maxOverallLossPct is number && data.maxOverallLossPct > 0 && data.maxOverallLossPct < 100
+        && data.dailyLossLimitPct <= data.maxOverallLossPct
+        && data.overallLossBasis in ['initial_balance', 'trailing_high_water']
+        && (!('overallBreachBasis' in data) || data.overallBreachBasis in ['equity', 'balance', 'min_balance_equity'])
+        && data.profitObjectivePct is number && data.profitObjectivePct > 0 && data.profitObjectivePct <= 1000
+        && data.minTradingDays is number && data.minTradingDays >= 0
+        && data.minTrades is number && data.minTrades >= 0
+        && (!('maxSingleDayProfitSharePct' in data) || data.maxSingleDayProfitSharePct == null || (data.maxSingleDayProfitSharePct is number && data.maxSingleDayProfitSharePct > 0 && data.maxSingleDayProfitSharePct <= 100))
+        && (!('recoveryRequiredAfterWarningPct' in data) || data.recoveryRequiredAfterWarningPct == null || (data.recoveryRequiredAfterWarningPct is number && data.recoveryRequiredAfterWarningPct > 0 && data.recoveryRequiredAfterWarningPct < data.maxOverallLossPct))
+        && (!('warningThresholdPct' in data) || data.warningThresholdPct == null || (data.warningThresholdPct is number && data.warningThresholdPct > 0 && data.warningThresholdPct < data.maxOverallLossPct))
+        && data.resetTimezone is string && data.resetTimezone.size() >= 1 && data.resetTimezone.size() <= 80
+        && data.resetHourLocal is number && data.resetHourLocal >= 0 && data.resetHourLocal <= 23
+        && isValidId(data.createdByAdminId)
+        && isValidId(data.updatedByAdminId)
+        && data.updatedByAdminId == request.auth.uid
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEvaluationProfileVersion(data, profileId, versionId) {
+      return data.keys().hasAll([
+          'versionId', 'profileId', 'version', 'publicationStatus',
+          'createdAtUtc', 'publishedByAdminId', 'snapshot', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'versionId', 'profileId', 'version', 'publicationStatus', 'publishedAtUtc',
+          'createdAtUtc', 'publishedByAdminId', 'changeSummary', 'snapshot', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.versionId)
+        && data.versionId == versionId
+        && isValidId(data.profileId)
+        && data.profileId == profileId
+        && data.version is number && data.version >= 1
+        && data.publicationStatus in ['draft', 'published', 'superseded', 'archived']
+        && data.createdAtUtc is string && data.createdAtUtc.size() >= 10
+        && isValidId(data.publishedByAdminId)
+        && data.snapshot is map
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEvaluationProfileRequest(data, requestId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'requesterDisplayName', 'requesterEmail',
+          'requestedName', 'reason', 'websiteReference', 'additionalInfo',
+          'submittedAtUtc', 'updatedAtUtc', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'requesterDisplayName', 'requesterEmail',
+          'requestedName', 'reason', 'websiteReference', 'additionalInfo',
+          'submittedAtUtc', 'updatedAtUtc', 'status', 'statusMessageToUser',
+          'linkedProfileId', 'linkedVersionId', 'completedAtUtc', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == requestId
+        && isValidId(data.ownerId)
+        && data.requesterDisplayName is string && data.requesterDisplayName.size() >= 1 && data.requesterDisplayName.size() <= 140
+        && data.requesterEmail is string && data.requesterEmail.size() >= 3 && data.requesterEmail.size() <= 254
+        && data.requestedName is string && data.requestedName.size() >= 3 && data.requestedName.size() <= 140
+        && data.reason is string && data.reason.size() >= 10 && data.reason.size() <= 1000
+        && data.websiteReference is string && data.websiteReference.size() <= 500
+        && (data.websiteReference.size() == 0 || data.websiteReference.matches('^https?://.*'))
+        && data.additionalInfo is string && data.additionalInfo.size() <= 2000
+        && data.submittedAtUtc is string && data.submittedAtUtc.size() >= 10
+        && data.updatedAtUtc is string && data.updatedAtUtc.size() >= 10
+        && data.status in ['submitted', 'under_review', 'approved', 'rejected', 'more_info_required']
+        && (!('statusMessageToUser' in data) || (data.statusMessageToUser is string && data.statusMessageToUser.size() <= 1000))
+        && (!('linkedProfileId' in data) || data.linkedProfileId == null || isValidId(data.linkedProfileId))
+        && (!('linkedVersionId' in data) || data.linkedVersionId == null || isValidId(data.linkedVersionId))
+        && (!('completedAtUtc' in data) || data.completedAtUtc == null || data.completedAtUtc is string)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEvaluationAdminNote(data, noteId) {
+      return data.keys().hasAll([
+          'id', 'targetType', 'targetId', 'adminNotes', 'updatedAtUtc', 'updatedByAdminId', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'targetType', 'targetId', 'adminNotes', 'updatedAtUtc', 'updatedByAdminId', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == noteId
+        && data.targetType in ['profile', 'request']
+        && isValidId(data.targetId)
+        && data.adminNotes is string && data.adminNotes.size() <= 4000
+        && data.updatedAtUtc is string && data.updatedAtUtc.size() >= 10
+        && isValidId(data.updatedByAdminId)
+        && data.updatedByAdminId == request.auth.uid
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEvaluationAuditLog(data, logId) {
+      return data.keys().hasAll([
+          'id', 'adminUid', 'action', 'profileId', 'changedParameters',
+          'timestampUtc', 'publicationStatus', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'adminUid', 'action', 'profileId', 'profileName',
+          'previousVersion', 'newVersion', 'changedParameters',
+          'timestampUtc', 'publicationStatus', 'requestId', 'note', 'createdAt'
+        ])
+        && isValidId(data.id)
+        && data.id == logId
+        && isValidId(data.adminUid)
+        && data.adminUid == request.auth.uid
+        && data.action in [
+          'profile_created', 'profile_updated_draft', 'profile_duplicated',
+          'profile_version_replaced', 'profile_activated', 'profile_deactivated',
+          'profile_archived', 'request_reviewed', 'request_more_info',
+          'request_approved', 'request_rejected', 'request_completed'
+        ]
+        && isValidId(data.profileId)
+        && data.changedParameters is list && data.changedParameters.size() <= 80
+        && (data.changedParameters.size() == 0 || data.changedParameters[0] is string)
+        && data.timestampUtc is string && data.timestampUtc.size() >= 10
+        && data.publicationStatus is string && data.publicationStatus.size() <= 40
+        && data.createdAt is timestamp;
+    }
+
+    function isValidUserEvaluationReport(data, userId, reportId) {
+      return data.keys().hasAll([
+          'ownerId', 'id', 'strategyId', 'sourceConfigFingerprint',
+          'datasetFingerprint', 'evaluatedAtUtc', 'reportPayload', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'id', 'strategyId', 'sourceBacktestResultId', 'sourceConfigFingerprint',
+          'datasetFingerprint', 'evaluatedAtUtc', 'chunkCount', 'reportPayload', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && isValidId(data.id)
+        && data.id == reportId
+        && isValidId(data.strategyId)
+        && (!('sourceBacktestResultId' in data) || data.sourceBacktestResultId == null || data.sourceBacktestResultId is string)
+        && data.sourceConfigFingerprint is string && data.sourceConfigFingerprint.size() >= 1 && data.sourceConfigFingerprint.size() <= 160
+        && data.datasetFingerprint is string && data.datasetFingerprint.size() >= 1 && data.datasetFingerprint.size() <= 160
+        && data.evaluatedAtUtc is string && data.evaluatedAtUtc.size() >= 10
+        && (!('chunkCount' in data) || (data.chunkCount is number && data.chunkCount >= 0 && data.chunkCount <= 5000))
+        && data.reportPayload is map
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserEvaluationReportChunk(data, userId, reportId, chunkId) {
+      return data.keys().hasAll([
+          'ownerId', 'reportId', 'chunkId', 'profileId', 'chunkIndex', 'timelineSlice', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'reportId', 'chunkId', 'profileId', 'chunkIndex', 'timelineSlice', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && isValidId(data.reportId)
+        && data.reportId == reportId
+        && isValidId(data.chunkId)
+        && data.chunkId == chunkId
+        && isValidId(data.profileId)
+        && data.chunkIndex is number && data.chunkIndex >= 0
+        && data.timelineSlice is list && data.timelineSlice.size() <= 5000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // -------------------------------------------------------------------------
     // Collection Rules
     // -------------------------------------------------------------------------
@@ -815,6 +1021,39 @@ service cloud.firestore {
           allow delete: if isValidId(userId) && isValidSymbol(symbol) && isValidId(chunkId) && isOwner(userId);
         }
       }
+
+      // User-scoped lossless Evaluation Simulator Reports
+      match /evaluation_reports/{reportId} {
+        allow get: if isValidId(reportId) && (isOwner(userId) || isAdmin());
+        allow list: if (isVerifiedUser() && request.auth.uid == userId && resource.data.ownerId == request.auth.uid) || isAdmin();
+        allow create: if isValidId(reportId)
+          && isOwner(userId)
+          && isValidUserEvaluationReport(incoming(), userId, reportId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isValidId(reportId)
+          && isOwner(userId)
+          && isValidUserEvaluationReport(incoming(), userId, reportId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().id == existing().id
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time;
+        allow delete: if isValidId(reportId) && (isOwner(userId) || isAdmin());
+
+        match /chunks/{chunkId} {
+          allow get: if isValidId(reportId) && isValidId(chunkId) && (isOwner(userId) || isAdmin());
+          allow list: if (isVerifiedUser() && request.auth.uid == userId && resource.data.ownerId == request.auth.uid) || isAdmin();
+          allow create: if isValidId(reportId) && isValidId(chunkId)
+            && isOwner(userId)
+            && isValidUserEvaluationReportChunk(incoming(), userId, reportId, chunkId)
+            && incoming().createdAt == request.time
+            && incoming().updatedAt == request.time
+            && exists(/databases/$(database)/documents/users/$(userId)/evaluation_reports/$(reportId));
+          allow update: if false;
+          allow delete: if isValidId(reportId) && isValidId(chunkId) && (isOwner(userId) || isAdmin());
+        }
+      }
     }
 
     // Shared Market Tick Archives: Read-only published access for verified users, Admin-only mutations
@@ -908,6 +1147,128 @@ service cloud.firestore {
           'estimatedCostUsd', 'latencyMs', 'status', 'error', 'updatedAt'
         ]);
       allow delete: if isValidId(logId) && isAdmin();
+    }
+
+    // Admin-Controlled Evaluation Simulator Profiles & Immutable Version History
+    match /evaluation_profiles/{profileId} {
+      allow get: if isValidId(profileId) && (isAdmin() || (isVerifiedUser() && resource.data.status == 'active'));
+      allow list: if isAdmin() || (isVerifiedUser() && resource.data.status == 'active');
+      allow create: if isValidId(profileId)
+        && isAdmin()
+        && isValidEvaluationProfile(incoming(), profileId)
+        && incoming().createdByAdminId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(profileId)
+        && isAdmin()
+        && isValidEvaluationProfile(incoming(), profileId)
+        && incoming().id == existing().id
+        && incoming().createdByAdminId == existing().createdByAdminId
+        && incoming().createdAt == existing().createdAt
+        && incoming().version >= existing().version
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(profileId) && isAdmin();
+
+      match /versions/{versionId} {
+        allow get: if isValidId(profileId) && isValidId(versionId) && (
+          isAdmin()
+          || (
+            isVerifiedUser()
+            && resource.data.publicationStatus == 'published'
+            && get(/databases/$(database)/documents/evaluation_profiles/$(profileId)).data.status == 'active'
+          )
+        );
+        allow list: if isAdmin() || (
+          isVerifiedUser()
+          && resource.data.publicationStatus == 'published'
+          && get(/databases/$(database)/documents/evaluation_profiles/$(profileId)).data.status == 'active'
+        );
+        allow create: if isValidId(profileId)
+          && isValidId(versionId)
+          && isAdmin()
+          && isValidEvaluationProfileVersion(incoming(), profileId, versionId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/evaluation_profiles/$(profileId));
+        allow update: if isValidId(profileId)
+          && isValidId(versionId)
+          && isAdmin()
+          && isValidEvaluationProfileVersion(incoming(), profileId, versionId)
+          && incoming().versionId == existing().versionId
+          && incoming().profileId == existing().profileId
+          && incoming().version == existing().version
+          && incoming().createdAtUtc == existing().createdAtUtc
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            existing().publicationStatus == 'draft'
+            || (
+              incoming().snapshot == existing().snapshot
+              && incoming().publishedByAdminId == existing().publishedByAdminId
+              && incoming().diff(existing()).affectedKeys().hasOnly(['publicationStatus', 'updatedAt'])
+              && incoming().publicationStatus in ['superseded', 'archived']
+            )
+          );
+        allow delete: if false;
+      }
+    }
+
+    // User Evaluation Profile Requests (Users submit/view own; Admin reviews/updates)
+    match /evaluation_profile_requests/{requestId} {
+      allow get: if isValidId(requestId) && (isAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid));
+      allow list: if isAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid);
+      allow create: if isValidId(requestId)
+        && isVerifiedUser()
+        && isValidEvaluationProfileRequest(incoming(), requestId)
+        && incoming().ownerId == request.auth.uid
+        && incoming().requesterEmail == request.auth.token.email
+        && incoming().status == 'submitted'
+        && (!('linkedProfileId' in incoming()) || incoming().linkedProfileId == null)
+        && (!('linkedVersionId' in incoming()) || incoming().linkedVersionId == null)
+        && (!('completedAtUtc' in incoming()) || incoming().completedAtUtc == null)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(requestId)
+        && isAdmin()
+        && isValidEvaluationProfileRequest(incoming(), requestId)
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().requesterEmail == existing().requesterEmail
+        && incoming().submittedAtUtc == existing().submittedAtUtc
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(requestId) && isAdmin();
+    }
+
+    // Strictly Admin-Only Internal Notes (zero leakage to ordinary users)
+    match /evaluation_profile_admin_notes/{noteId} {
+      allow get: if isValidId(noteId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(noteId)
+        && isAdmin()
+        && isValidEvaluationAdminNote(incoming(), noteId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(noteId)
+        && isAdmin()
+        && isValidEvaluationAdminNote(incoming(), noteId)
+        && incoming().id == existing().id
+        && incoming().targetType == existing().targetType
+        && incoming().targetId == existing().targetId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(noteId) && isAdmin();
+    }
+
+    // Append-Only Admin Audit Trail for Profile & Request Governance
+    match /evaluation_profile_audit_logs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(logId)
+        && isAdmin()
+        && isValidEvaluationAuditLog(incoming(), logId)
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
     }
   }
 }
