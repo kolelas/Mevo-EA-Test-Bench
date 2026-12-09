@@ -472,6 +472,35 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidEvaluationProfileCore(data, profileId) {
+      return isValidId(data.id)
+        && data.id == profileId
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 160
+        && data.description is string && data.description.size() <= 2000
+        && (!('affiliateUrl' in data) || data.affiliateUrl == null || (data.affiliateUrl is string && data.affiliateUrl.size() <= 500 && (data.affiliateUrl.size() == 0 || data.affiliateUrl.matches('^https?://.*'))))
+        && data.category in ['two_step', 'one_step', 'sprint', 'consistency', 'swing', 'custom_fictional']
+        && data.status in ['draft', 'active', 'inactive', 'archived']
+        && data.version is number && data.version >= 1
+        && isValidId(data.versionId)
+        && data.isFictional == true
+        && (!('sourceRequestId' in data) || data.sourceRequestId == null || isValidId(data.sourceRequestId))
+        && (!('pendingSupersessionVersionIds' in data) || (data.pendingSupersessionVersionIds is list && data.pendingSupersessionVersionIds.size() <= 500))
+        && data.initialBalance is number && data.initialBalance > 0
+        && data.accountCurrency is string && data.accountCurrency.size() >= 3 && data.accountCurrency.size() <= 5
+        && data.dailyLossLimitPct is number && data.dailyLossLimitPct > 0 && data.dailyLossLimitPct < 100
+        && data.dailyLossBasis in ['balance', 'equity', 'max_balance_equity']
+        && data.maxOverallLossPct is number && data.maxOverallLossPct > 0 && data.maxOverallLossPct < 100
+        && data.dailyLossLimitPct <= data.maxOverallLossPct
+        && data.overallLossBasis in ['initial_balance', 'trailing_high_water']
+        && data.profitObjectivePct is number && data.profitObjectivePct > 0 && data.profitObjectivePct <= 1000
+        && data.minTradingDays is number && data.minTradingDays >= 0
+        && data.minTrades is number && data.minTrades >= 0
+        && data.resetTimezone is string && data.resetTimezone.size() >= 1 && data.resetTimezone.size() <= 80
+        && data.resetHourLocal is number && data.resetHourLocal >= 0 && data.resetHourLocal <= 23
+        && isValidId(data.createdByAdminId)
+        && isValidId(data.updatedByAdminId);
+    }
+
     function isValidEvaluationProfile(data, profileId) {
       return data.keys().hasAll([
           'id', 'name', 'description', 'category', 'status', 'version', 'versionId',
@@ -483,7 +512,8 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'id', 'name', 'description', 'affiliateUrl', 'category', 'status', 'version', 'versionId',
           'createdAtUtc', 'updatedAtUtc', 'effectiveDateUtc', 'publishedAtUtc',
-          'createdByAdminId', 'updatedByAdminId', 'usageCount', 'isFictional',
+          'createdByAdminId', 'updatedByAdminId', 'sourceRequestId', 'pendingSupersessionVersionIds',
+          'usageCount', 'isFictional',
           'initialBalance', 'accountCurrency', 'startingBalance', 'startingEquity',
           'scalingFactor', 'accountMetadata', 'maxCalendarDays', 'maxTradingDays',
           'dailyLossLimitPct', 'dailyLossBasis', 'dailyResetBoundaryMode',
@@ -495,42 +525,71 @@ service cloud.firestore {
           'tradingDayDefinition', 'rulePriority', 'ruleToggles', 'ruleDescriptions',
           'resetTimezone', 'resetHourLocal', 'sourceTag', 'createdAt', 'updatedAt'
         ])
-        && isValidId(data.id)
-        && data.id == profileId
-        && data.name is string && data.name.size() >= 2 && data.name.size() <= 160
-        && data.description is string && data.description.size() <= 2000
-        && (!('affiliateUrl' in data) || data.affiliateUrl == null || (data.affiliateUrl is string && data.affiliateUrl.size() <= 500 && (data.affiliateUrl.size() == 0 || data.affiliateUrl.matches('^https?://.*'))))
-        && data.category in ['two_step', 'one_step', 'sprint', 'consistency', 'swing', 'custom_fictional']
-        && data.status in ['draft', 'active', 'inactive', 'archived']
-        && data.version is number && data.version >= 1
-        && isValidId(data.versionId)
-        && data.isFictional == true
-        && data.initialBalance is number && data.initialBalance > 0
-        && data.accountCurrency is string && data.accountCurrency.size() >= 3 && data.accountCurrency.size() <= 5
-        && (!('startingBalance' in data) || (data.startingBalance is number && data.startingBalance > 0))
-        && (!('startingEquity' in data) || (data.startingEquity is number && data.startingEquity > 0))
-        && (!('scalingFactor' in data) || (data.scalingFactor is number && data.scalingFactor > 0 && data.scalingFactor <= 100))
-        && (!('maxCalendarDays' in data) || data.maxCalendarDays == null || (data.maxCalendarDays is number && data.maxCalendarDays > 0))
-        && (!('maxTradingDays' in data) || data.maxTradingDays == null || (data.maxTradingDays is number && data.maxTradingDays > 0))
-        && data.dailyLossLimitPct is number && data.dailyLossLimitPct > 0 && data.dailyLossLimitPct < 100
-        && data.dailyLossBasis in ['balance', 'equity', 'max_balance_equity']
-        && data.maxOverallLossPct is number && data.maxOverallLossPct > 0 && data.maxOverallLossPct < 100
-        && data.dailyLossLimitPct <= data.maxOverallLossPct
-        && data.overallLossBasis in ['initial_balance', 'trailing_high_water']
-        && (!('overallBreachBasis' in data) || data.overallBreachBasis in ['equity', 'balance', 'min_balance_equity'])
-        && data.profitObjectivePct is number && data.profitObjectivePct > 0 && data.profitObjectivePct <= 1000
-        && data.minTradingDays is number && data.minTradingDays >= 0
-        && data.minTrades is number && data.minTrades >= 0
-        && (!('maxSingleDayProfitSharePct' in data) || data.maxSingleDayProfitSharePct == null || (data.maxSingleDayProfitSharePct is number && data.maxSingleDayProfitSharePct > 0 && data.maxSingleDayProfitSharePct <= 100))
-        && (!('recoveryRequiredAfterWarningPct' in data) || data.recoveryRequiredAfterWarningPct == null || (data.recoveryRequiredAfterWarningPct is number && data.recoveryRequiredAfterWarningPct > 0 && data.recoveryRequiredAfterWarningPct < data.maxOverallLossPct))
-        && (!('warningThresholdPct' in data) || data.warningThresholdPct == null || (data.warningThresholdPct is number && data.warningThresholdPct > 0 && data.warningThresholdPct < data.maxOverallLossPct))
-        && data.resetTimezone is string && data.resetTimezone.size() >= 1 && data.resetTimezone.size() <= 80
-        && data.resetHourLocal is number && data.resetHourLocal >= 0 && data.resetHourLocal <= 23
-        && isValidId(data.createdByAdminId)
-        && isValidId(data.updatedByAdminId)
+        && isValidEvaluationProfileCore(data, profileId)
         && data.updatedByAdminId == request.auth.uid
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    function isValidEvaluationProfileSnapshot(data, profileId) {
+      return data.keys().hasAll([
+          'id', 'name', 'category', 'status', 'version', 'versionId', 'isFictional',
+          'initialBalance', 'dailyLossLimitPct', 'maxOverallLossPct', 'profitObjectivePct'
+        ])
+        && !('createdAt' in data)
+        && !('updatedAt' in data)
+        && data.id == profileId
+        && data.isFictional == true
+        && data.version is number && data.version >= 1
+        && (!('affiliateUrl' in data) || data.affiliateUrl == null || (data.affiliateUrl is string && data.affiliateUrl.size() <= 500 && (data.affiliateUrl.size() == 0 || data.affiliateUrl.matches('^https?://.*'))));
+    }
+
+    function evaluationProfileCoreMatchesSnapshot(profileData, snapData) {
+      return profileData.diff(snapData).affectedKeys().hasOnly([
+        'createdAt', 'updatedAt', 'pendingSupersessionVersionIds',
+        'status', 'updatedAtUtc', 'publishedAtUtc', 'effectiveDateUtc',
+        'updatedByAdminId', 'sourceTag', 'usageCount'
+      ]);
+    }
+
+    function afterVersionMatchesProfile(profileData, profileId) {
+      let ver = getAfter(/databases/$(database)/documents/evaluation_profiles/$(profileId)/versions/$(profileData.versionId)).data;
+      return ver.profileId == profileId
+        && ver.version == profileData.version
+        && ver.versionId == profileData.versionId
+        && (profileData.status != 'archived' || ver.publicationStatus == 'archived')
+        && evaluationProfileCoreMatchesSnapshot(profileData, ver.snapshot);
+    }
+
+    function afterParentMatchesNewVersion(verData, profileId, versionId) {
+      let parent = getAfter(/databases/$(database)/documents/evaluation_profiles/$(profileId)).data;
+      return parent.versionId == versionId
+        && parent.version == verData.version
+        && (
+          (verData.publicationStatus == 'published' && parent.status == 'active')
+          || (verData.publicationStatus == 'draft' && parent.status in ['draft', 'inactive'])
+          || (verData.publicationStatus == 'archived' && parent.status == 'archived')
+        )
+        && evaluationProfileCoreMatchesSnapshot(parent, verData.snapshot);
+    }
+
+    function afterParentAllowsVersionUpdate(verData, exData, profileId, versionId) {
+      let parent = getAfter(/databases/$(database)/documents/evaluation_profiles/$(profileId)).data;
+      return (
+        exData.publicationStatus == 'draft'
+        && verData.publicationStatus in ['draft', 'published', 'archived']
+        && parent.versionId == versionId
+        && (verData.publicationStatus != 'published' || (parent.status == 'active' && evaluationProfileCoreMatchesSnapshot(parent, verData.snapshot)))
+        && (verData.publicationStatus != 'draft' || (parent.status in ['draft', 'inactive'] && evaluationProfileCoreMatchesSnapshot(parent, verData.snapshot)))
+        && (verData.publicationStatus != 'archived' || parent.status == 'archived')
+      ) || (
+        exData.publicationStatus == 'published'
+        && verData.snapshot == exData.snapshot
+        && verData.publishedByAdminId == exData.publishedByAdminId
+        && verData.diff(exData).affectedKeys().hasOnly(['publicationStatus', 'updatedAt'])
+        && verData.publicationStatus in ['superseded', 'archived']
+        && (parent.versionId != versionId || parent.status != 'active')
+      );
     }
 
     function isValidEvaluationProfileVersion(data, profileId, versionId) {
@@ -551,6 +610,20 @@ service cloud.firestore {
         && data.createdAtUtc is string && data.createdAtUtc.size() >= 10
         && isValidId(data.publishedByAdminId)
         && data.snapshot is map
+        && isValidEvaluationProfileSnapshot(data.snapshot, profileId)
+        && data.snapshot.version == data.version
+        && data.snapshot.versionId == data.versionId
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEvaluationCatalogMeta(data) {
+      return data.keys().hasAll(['initialized', 'updatedAtUtc', 'updatedByAdminId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['initialized', 'updatedAtUtc', 'updatedByAdminId', 'createdAt', 'updatedAt'])
+        && data.initialized is bool
+        && data.updatedAtUtc is string && data.updatedAtUtc.size() >= 10 && data.updatedAtUtc.size() <= 64
+        && isValidId(data.updatedByAdminId)
+        && data.updatedByAdminId == request.auth.uid
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -588,6 +661,19 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidRequestStatusTransition(prevStatus, nextStatus, prevCompletedAtUtc) {
+      return prevCompletedAtUtc == null
+        ? (
+          prevStatus == nextStatus
+          || (prevStatus == 'submitted' && nextStatus in ['under_review', 'more_info_required', 'approved', 'rejected'])
+          || (prevStatus == 'under_review' && nextStatus in ['more_info_required', 'approved', 'rejected'])
+          || (prevStatus == 'more_info_required' && nextStatus in ['under_review', 'approved', 'rejected'])
+          || (prevStatus == 'approved' && nextStatus in ['under_review', 'rejected'])
+          || (prevStatus == 'rejected' && nextStatus == 'under_review')
+        )
+        : (prevStatus == 'approved' && nextStatus == 'approved');
+    }
+
     function isValidEvaluationAdminNote(data, noteId) {
       return data.keys().hasAll([
           'id', 'targetType', 'targetId', 'adminNotes', 'updatedAtUtc', 'updatedByAdminId', 'createdAt', 'updatedAt'
@@ -615,7 +701,8 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'id', 'adminUid', 'action', 'profileId', 'profileName',
           'previousVersion', 'newVersion', 'changedParameters',
-          'timestampUtc', 'publicationStatus', 'requestId', 'note', 'createdAt'
+          'timestampUtc', 'publicationStatus', 'requestId', 'note',
+          'operationFingerprint', 'operationMode', 'createdAt'
         ])
         && isValidId(data.id)
         && data.id == logId
@@ -630,6 +717,8 @@ service cloud.firestore {
         && isValidId(data.profileId)
         && data.changedParameters is list && data.changedParameters.size() <= 80
         && (data.changedParameters.size() == 0 || data.changedParameters[0] is string)
+        && (!('operationFingerprint' in data) || (data.operationFingerprint is string && data.operationFingerprint.size() >= 1 && data.operationFingerprint.size() <= 128))
+        && (!('operationMode' in data) || (data.operationMode is string && data.operationMode.size() >= 1 && data.operationMode.size() <= 40))
         && data.timestampUtc is string && data.timestampUtc.size() >= 10
         && data.publicationStatus is string && data.publicationStatus.size() <= 40
         && data.createdAt is timestamp;
@@ -642,7 +731,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'ownerId', 'id', 'strategyId', 'sourceBacktestResultId', 'sourceConfigFingerprint',
-          'datasetFingerprint', 'evaluatedAtUtc', 'chunkCount', 'reportPayload', 'createdAt', 'updatedAt'
+          'datasetFingerprint', 'evaluatedAtUtc', 'chunkCount', 'activeChunkIds', 'reportPayload', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.ownerId)
         && data.ownerId == userId
@@ -654,6 +743,7 @@ service cloud.firestore {
         && data.datasetFingerprint is string && data.datasetFingerprint.size() >= 1 && data.datasetFingerprint.size() <= 160
         && data.evaluatedAtUtc is string && data.evaluatedAtUtc.size() >= 10
         && (!('chunkCount' in data) || (data.chunkCount is number && data.chunkCount >= 0 && data.chunkCount <= 5000))
+        && (!('activeChunkIds' in data) || (data.activeChunkIds is list && data.activeChunkIds.size() <= 5000 && (data.activeChunkIds.size() == 0 || isValidId(data.activeChunkIds[0]))))
         && data.reportPayload is map
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -1038,8 +1128,13 @@ service cloud.firestore {
           && isValidUserEvaluationReport(incoming(), userId, reportId)
           && incoming().ownerId == existing().ownerId
           && incoming().id == existing().id
+          && incoming().strategyId == existing().strategyId
           && incoming().createdAt == existing().createdAt
-          && incoming().updatedAt == request.time;
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'sourceBacktestResultId', 'sourceConfigFingerprint', 'datasetFingerprint',
+            'evaluatedAtUtc', 'chunkCount', 'activeChunkIds', 'reportPayload', 'updatedAt'
+          ]);
         allow delete: if isValidId(reportId) && (isOwner(userId) || isAdmin());
 
         match /chunks/{chunkId} {
@@ -1150,10 +1245,27 @@ service cloud.firestore {
       allow delete: if isValidId(logId) && isAdmin();
     }
 
+    // Evaluation catalog initialization sentinel (distinguishes uninitialized DB from intentionally empty active catalog)
+    match /evaluation_catalog_meta/{docId} {
+      allow get: if isValidId(docId) && isVerifiedUser();
+      allow list: if isAdmin();
+      allow create: if isValidId(docId)
+        && isAdmin()
+        && isValidEvaluationCatalogMeta(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(docId)
+        && isAdmin()
+        && isValidEvaluationCatalogMeta(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
     // Admin-Controlled Evaluation Simulator Profiles & Immutable Version History
     match /evaluation_profiles/{profileId} {
-      allow get: if isValidId(profileId) && (isAdmin() || (isVerifiedUser() && resource.data.status == 'active'));
-      allow list: if isAdmin() || (isVerifiedUser() && resource.data.status == 'active');
+      allow get: if isValidId(profileId) && (isAdmin() || (isVerifiedUser() && resource != null && resource.data.status == 'active'));
+      allow list: if isAdmin() || (isVerifiedUser() && resource != null && resource.data.status == 'active');
       allow create: if isValidId(profileId)
         && isAdmin()
         && isValidEvaluationProfile(incoming(), profileId)
@@ -1161,8 +1273,7 @@ service cloud.firestore {
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && existsAfter(/databases/$(database)/documents/evaluation_profiles/$(profileId)/versions/$(incoming().versionId))
-        && getAfter(/databases/$(database)/documents/evaluation_profiles/$(profileId)/versions/$(incoming().versionId)).data.profileId == profileId
-        && getAfter(/databases/$(database)/documents/evaluation_profiles/$(profileId)/versions/$(incoming().versionId)).data.version == incoming().version
+        && afterVersionMatchesProfile(incoming(), profileId)
         && (
           incoming().status != 'active'
           || getAfter(/databases/$(database)/documents/evaluation_profiles/$(profileId)/versions/$(incoming().versionId)).data.publicationStatus == 'published'
@@ -1173,16 +1284,51 @@ service cloud.firestore {
         && incoming().id == existing().id
         && incoming().createdByAdminId == existing().createdByAdminId
         && incoming().createdAt == existing().createdAt
-        && incoming().version >= existing().version
         && incoming().updatedAt == request.time
         && existsAfter(/databases/$(database)/documents/evaluation_profiles/$(profileId)/versions/$(incoming().versionId))
-        && getAfter(/databases/$(database)/documents/evaluation_profiles/$(profileId)/versions/$(incoming().versionId)).data.profileId == profileId
-        && getAfter(/databases/$(database)/documents/evaluation_profiles/$(profileId)/versions/$(incoming().versionId)).data.version == incoming().version
+        && afterVersionMatchesProfile(incoming(), profileId)
         && (
           incoming().status != 'active'
           || getAfter(/databases/$(database)/documents/evaluation_profiles/$(profileId)/versions/$(incoming().versionId)).data.publicationStatus == 'published'
+        )
+        && (
+          // Case 1: New version replacement (v -> v+1), superseding prior active version atomically
+          (
+            incoming().version == existing().version + 1
+            && incoming().versionId != existing().versionId
+            && (
+              existing().status != 'active'
+              || getAfter(/databases/$(database)/documents/evaluation_profiles/$(profileId)/versions/$(existing().versionId)).data.publicationStatus in ['superseded', 'archived']
+            )
+          )
+          // Case 2: Draft profile editing or activating/archiving a draft at same version
+          || (
+            existing().status == 'draft'
+            && incoming().version == existing().version
+            && incoming().versionId == existing().versionId
+          )
+          // Case 3: Non-mutating lifecycle transition between active <-> inactive -> archived (no rule parameter edits; archived cannot re-activate)
+          || (
+            existing().status in ['active', 'inactive']
+            && incoming().status in ['active', 'inactive', 'archived']
+            && incoming().version == existing().version
+            && incoming().versionId == existing().versionId
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'updatedAtUtc', 'publishedAtUtc', 'effectiveDateUtc',
+              'updatedByAdminId', 'sourceTag', 'pendingSupersessionVersionIds', 'updatedAt'
+            ])
+          )
+          // Case 4: Overflow supersession tracking cleanup
+          || (
+            incoming().version == existing().version
+            && incoming().versionId == existing().versionId
+            && incoming().status == existing().status
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'pendingSupersessionVersionIds', 'updatedAtUtc', 'updatedByAdminId', 'updatedAt'
+            ])
+          )
         );
-      allow delete: if isValidId(profileId) && isAdmin();
+      allow delete: if false;
 
       match /versions/{versionId} {
         allow get: if isValidId(profileId) && isValidId(versionId) && (
@@ -1191,12 +1337,14 @@ service cloud.firestore {
             isVerifiedUser()
             && resource.data.publicationStatus == 'published'
             && get(/databases/$(database)/documents/evaluation_profiles/$(profileId)).data.status == 'active'
+            && get(/databases/$(database)/documents/evaluation_profiles/$(profileId)).data.versionId == versionId
           )
         );
         allow list: if isAdmin() || (
           isVerifiedUser()
           && resource.data.publicationStatus == 'published'
           && get(/databases/$(database)/documents/evaluation_profiles/$(profileId)).data.status == 'active'
+          && get(/databases/$(database)/documents/evaluation_profiles/$(profileId)).data.versionId == resource.data.versionId
         );
         allow create: if isValidId(profileId)
           && isValidId(versionId)
@@ -1205,7 +1353,8 @@ service cloud.firestore {
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
           && existsAfter(/databases/$(database)/documents/evaluation_profiles/$(profileId))
-          && getAfter(/databases/$(database)/documents/evaluation_profiles/$(profileId)).data.version >= incoming().version;
+          && getAfter(/databases/$(database)/documents/evaluation_profiles/$(profileId)).data.version >= incoming().version
+          && afterParentMatchesNewVersion(incoming(), profileId, versionId);
         allow update: if isValidId(profileId)
           && isValidId(versionId)
           && isAdmin()
@@ -1216,15 +1365,7 @@ service cloud.firestore {
           && incoming().createdAtUtc == existing().createdAtUtc
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && (
-            existing().publicationStatus == 'draft'
-            || (
-              incoming().snapshot == existing().snapshot
-              && incoming().publishedByAdminId == existing().publishedByAdminId
-              && incoming().diff(existing()).affectedKeys().hasOnly(['publicationStatus', 'updatedAt'])
-              && incoming().publicationStatus in ['superseded', 'archived']
-            )
-          );
+          && afterParentAllowsVersionUpdate(incoming(), existing(), profileId, versionId);
         allow delete: if false;
       }
     }
@@ -1239,6 +1380,7 @@ service cloud.firestore {
         && incoming().ownerId == request.auth.uid
         && incoming().requesterEmail == request.auth.token.email
         && incoming().status == 'submitted'
+        && (!('statusMessageToUser' in incoming()) || incoming().statusMessageToUser == '')
         && (!('linkedProfileId' in incoming()) || incoming().linkedProfileId == null)
         && (!('linkedVersionId' in incoming()) || incoming().linkedVersionId == null)
         && (!('completedAtUtc' in incoming()) || incoming().completedAtUtc == null)
@@ -1253,6 +1395,23 @@ service cloud.firestore {
         && incoming().submittedAtUtc == existing().submittedAtUtc
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
+        && isValidRequestStatusTransition(existing().status, incoming().status, existing().get('completedAtUtc', null))
+        && (
+          (
+            (!('linkedProfileId' in incoming()) || incoming().linkedProfileId == null)
+            && (!('linkedVersionId' in incoming()) || incoming().linkedVersionId == null)
+          )
+          || incoming().status == 'approved'
+        )
+        && (
+          !('completedAtUtc' in incoming())
+          || incoming().completedAtUtc == null
+          || (
+            incoming().status == 'approved'
+            && ('linkedProfileId' in incoming()) && incoming().linkedProfileId is string && incoming().linkedProfileId.size() >= 1
+            && ('linkedVersionId' in incoming()) && incoming().linkedVersionId is string && incoming().linkedVersionId.size() >= 1
+          )
+        )
         && (
           !('linkedProfileId' in incoming())
           || incoming().linkedProfileId == null

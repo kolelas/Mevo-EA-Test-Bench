@@ -155,6 +155,9 @@ function canUserAccess(opts: {
   }
 
   if (collection === 'evaluation_profiles') {
+    if (op === 'delete') {
+      return { allowed: false, reason: 'PERMISSION_DENIED: evaluation profiles cannot be deleted; use archival instead' };
+    }
     if (op === 'get' || op === 'list') {
       if (isAdmin) return { allowed: true, reason: 'admin profile read' };
       if (existing?.status === 'active') return { allowed: true, reason: 'active public profile' };
@@ -170,6 +173,14 @@ function canUserAccess(opts: {
       !/^https?:\/\//.test(incoming.affiliateUrl)
     ) {
       return { allowed: false, reason: 'PERMISSION_DENIED: unsafe affiliate URL scheme rejected' };
+    }
+    if (op === 'update' && existing && incoming) {
+      if (existing.status === 'archived' && incoming.status !== 'archived' && Number(incoming.version) <= Number(existing.version)) {
+        return { allowed: false, reason: 'PERMISSION_DENIED: archived profile cannot be reactivated without version bump' };
+      }
+      if (existing.status === 'active' && Number(incoming.version) === Number(existing.version) && incoming.profitObjectivePct !== undefined && incoming.profitObjectivePct !== existing.profitObjectivePct) {
+        return { allowed: false, reason: 'PERMISSION_DENIED: active profile rule parameters cannot be mutated without version bump' };
+      }
     }
     return { allowed: true, reason: 'admin profile mutation' };
   }
@@ -191,6 +202,18 @@ function canUserAccess(opts: {
     return { allowed: true, reason: 'admin version write' };
   }
 
+  if (collection === 'evaluation_catalog_meta') {
+    if (op === 'delete') {
+      return { allowed: false, reason: 'PERMISSION_DENIED: evaluation catalog meta cannot be deleted' };
+    }
+    if (op === 'get') {
+      return { allowed: true, reason: 'verified user catalog meta read' };
+    }
+    return isAdmin
+      ? { allowed: true, reason: 'admin catalog meta list/write' }
+      : { allowed: false, reason: 'PERMISSION_DENIED: only admins may write/list catalog meta' };
+  }
+
   if (collection === 'evaluation_profile_requests') {
     if (op === 'get' || op === 'list') {
       if (isAdmin || existing?.ownerId === auth.uid) {
@@ -206,6 +229,9 @@ function canUserAccess(opts: {
       ) {
         return { allowed: false, reason: 'PERMISSION_DENIED: forged owner/email or non-submitted status rejected' };
       }
+      if (typeof incoming.statusMessageToUser === 'string' && incoming.statusMessageToUser.length > 0) {
+        return { allowed: false, reason: 'PERMISSION_DENIED: ordinary user cannot author admin statusMessageToUser' };
+      }
       if (
         typeof incoming.websiteReference === 'string' &&
         incoming.websiteReference.length > 0 &&
@@ -219,9 +245,13 @@ function canUserAccess(opts: {
       return { allowed: true, reason: 'verified requester submit' };
     }
     if (op === 'update' || op === 'delete') {
-      return isAdmin
-        ? { allowed: true, reason: 'admin request management' }
-        : { allowed: false, reason: 'PERMISSION_DENIED: ordinary users cannot update or approve requests' };
+      if (!isAdmin) {
+        return { allowed: false, reason: 'PERMISSION_DENIED: ordinary users cannot update or approve requests' };
+      }
+      if (op === 'update' && incoming && incoming.completedAtUtc != null && (incoming.status !== 'approved' || !incoming.linkedProfileId || !incoming.linkedVersionId)) {
+        return { allowed: false, reason: 'PERMISSION_DENIED: completed requests must be approved and linked' };
+      }
+      return { allowed: true, reason: 'admin request management' };
     }
   }
 
@@ -243,6 +273,9 @@ function canUserAccess(opts: {
   if (collection === 'user_evaluation_reports' || collection === 'user_evaluation_report_chunks') {
     if (!targetUserId || auth.uid !== targetUserId) {
       return { allowed: false, reason: 'PERMISSION_DENIED: evaluation report owner isolation' };
+    }
+    if (collection === 'user_evaluation_reports' && op === 'update' && incoming && 'injectedField' in incoming) {
+      return { allowed: false, reason: 'PERMISSION_DENIED: unexpected field in report update' };
     }
     return { allowed: true, reason: 'owner evaluation report access' };
   }
@@ -640,4 +673,84 @@ test('Firestore Rules Structure & Dirty Dozen Security TDD', () => {
     rulesContent.includes('existsAfter(/databases/$(database)/documents/evaluation_profiles/$(incoming().linkedProfileId))'),
     'request linking must verify linked profile exists after commit'
   );
+
+  // Batch 12.6.4: Remediation structural & policy assertions
+  assert.ok(rulesContent.includes('match /evaluation_catalog_meta/{docId}'));
+  assert.ok(rulesContent.includes('isValidEvaluationProfileCore'));
+  assert.ok(rulesContent.includes('evaluationProfileCoreMatchesSnapshot'));
+  assert.ok(rulesContent.includes('isValidRequestStatusTransition'));
+  assert.ok(Boolean(blueprint.firestore['/evaluation_catalog_meta/{docId}']));
+
+  assert.equal(
+    canUserAccess({ collection: 'evaluation_profiles', op: 'delete', auth: realAdmin, docId: 'sim_active' }).allowed,
+    false
+  );
+  assert.equal(
+    canUserAccess({
+      collection: 'evaluation_profiles',
+      op: 'update',
+      auth: realAdmin,
+      docId: 'sim_active',
+      existing: { status: 'active', version: 1, profitObjectivePct: 8 },
+      incoming: { status: 'active', version: 1, profitObjectivePct: 12 },
+    }).allowed,
+    false
+  );
+  assert.equal(
+    canUserAccess({
+      collection: 'evaluation_profiles',
+      op: 'update',
+      auth: realAdmin,
+      docId: 'sim_arch',
+      existing: { status: 'archived', version: 1 },
+      incoming: { status: 'active', version: 1 },
+    }).allowed,
+    false
+  );
+  assert.equal(
+    canUserAccess({
+      collection: 'evaluation_profile_requests',
+      op: 'create',
+      auth: trader,
+      docId: 'req_spoof_msg',
+      incoming: {
+        ownerId: 'trader_1',
+        requesterEmail: 'trader@example.com',
+        status: 'submitted',
+        statusMessageToUser: 'Admin approved fake message',
+      },
+    }).allowed,
+    false
+  );
+  assert.equal(
+    canUserAccess({
+      collection: 'evaluation_profile_requests',
+      op: 'update',
+      auth: realAdmin,
+      docId: 'req_bad_complete',
+      existing: { status: 'submitted' },
+      incoming: { status: 'submitted', completedAtUtc: '2026-12-09T00:00:00Z' },
+    }).allowed,
+    false
+  );
+  assert.equal(
+    canUserAccess({ collection: 'evaluation_catalog_meta', op: 'get', auth: trader, docId: 'default' }).allowed,
+    true
+  );
+  assert.equal(
+    canUserAccess({ collection: 'evaluation_catalog_meta', op: 'create', auth: trader, docId: 'default' }).allowed,
+    false
+  );
+  assert.equal(
+    canUserAccess({
+      collection: 'user_evaluation_reports',
+      op: 'update',
+      auth: trader,
+      targetUserId: 'trader_1',
+      docId: 'r1',
+      incoming: { injectedField: true },
+    }).allowed,
+    false
+  );
 });
+

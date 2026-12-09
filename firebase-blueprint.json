@@ -897,6 +897,8 @@
         "publishedAtUtc": { "type": "string" },
         "createdByAdminId": { "type": "string" },
         "updatedByAdminId": { "type": "string" },
+        "sourceRequestId": { "type": "string" },
+        "pendingSupersessionVersionIds": { "type": "array" },
         "usageCount": { "type": "number" },
         "isFictional": { "type": "boolean" },
         "initialBalance": { "type": "number" },
@@ -1069,6 +1071,8 @@
         "publicationStatus": { "type": "string" },
         "requestId": { "type": "string" },
         "note": { "type": "string" },
+        "operationFingerprint": { "type": "string", "maxLength": 128 },
+        "operationMode": { "type": "string", "maxLength": 40 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": [
@@ -1081,6 +1085,19 @@
         "publicationStatus",
         "createdAt"
       ]
+    },
+    "EvaluationCatalogMeta": {
+      "title": "EvaluationCatalogMeta",
+      "description": "Catalog initialization sentinel distinguishing uninitialized collections from intentionally empty active catalogs.",
+      "type": "object",
+      "properties": {
+        "initialized": { "type": "boolean" },
+        "updatedAtUtc": { "type": "string" },
+        "updatedByAdminId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["initialized", "updatedAtUtc", "updatedByAdminId", "createdAt", "updatedAt"]
     },
     "UserEvaluationReport": {
       "title": "UserEvaluationReport",
@@ -1095,6 +1112,7 @@
         "datasetFingerprint": { "type": "string" },
         "evaluatedAtUtc": { "type": "string" },
         "chunkCount": { "type": "number" },
+        "activeChunkIds": { "type": "array" },
         "reportPayload": { "type": "object" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -1213,6 +1231,10 @@
     "/evaluation_profile_audit_logs/{logId}": {
       "schema": { "$ref": "#/entities/EvaluationAuditLog" },
       "description": "Admin-only immutable audit ledger for all evaluation profile and request governance mutations."
+    },
+    "/evaluation_catalog_meta/{docId}": {
+      "schema": { "$ref": "#/entities/EvaluationCatalogMeta" },
+      "description": "Initialization sentinel distinguishing uninitialized collections from intentionally empty active catalogs."
     },
     "/admin_config/{docId}": {
       "schema": { "$ref": "#/entities/AdminRoadmapState" },

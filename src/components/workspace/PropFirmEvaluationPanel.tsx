@@ -30,7 +30,6 @@ import type {
   PropEvaluationStatus,
 } from '../../types/quant';
 import {
-  DEFAULT_PROP_EVALUATION_PROFILES,
   PROP_SIMULATION_DISCLAIMER,
   evaluateBacktestAgainstProfilesAsync,
   matchesEvaluationResultIdentity,
@@ -186,13 +185,9 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
   );
 
   // Admin-published active evaluation profiles (strictly read-only to ordinary users)
-  const [profiles, setProfiles] = useState<PropEvaluationProfile[]>(() =>
-    DEFAULT_PROP_EVALUATION_PROFILES.map((p) => ({ ...p, status: 'active' }))
-  );
-  const [profilesLoading, setProfilesLoading] = useState(false);
-  const [selectedProfileIds, setSelectedProfileIds] = useState<string[]>(() =>
-    DEFAULT_PROP_EVALUATION_PROFILES.map((p) => p.id)
-  );
+  const [profiles, setProfiles] = useState<PropEvaluationProfile[]>([]);
+  const [profilesLoading, setProfilesLoading] = useState(() => Boolean(governanceCtx.useCloud));
+  const [selectedProfileIds, setSelectedProfileIds] = useState<string[]>([]);
   const [showProfilesDrawer, setShowProfilesDrawer] = useState(false);
 
   // Saved evaluation reports history (unbounded, paginated)
@@ -202,6 +197,7 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
   const [showHistoryDrawer, setShowHistoryDrawer] = useState(false);
   const [storeRecoveryNote, setStoreRecoveryNote] = useState<string | null>(null);
   const [storageQuotaWarning, setStorageQuotaWarning] = useState<string | null>(null);
+  const [cloudSyncWarning, setCloudSyncWarning] = useState<string | null>(null);
   const [hydratedKey, setHydratedKey] = useState<string | null>(null);
 
   // User profile request state + own request history
@@ -226,9 +222,7 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
   const evalSeqRef = useRef(0);
   const loadSeqRef = useRef(0);
   const autoEvaluatedIdentitiesRef = useRef<Set<string>>(new Set());
-  const knownProfileIdsRef = useRef<string[]>(
-    DEFAULT_PROP_EVALUATION_PROFILES.map((p) => p.id)
-  );
+  const knownProfileIdsRef = useRef<string[]>([]);
 
   // Table filter, search & sort state
   const [statusFilter, setStatusFilter] = useState<PropEvaluationStatus | 'all'>('all');
@@ -270,12 +264,21 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
       );
       setProfiles(activeOnly);
       setSelectedProfileIds((prev) => {
+        if (activeOnly.length === 0) return [];
         const activeIdSet = new Set(activeOnly.map((p) => p.id));
         const kept = prev.filter((id) => activeIdSet.has(id));
         const merged = Array.from(new Set([...kept, ...newlyPublishedIds]));
         return merged.length > 0 ? merged : activeOnly.map((p) => p.id);
       });
       setUserRequests(requests);
+    } catch (err) {
+      if (loadSeqRef.current === seq) {
+        setCloudSyncWarning(
+          err instanceof Error
+            ? `Unable to load cloud evaluation profiles: ${err.message}`
+            : 'Unable to load cloud evaluation profiles.'
+        );
+      }
     } finally {
       if (loadSeqRef.current === seq) {
         setProfilesLoading(false);
@@ -292,6 +295,7 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
     setActiveReportId(null);
     setInspectedProfileId(null);
     setStorageQuotaWarning(null);
+    setCloudSyncWarning(null);
     autoEvaluatedIdentitiesRef.current.clear();
 
     const loaded = loadPropEvaluationStore(persistenceUserKey, strategyId);
@@ -313,12 +317,22 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
     void (async () => {
       await reloadCatalogAndRequests();
       if (governanceCtx.useCloud) {
-        const cloudReports = await fetchCloudUserEvaluationReports(
-          governanceCtx,
-          strategyId
-        ).catch(() => [] as PropEvaluationBatchReport[]);
-        if (!cancelled && cloudReports.length > 0) {
-          setSavedReports((prev) => mergeEvaluationReportHistory(prev, cloudReports));
+        try {
+          const cloudReports = await fetchCloudUserEvaluationReports(
+            governanceCtx,
+            strategyId
+          );
+          if (!cancelled && cloudReports.length > 0) {
+            setSavedReports((prev) => mergeEvaluationReportHistory(prev, cloudReports));
+          }
+        } catch (err) {
+          if (!cancelled) {
+            setCloudSyncWarning(
+              err instanceof Error
+                ? `Cloud evaluation history load warning: ${err.message}`
+                : 'Cloud evaluation history could not be loaded.'
+            );
+          }
         }
       }
       if (!cancelled) {
@@ -435,7 +449,13 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
         targets.map((p) => p.id)
       );
       if (governanceCtx.useCloud) {
-        void syncCloudUserEvaluationReport(governanceCtx, report).catch(() => {});
+        void syncCloudUserEvaluationReport(governanceCtx, report).catch((err) => {
+          setCloudSyncWarning(
+            err instanceof Error
+              ? `Cloud evaluation report sync failed (kept locally): ${err.message}`
+              : 'Cloud evaluation report sync failed (kept locally).'
+          );
+        });
       }
     } finally {
       if (evalSeqRef.current === seq) {
@@ -452,7 +472,7 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
     setIsEvaluating(false);
 
     const key = `${persistenceUserKey}::${strategyId}`;
-    if (hydratedKey !== key) return;
+    if (hydratedKey !== key || profilesLoading) return;
 
     if (!displayedResult || !dataCheck.valid) {
       setActiveReportId(null);
@@ -485,7 +505,7 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
       void runPropEvaluation(selectedProfiles);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hydratedKey, currentResultIdentityKey, dataCheck.valid, strategyId, persistenceUserKey]);
+  }, [hydratedKey, profilesLoading, currentResultIdentityKey, dataCheck.valid, strategyId, persistenceUserKey]);
 
   const handleResetHistoryOnly = () => {
     clearPropEvaluationStore(persistenceUserKey, strategyId);
@@ -757,6 +777,23 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
             type="button"
             onClick={() => setReqNotice(null)}
             className="text-[11px] font-semibold text-purple-700 hover:text-purple-950 cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {cloudSyncWarning && (
+        <div
+          role="status"
+          data-testid="prop-eval-cloud-warning"
+          className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950 flex items-center justify-between gap-2"
+        >
+          <span>{cloudSyncWarning}</span>
+          <button
+            type="button"
+            onClick={() => setCloudSyncWarning(null)}
+            className="text-[11px] font-semibold text-amber-800 cursor-pointer"
           >
             Dismiss
           </button>
@@ -1217,16 +1254,25 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
         >
           <div className="space-y-1">
             <div className="text-xs font-bold text-white">
-              Ready to Evaluate Selected Backtest Result
+              {profilesLoading
+                ? 'Loading Active Evaluation Profiles...'
+                : profiles.length === 0
+                  ? 'No Active Evaluation Profiles Currently Published'
+                  : 'Ready to Evaluate Selected Backtest Result'}
             </div>
             <div className="text-[11px] text-purple-200/80">
-              {selectedRun ? `Pass #${selectedRun.passNumber}` : displayedWindowLabel} has not been evaluated against your selected profiles yet.
+              {profilesLoading
+                ? 'Fetching published governance catalog from Cloud Firestore.'
+                : profiles.length === 0
+                  ? 'All profiles are currently inactive/archived or awaiting administrator publication. You may submit a profile request above.'
+                  : `${selectedRun ? `Pass #${selectedRun.passNumber}` : displayedWindowLabel} has not been evaluated against your selected profiles yet.`}
             </div>
           </div>
           <button
             type="button"
+            disabled={profilesLoading || selectedProfiles.length === 0}
             onClick={() => void runPropEvaluation()}
-            className="btn-neon-purple px-4 py-2 rounded-full text-xs font-semibold cursor-pointer"
+            className="btn-neon-purple px-4 py-2 rounded-full text-xs font-semibold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
           >
             Run Evaluation Now
           </button>

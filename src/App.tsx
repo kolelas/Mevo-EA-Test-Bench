@@ -56,6 +56,7 @@ import {
   loadUserOptimisations,
   loadUserProjectConfig,
   loadUserStrategies,
+  resolveAdminAccess,
   sanitizeUserDatasetSymbol,
   saveUserBacktest,
   saveUserCloudDataset,
@@ -174,7 +175,7 @@ export default function App() {
   const [authReady, setAuthReady] = useState(false);
   const [userProfile, setUserProfile] = useState<AuthUserProfile | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
-  const isAdmin = useMemo(() => isAdminUser(firebaseUser), [firebaseUser]);
+  const [isAdmin, setIsAdmin] = useState(false);
 
   const [activeSection, setActiveSection] = useState<AppSection>(() =>
     resolveAuthorizedSection(initialSection, false)
@@ -728,6 +729,7 @@ export default function App() {
       if (!didApplyInitialRouteRef.current) {
         didApplyInitialRouteRef.current = true;
         const e2eAdmin = isAdminUser(e2eUser);
+        setIsAdmin(e2eAdmin);
         const resolvedInit = resolveAuthorizedSection(initialSection, e2eAdmin);
         setActiveSection(resolvedInit);
         syncBrowserSectionHistory(resolvedInit, e2eAdmin, 'replace');
@@ -747,6 +749,7 @@ export default function App() {
         cloudUserManifestsRef.current = {};
         setCloudUserManifests({});
         setUserProfile(null);
+        setIsAdmin(false);
         setAuthError(null);
         setSavedStrategies([]);
         setRecentResults([]);
@@ -768,6 +771,7 @@ export default function App() {
       if (!user.emailVerified) {
         projectHydratedRef.current = false;
         setUserProfile(null);
+        setIsAdmin(false);
         setAuthError(
           'Your account email is not verified in Firebase Auth. Please verify your email or sign out to switch to a verified Google account.'
         );
@@ -780,10 +784,13 @@ export default function App() {
       cloudUserDatasetsRef.current = [];
       cloudUserManifestsRef.current = {};
       try {
-        const profile = await ensureUserProfile(user);
+        const [profile, adminAccess] = await Promise.all([
+          ensureUserProfile(user),
+          resolveAdminAccess(user),
+        ]);
         setUserProfile(profile);
+        setIsAdmin(adminAccess);
         setAuthError(null);
-        const adminAccess = isAdminUser(user);
         if (adminAccess) {
           void seedDefaultEvaluationProfilesIfEmpty(user.uid).catch(() => {
             // Non-blocking baseline seed when collection is empty
@@ -1078,6 +1085,7 @@ export default function App() {
           setActiveResult(null);
         }
       } catch (err) {
+        setIsAdmin(false);
         setAuthError(
           err instanceof Error ? err.message : 'Unable to initialize your authenticated workspace.'
         );

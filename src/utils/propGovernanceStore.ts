@@ -202,6 +202,20 @@ export function saveLocalEvaluationProfile(params: {
     throw new Error(`Evaluation profile ID "${profile.id}" already exists.`);
   }
 
+  const effectiveRequestId =
+    requestId !== undefined ? requestId : profile.sourceRequestId ?? existing?.sourceRequestId ?? null;
+  if (effectiveRequestId) {
+    const req = dbState.requests[effectiveRequestId];
+    if (!req) {
+      throw new Error(`Referenced profile request "${effectiveRequestId}" was not found.`);
+    }
+    if (req.status !== 'approved') {
+      throw new Error(
+        `Request "${effectiveRequestId}" must have status "approved" before linking or publishing a profile (current: "${req.status}").`
+      );
+    }
+  }
+
   const nextStatus: PropEvaluationProfileStatus =
     mode === 'edit_draft' && existing && existing.status === 'active'
       ? profile.status || 'draft'
@@ -226,6 +240,11 @@ export function saveLocalEvaluationProfile(params: {
     if (existing?.status === 'active') {
       throw new Error(
         'Cannot overwrite an active profile in place; use "Replace Configuration (New Version)" so historical versions and reports remain intact.'
+      );
+    }
+    if (existing?.status === 'archived') {
+      throw new Error(
+        'Archived profiles are immutable; use "Replace Configuration (New Version)" to publish a successor version.'
       );
     }
     action = 'profile_updated_draft';
@@ -255,6 +274,7 @@ export function saveLocalEvaluationProfile(params: {
     status: nextStatus,
     version: nextVersion,
     versionId,
+    sourceRequestId: effectiveRequestId,
     accountCurrency: (profile.accountCurrency || 'USD').toUpperCase(),
     startingBalance: profile.startingBalance ?? profile.initialBalance,
     startingEquity: profile.startingEquity ?? profile.startingBalance ?? profile.initialBalance,
@@ -321,14 +341,14 @@ export function saveLocalEvaluationProfile(params: {
     changedParameters,
     timestampUtc: now,
     publicationStatus: nextStatus,
-    requestId: requestId ?? null,
+    requestId: effectiveRequestId ?? null,
     note: changeSummary || undefined,
   };
   dbState.auditLogs = [auditLog, ...dbState.auditLogs];
 
-  if (requestId && dbState.requests[requestId] && nextStatus === 'active') {
-    dbState.requests[requestId] = {
-      ...dbState.requests[requestId],
+  if (effectiveRequestId && dbState.requests[effectiveRequestId] && nextStatus === 'active') {
+    dbState.requests[effectiveRequestId] = {
+      ...dbState.requests[effectiveRequestId],
       linkedProfileId: savedProfile.id,
       linkedVersionId: savedProfile.versionId,
       completedAtUtc: now,
@@ -344,15 +364,38 @@ export function transitionLocalProfileStatus(params: {
   actor: GovernanceActor;
   profileId: string;
   nextStatus: PropEvaluationProfileStatus;
+  requestId?: string | null;
   storageOverride?: StorageLike | null;
 }): PropEvaluationProfile {
-  const { actor, profileId, nextStatus, storageOverride } = params;
+  const { actor, profileId, nextStatus, requestId, storageOverride } = params;
   requireAdminActor(actor);
 
   const dbState = readDb(storageOverride);
   const existing = dbState.profiles[profileId];
   if (!existing) {
     throw new Error(`Evaluation profile "${profileId}" not found.`);
+  }
+  if (existing.status === 'archived' && nextStatus !== 'archived') {
+    throw new Error(
+      `Archived profile "${profileId}" cannot transition directly to "${nextStatus}". Create a new version (replace_version) instead.`
+    );
+  }
+  const effectiveRequestId =
+    nextStatus === 'active'
+      ? requestId !== undefined
+        ? requestId
+        : existing.sourceRequestId ?? null
+      : null;
+  if (effectiveRequestId) {
+    const req = dbState.requests[effectiveRequestId];
+    if (!req) {
+      throw new Error(`Referenced profile request "${effectiveRequestId}" was not found.`);
+    }
+    if (req.status !== 'approved') {
+      throw new Error(
+        `Request "${effectiveRequestId}" must have status "approved" before activating a linked profile (current: "${req.status}").`
+      );
+    }
   }
   if (nextStatus === 'active') {
     const check = validatePropEvaluationProfile(existing);
@@ -388,6 +431,16 @@ export function transitionLocalProfileStatus(params: {
       : v
   );
 
+  if (effectiveRequestId && nextStatus === 'active' && dbState.requests[effectiveRequestId]) {
+    dbState.requests[effectiveRequestId] = {
+      ...dbState.requests[effectiveRequestId],
+      linkedProfileId: profileId,
+      linkedVersionId: currentVersionId,
+      completedAtUtc: now,
+      updatedAtUtc: now,
+    };
+  }
+
   const action: PropEvaluationAuditAction =
     nextStatus === 'active'
       ? 'profile_activated'
@@ -409,6 +462,7 @@ export function transitionLocalProfileStatus(params: {
       changedParameters: ['status'],
       timestampUtc: now,
       publicationStatus: nextStatus,
+      requestId: effectiveRequestId ?? null,
     },
     ...dbState.auditLogs,
   ];
@@ -473,7 +527,7 @@ export function submitLocalProfileRequest(params: {
     submittedAtUtc: now,
     updatedAtUtc: now,
     status: 'submitted',
-    statusMessageToUser: 'Request submitted for administrator review.',
+    statusMessageToUser: '',
     linkedProfileId: null,
     linkedVersionId: null,
     completedAtUtc: null,
@@ -494,6 +548,23 @@ export function listLocalProfileRequests(
   return filtered
     .map((r) => sanitizeRequestForOrdinaryUser(r))
     .sort((a, b) => b.submittedAtUtc.localeCompare(a.submittedAtUtc));
+}
+
+function isValidLocalRequestTransition(
+  currentStatus: PropEvaluationRequestStatus,
+  nextStatus: PropEvaluationRequestStatus
+): boolean {
+  if (currentStatus === nextStatus) return true;
+  if (currentStatus === 'submitted') {
+    return ['under_review', 'more_info_required', 'approved', 'rejected'].includes(nextStatus);
+  }
+  if (currentStatus === 'under_review') {
+    return ['more_info_required', 'approved', 'rejected'].includes(nextStatus);
+  }
+  if (currentStatus === 'more_info_required') {
+    return ['under_review', 'approved', 'rejected'].includes(nextStatus);
+  }
+  return false;
 }
 
 export function updateLocalProfileRequestStatus(params: {
@@ -525,6 +596,35 @@ export function updateLocalProfileRequestStatus(params: {
   if (!existing) {
     throw new Error(`Evaluation profile request "${requestId}" not found.`);
   }
+  if (!isValidLocalRequestTransition(existing.status, nextStatus)) {
+    throw new Error(`Invalid request status transition: "${existing.status}" -> "${nextStatus}".`);
+  }
+
+  const nextLinkedProfileId =
+    linkedProfileId !== undefined ? linkedProfileId : existing.linkedProfileId ?? null;
+  const nextLinkedVersionId =
+    linkedVersionId !== undefined ? linkedVersionId : existing.linkedVersionId ?? null;
+
+  if (nextLinkedProfileId !== null && nextStatus !== 'approved') {
+    throw new Error('Only "approved" requests can link a profile or version.');
+  }
+  if (nextLinkedVersionId !== null && !nextLinkedProfileId) {
+    throw new Error('linkedVersionId requires linkedProfileId.');
+  }
+  if (nextLinkedProfileId) {
+    if (!dbState.profiles[nextLinkedProfileId]) {
+      throw new Error(`Linked profile "${nextLinkedProfileId}" does not exist.`);
+    }
+    if (nextLinkedVersionId) {
+      const vers = dbState.versions[nextLinkedProfileId] || [];
+      if (!vers.some((v) => v.versionId === nextLinkedVersionId)) {
+        throw new Error(`Linked version "${nextLinkedVersionId}" does not exist.`);
+      }
+    }
+  }
+  if (markCompleted && (nextStatus !== 'approved' || !nextLinkedProfileId || !nextLinkedVersionId)) {
+    throw new Error('Requests can only be marked completed when approved and linked to a profile version.');
+  }
 
   const now = new Date().toISOString();
   const updated: PropEvaluationProfileRequest = {
@@ -534,8 +634,8 @@ export function updateLocalProfileRequestStatus(params: {
       statusMessageToUser !== undefined
         ? statusMessageToUser.trim()
         : existing.statusMessageToUser,
-    linkedProfileId: linkedProfileId !== undefined ? linkedProfileId : existing.linkedProfileId ?? null,
-    linkedVersionId: linkedVersionId !== undefined ? linkedVersionId : existing.linkedVersionId ?? null,
+    linkedProfileId: nextLinkedProfileId,
+    linkedVersionId: nextLinkedVersionId,
     completedAtUtc: markCompleted ? now : existing.completedAtUtc ?? null,
     updatedAtUtc: now,
   };

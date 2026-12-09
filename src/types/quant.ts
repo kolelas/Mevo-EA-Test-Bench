@@ -1141,6 +1141,8 @@ export interface PropEvaluationProfile {
   publishedAtUtc?: string | null;
   createdByAdminId?: string;
   updatedByAdminId?: string;
+  sourceRequestId?: string | null;
+  pendingSupersessionVersionIds?: string[];
   usageCount?: number;
   isFictional: true;
   initialBalance: number;
@@ -1174,6 +1176,12 @@ export interface PropEvaluationProfile {
   resetTimezone: string;
   resetHourLocal: number;
   sourceTag?: 'preset' | 'admin' | 'custom';
+}
+
+export interface PropEvaluationCatalogMeta {
+  initialized: boolean;
+  updatedAtUtc: string;
+  updatedByAdminId: string;
 }
 
 export interface PropEvaluationProfileVersion {
@@ -1249,6 +1257,8 @@ export interface PropEvaluationAuditLogEntry {
   publicationStatus: string;
   requestId?: string | null;
   note?: string;
+  operationFingerprint?: string;
+  operationMode?: string;
 }
 
 export type PropEvaluationEventType =

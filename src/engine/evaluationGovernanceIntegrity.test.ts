@@ -12,14 +12,19 @@ import {
 import {
   EvaluationProfileSeedError,
   ProfilePublicationConflictError,
+  isCloudEvaluationCatalogInitialized,
   listCloudEvaluationProfiles,
   listCloudEvaluationProfileVersions,
+  loadCloudUserEvaluationReports,
+  recoverPendingEvaluationProfileSupersessions,
   saveCloudEvaluationProfile,
+  saveCloudUserEvaluationReport,
   seedDefaultEvaluationProfilesIfEmpty,
   transitionCloudProfileStatus,
   updateCloudProfileRequestStatus,
   type FirestoreArchiveOps,
 } from '../firebase';
+import { fetchEvaluationProfilesCatalog } from '../utils/propGovernanceClient';
 import { DEFAULT_PROP_EVALUATION_PROFILES } from '../engine/propFirmEvaluator';
 import type {
   PropEvaluationAuditLogEntry,
@@ -82,7 +87,9 @@ class InMemoryEvaluationFirestore {
       const parts = item.path.split('/');
       if (parts[0] === 'evaluation_profiles' && parts.length === 2) {
         const profileId = parts[1];
-        if (item.op === 'delete') continue;
+        if (item.op === 'delete') {
+          throw new Error('PERMISSION_DENIED: evaluation profiles cannot be deleted; archive instead');
+        }
         const inc = item.incoming!;
         const versionId = String(inc.versionId || '');
         const verDoc = postDocs.get(`evaluation_profiles/${profileId}/versions/${versionId}`);
@@ -101,6 +108,15 @@ class InMemoryEvaluationFirestore {
         }
         if (item.op === 'update' && item.existing && Number(inc.version) < Number(item.existing.version)) {
           throw new Error('PERMISSION_DENIED: version cannot decrease');
+        }
+        if (
+          item.op === 'update' &&
+          item.existing &&
+          item.existing.status === 'archived' &&
+          inc.status !== 'archived' &&
+          Number(inc.version) === Number(item.existing.version)
+        ) {
+          throw new Error('PERMISSION_DENIED: archived profile cannot transition back without version bump');
         }
       } else if (
         parts[0] === 'evaluation_profiles' &&
@@ -342,6 +358,10 @@ class InMemoryEvaluationFirestore {
       },
       runTransaction: async <T>(_db: unknown, updateFn: (tx: Transaction) => Promise<T>) => {
         for (let txAttempt = 0; txAttempt < 5; txAttempt++) {
+          const txSnapshot = new Map<string, Record<string, unknown>>();
+          for (const [k, v] of store.docs.entries()) {
+            txSnapshot.set(k, structuredClone(v));
+          }
           const readSnapshots = new Map<string, Record<string, unknown> | undefined>();
           const writes: Array<{
             op: 'set' | 'update' | 'delete';
@@ -358,7 +378,7 @@ class InMemoryEvaluationFirestore {
                 );
               }
               const p = (ref as unknown as { path: string }).path;
-              const live = store.docs.get(p);
+              const live = txSnapshot.get(p);
               const snapCopy = live ? structuredClone(live) : undefined;
               if (!readSnapshots.has(p)) {
                 readSnapshots.set(p, snapCopy);
@@ -985,10 +1005,325 @@ test('Transactional status transitions & request updates keep versions/requests/
         firestoreDb: db,
         firestoreOps: ops,
       }),
-    /missing evaluation profile/i
+    /missing evaluation profile|cannot be marked completed/i
   );
   const auditsAfter = Array.from(mem.docs.keys()).filter((k) =>
     k.startsWith('evaluation_profile_audit_logs/')
   ).length;
   assert.equal(auditsAfter, auditsBefore);
 });
+
+test('Batch 12.6.4: idempotency key fingerprint conflict, overflow recovery, catalog meta fallback, seeding safety, archived guards, and chunked reports', async () => {
+  const mem = new InMemoryEvaluationFirestore();
+  const { db, ops, setAuth } = mem.createOps();
+
+  // 1. Uninitialized cloud catalog falls back to defaults for ordinary user; once initialized & deactivated, returns []
+  const uninitUserCatalog = await fetchEvaluationProfilesCatalog(
+    {
+      actor: { uid: 'trader_1', email: 't1@example.com', displayName: 'T1', isAdmin: false },
+      useCloud: true,
+    },
+    { firestoreDb: db, firestoreOps: ops }
+  );
+  assert.equal(uninitUserCatalog.length, DEFAULT_PROP_EVALUATION_PROFILES.length);
+  assert.equal(await isCloudEvaluationCatalogInitialized({ firestoreDb: db, firestoreOps: ops }), false);
+
+  await seedDefaultEvaluationProfilesIfEmpty('admin_1', { firestoreDb: db, firestoreOps: ops });
+  assert.equal(await isCloudEvaluationCatalogInitialized({ firestoreDb: db, firestoreOps: ops }), true);
+
+  const seededProfiles = await listCloudEvaluationProfiles(true, { firestoreDb: db, firestoreOps: ops });
+  for (const p of seededProfiles) {
+    await transitionCloudProfileStatus({
+      adminUid: 'admin_1',
+      profile: p,
+      nextStatus: 'inactive',
+      firestoreDb: db,
+      firestoreOps: ops,
+    });
+  }
+  const emptiedUserCatalog = await fetchEvaluationProfilesCatalog(
+    {
+      actor: { uid: 'trader_1', email: 't1@example.com', displayName: 'T1', isAdmin: false },
+      useCloud: true,
+    },
+    { firestoreDb: db, firestoreOps: ops }
+  );
+  assert.deepEqual(emptiedUserCatalog, []);
+
+  // 2. Idempotency key reuse with altered payload or mode throws ProfilePublicationConflictError
+  const p1 = await saveCloudEvaluationProfile({
+    adminUid: 'admin_1',
+    profile: makeProfile('sim_fp_guard', { profitObjectivePct: 8 }),
+    mode: 'create',
+    idempotencyKey: 'idem_fp_1',
+    firestoreDb: db,
+    firestoreOps: ops,
+  });
+  // Exact replay succeeds
+  const p1Replay = await saveCloudEvaluationProfile({
+    adminUid: 'admin_1',
+    profile: makeProfile('sim_fp_guard', { profitObjectivePct: 8 }),
+    mode: 'create',
+    idempotencyKey: 'idem_fp_1',
+    firestoreDb: db,
+    firestoreOps: ops,
+  });
+  assert.equal(p1Replay.profile.versionId, p1.profile.versionId);
+  // Altered payload with same key fails
+  await assert.rejects(
+    () =>
+      saveCloudEvaluationProfile({
+        adminUid: 'admin_1',
+        profile: makeProfile('sim_fp_guard', { profitObjectivePct: 12 }),
+        mode: 'create',
+        idempotencyKey: 'idem_fp_1',
+        firestoreDb: db,
+        firestoreOps: ops,
+      }),
+    (err) => err instanceof ProfilePublicationConflictError
+  );
+
+  // 3. Overflow supersession failure leaves recoverable pendingSupersessionVersionIds and recoverPendingEvaluationProfileSupersessions cleans up
+  const overflowProf = makeProfile('sim_overflow_rec', {
+    version: 490,
+    versionId: 'sim_overflow_rec_v490',
+  });
+  mem.docs.set('evaluation_profiles/sim_overflow_rec', {
+    ...overflowProf,
+    createdAt: 1,
+    updatedAt: 1,
+    createdByAdminId: 'admin_1',
+    updatedByAdminId: 'admin_1',
+  });
+  for (let i = 1; i <= 490; i++) {
+    mem.docs.set(`evaluation_profiles/sim_overflow_rec/versions/sim_overflow_rec_v${i}`, {
+      versionId: `sim_overflow_rec_v${i}`,
+      profileId: 'sim_overflow_rec',
+      version: i,
+      publicationStatus: 'published',
+      publishedAtUtc: '2026-12-01T00:00:00.000Z',
+      createdAtUtc: '2026-12-01T00:00:00.000Z',
+      publishedByAdminId: 'admin_1',
+      snapshot: { ...overflowProf, version: i, versionId: `sim_overflow_rec_v${i}` },
+      createdAt: i,
+      updatedAt: i,
+    });
+  }
+  await assert.rejects(
+    () =>
+      saveCloudEvaluationProfile({
+        adminUid: 'admin_1',
+        profile: { ...overflowProf, profitObjectivePct: 15 },
+        mode: 'replace_version',
+        previousProfile: overflowProf,
+        firestoreDb: db,
+        firestoreOps: ops,
+        beforePhase: (phase) => {
+          if (phase === 'overflow_supersede_batch') throw new Error('OVERFLOW_BATCH_DROPPED');
+        },
+      }),
+    /OVERFLOW_BATCH_DROPPED/
+  );
+  const parentWithPending = mem.docs.get('evaluation_profiles/sim_overflow_rec') as Record<string, unknown>;
+  assert.ok(Array.isArray(parentWithPending.pendingSupersessionVersionIds));
+  assert.ok((parentWithPending.pendingSupersessionVersionIds as string[]).length > 0);
+
+  const recoveredSup = await recoverPendingEvaluationProfileSupersessions({
+    adminUid: 'admin_1',
+    profileId: 'sim_overflow_rec',
+    firestoreDb: db,
+    firestoreOps: ops,
+  });
+  assert.ok(recoveredSup.supersededVersionIds.length > 0);
+  const clearedParent = mem.docs.get('evaluation_profiles/sim_overflow_rec') as Record<string, unknown>;
+  assert.deepEqual(clearedParent.pendingSupersessionVersionIds, []);
+  const postOverflowVers = await listCloudEvaluationProfileVersions('sim_overflow_rec', true, {
+    firestoreDb: db,
+    firestoreOps: ops,
+  });
+  assert.equal(postOverflowVers.filter((v) => v.publicationStatus === 'published').length, 1);
+
+  // 4. Seeding refuses to synthesize fake v1 for v>1 preset missing v1
+  const secondPresetId = DEFAULT_PROP_EVALUATION_PROFILES[1].id;
+  const customizedPreset2 = makeProfile(secondPresetId, {
+    name: 'Replaced v2 Without v1',
+    version: 2,
+    versionId: `${secondPresetId}_v2`,
+  });
+  mem.docs.set(`evaluation_profiles/${secondPresetId}`, {
+    ...customizedPreset2,
+    createdAt: 1,
+    updatedAt: 1,
+    createdByAdminId: 'admin_1',
+    updatedByAdminId: 'admin_1',
+  });
+  mem.docs.set(`evaluation_profiles/${secondPresetId}/versions/${secondPresetId}_v2`, {
+    versionId: `${secondPresetId}_v2`,
+    profileId: secondPresetId,
+    version: 2,
+    publicationStatus: 'published',
+    publishedAtUtc: '2026-12-01T00:00:00.000Z',
+    createdAtUtc: '2026-12-01T00:00:00.000Z',
+    publishedByAdminId: 'admin_1',
+    snapshot: customizedPreset2,
+  });
+  mem.docs.delete(`evaluation_profiles/${secondPresetId}/versions/${secondPresetId}_v1`);
+
+  await assert.rejects(
+    () => seedDefaultEvaluationProfilesIfEmpty('admin_1', { firestoreDb: db, firestoreOps: ops }),
+    (err) =>
+      err instanceof EvaluationProfileSeedError &&
+      err.report.failedProfiles.some((f) => f.profileId === secondPresetId)
+  );
+  assert.equal(
+    mem.docs.has(`evaluation_profiles/${secondPresetId}/versions/${secondPresetId}_v1`),
+    false
+  );
+
+  // 5. Archived profile direct transition blocked; replace_version allowed; draft with sourceRequestId completes on activate
+  mem.docs.set('evaluation_profile_requests/req_draft_act', {
+    ...makeRequest('req_draft_act'),
+    createdAt: 1,
+    updatedAt: 1,
+  });
+  const reqDraft = await saveCloudEvaluationProfile({
+    adminUid: 'admin_1',
+    profile: makeProfile('sim_req_draft', { status: 'draft' }),
+    mode: 'create',
+    requestId: 'req_draft_act',
+    firestoreDb: db,
+    firestoreOps: ops,
+  });
+  const reqAfterDraft = mem.docs.get(
+    'evaluation_profile_requests/req_draft_act'
+  ) as unknown as PropEvaluationProfileRequest;
+  assert.equal(reqAfterDraft.linkedProfileId, null);
+  assert.equal(reqAfterDraft.completedAtUtc, null);
+
+  const reqActivated = await transitionCloudProfileStatus({
+    adminUid: 'admin_1',
+    profile: reqDraft.profile,
+    nextStatus: 'active',
+    firestoreDb: db,
+    firestoreOps: ops,
+  });
+  const reqAfterActivate = mem.docs.get(
+    'evaluation_profile_requests/req_draft_act'
+  ) as unknown as PropEvaluationProfileRequest;
+  assert.equal(reqAfterActivate.linkedProfileId, 'sim_req_draft');
+  assert.equal(reqAfterActivate.linkedVersionId, 'sim_req_draft_v1');
+  assert.ok(reqAfterActivate.completedAtUtc);
+
+  const archived = await transitionCloudProfileStatus({
+    adminUid: 'admin_1',
+    profile: reqActivated,
+    nextStatus: 'archived',
+    firestoreDb: db,
+    firestoreOps: ops,
+  });
+  await assert.rejects(
+    () =>
+      transitionCloudProfileStatus({
+        adminUid: 'admin_1',
+        profile: archived,
+        nextStatus: 'active',
+        firestoreDb: db,
+        firestoreOps: ops,
+      }),
+    /archived profile/i
+  );
+  const replacedFromArchived = await saveCloudEvaluationProfile({
+    adminUid: 'admin_1',
+    profile: { ...archived, status: 'active', profitObjectivePct: 11 },
+    mode: 'replace_version',
+    previousProfile: archived,
+    firestoreDb: db,
+    firestoreOps: ops,
+  });
+  assert.equal(replacedFromArchived.profile.version, 2);
+  assert.equal(replacedFromArchived.profile.status, 'active');
+
+  // Invalid request transition blocked
+  await assert.rejects(
+    () =>
+      updateCloudProfileRequestStatus({
+        adminUid: 'admin_1',
+        requestId: 'req_draft_act',
+        nextStatus: 'rejected',
+        firestoreDb: db,
+        firestoreOps: ops,
+      }),
+    /transition|approved/i
+  );
+
+  // 6. Chunked evaluation report overwrite cleanly replaces generation chunks & shrinks cleanly
+  setAuth({ uid: 'admin_1', emailVerified: true, isAdmin: true });
+  const makeTimeline = (count: number) =>
+    Array.from({ length: count }, (_, idx) => ({
+      timestampUtc: new Date(Date.UTC(2026, 11, 1) + idx * 3600_000).toISOString(),
+      balance: 100_000 + idx * 10,
+      equity: 100_000 + idx * 10,
+      dailyLossFloor: 95_000,
+      overallLossFloor: 90_000,
+      profitTargetLevel: 108_000,
+      dailyDrawdownPct: 0.5,
+      overallDrawdownPct: 0.5,
+    }));
+  const largeReport = {
+    id: 'rep_chunk_test_1',
+    ownerId: 'trader_1',
+    strategyId: 'strat_1',
+    strategyName: 'Strat One',
+    symbol: 'EURUSD',
+    timeframe: 'H1',
+    datasetProvider: 'Synth',
+    isSyntheticData: true,
+    evaluatedAtUtc: '2026-12-09T01:00:00.000Z',
+    batchHash: 'h1',
+    summary: {
+      totalProfilesTested: 3,
+      simulatedPasses: 2,
+      simulatedFails: 1,
+      compliantEndedCount: 2,
+    },
+    results: Array.from({ length: 3 }, (_, i) => ({
+      profileId: `p_${i}`,
+      profileName: `Profile ${i}`,
+      timeline: makeTimeline(1200),
+    })),
+  } as unknown as Parameters<typeof saveCloudUserEvaluationReport>[1];
+
+  await saveCloudUserEvaluationReport('trader_1', largeReport, { firestoreDb: db, firestoreOps: ops });
+  const gen1Manifest = mem.docs.get('users/trader_1/evaluation_reports/rep_chunk_test_1') as Record<string, unknown>;
+  const gen1Chunks = gen1Manifest.activeChunkIds as string[];
+  assert.ok(Array.isArray(gen1Chunks) && gen1Chunks.length > 0);
+  const loadedGen1 = await loadCloudUserEvaluationReports('trader_1', 'strat_1', {
+    firestoreDb: db,
+    firestoreOps: ops,
+  });
+  assert.equal(loadedGen1[0].results.length, 3);
+  assert.equal(loadedGen1[0].results[0].timeline.length, 1200);
+
+  // Shrink report down to 1 small result (0 chunks, inline)
+  const smallReport = {
+    ...largeReport,
+    batchHash: 'h2',
+    results: [{ profileId: 'p_only', profileName: 'Only Profile', timeline: makeTimeline(5) }],
+  } as unknown as Parameters<typeof saveCloudUserEvaluationReport>[1];
+  await saveCloudUserEvaluationReport('trader_1', smallReport, { firestoreDb: db, firestoreOps: ops });
+  const loadedGen2 = await loadCloudUserEvaluationReports('trader_1', 'strat_1', {
+    firestoreDb: db,
+    firestoreOps: ops,
+  });
+  assert.equal(loadedGen2[0].results.length, 1);
+  assert.equal((loadedGen2[0].results[0] as unknown as { profileId: string }).profileId, 'p_only');
+  assert.equal(loadedGen2[0].results[0].timeline.length, 5);
+  // Verify all old gen1 chunk docs were deleted
+  for (const oldChunkId of gen1Chunks) {
+    assert.equal(
+      mem.docs.has(`users/trader_1/evaluation_reports/rep_chunk_test_1/chunks/${oldChunkId}`),
+      false
+    );
+  }
+});
+

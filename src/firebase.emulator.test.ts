@@ -26,24 +26,34 @@ import {
   EvaluationProfileSeedError,
   ProfilePublicationConflictError,
   deleteUserCloudDataset,
+  ensureUserProfile,
   fetchUserCloudDatasetTicksWindow,
+  isCloudEvaluationCatalogInitialized,
   listCloudEvaluationProfiles,
   listCloudEvaluationProfileVersions,
+  loadCloudUserEvaluationReports,
   loadUserCloudDatasets,
   loadUserOptimisations,
+  resolveAdminAccess,
   saveCloudEvaluationProfile,
+  saveCloudUserEvaluationReport,
   saveUserCloudDataset,
   saveUserOptimisation,
   seedDefaultEvaluationProfilesIfEmpty,
+  submitCloudProfileRequest,
   transitionCloudProfileStatus,
+  updateCloudProfileRequestStatus,
   type UserCloudUploadPhase,
 } from './firebase';
+import type { User } from 'firebase/auth';
+import { fetchEvaluationProfilesCatalog } from './utils/propGovernanceClient';
 import { DEFAULT_PROP_EVALUATION_PROFILES } from './engine/propFirmEvaluator';
 import { finalizeCheckpoint } from './engine/testingLoop';
 import type {
   DatasetInfo,
   OptimisationRun,
   OptimisationSearchSummary,
+  PropEvaluationBatchReport,
   PropEvaluationProfile,
   PropEvaluationProfileRequest,
   TickQuoteProvenance,
@@ -1762,6 +1772,430 @@ test('Evaluation Profiles: recoverable default seeding restores partial presets 
   assert.equal(noop.seeded, false);
   assert.equal(noop.skippedExistingProfileIds.length, DEFAULT_PROP_EVALUATION_PROFILES.length);
 });
+
+test('Batch 12.6.4 Emulator Rules: profile delete/mutation bans, snapshot consistency, request transition/completion guards, idempotency conflict, and /admins/{uid} auth', async () => {
+  const admDb = adminDb();
+  const t1Db = traderDb(TRADER1_UID, 't1@example.com');
+  const t2Db = traderDb(TRADER2_UID, 't2@example.com');
+  const basePreset = DEFAULT_PROP_EVALUATION_PROFILES[0];
+
+  const v1Prof: PropEvaluationProfile = {
+    ...structuredClone(basePreset),
+    id: 'sim_emu_remed_1',
+    name: 'Remediation Guard Profile',
+    status: 'active',
+    version: 1,
+    versionId: 'sim_emu_remed_1_v1',
+  };
+
+  const savedV1 = await saveCloudEvaluationProfile({
+    adminUid: ADMIN_UID,
+    profile: v1Prof,
+    mode: 'create',
+    idempotencyKey: 'emu_remed_v1',
+    firestoreDb: admDb,
+  });
+
+  // 1. Even an administrator CANNOT delete an evaluation profile
+  await assertFails(deleteDoc(doc(admDb, 'evaluation_profiles', 'sim_emu_remed_1')));
+  const stillParent = await getDoc(doc(admDb, 'evaluation_profiles', 'sim_emu_remed_1'));
+  assert.equal(stillParent.exists(), true);
+
+  // 2. Direct updateDoc mutating rule parameters on an active profile WITHOUT version bump fails rules
+  await assertFails(
+    updateDoc(doc(admDb, 'evaluation_profiles', 'sim_emu_remed_1'), {
+      profitObjectivePct: 22,
+      updatedAtUtc: '2026-12-09T02:00:00.000Z',
+      updatedByAdminId: ADMIN_UID,
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // 3. Rogue version create where snapshot mismatches parent core or active status mismatch fails rules
+  await assertFails(
+    setDoc(
+      doc(admDb, 'evaluation_profiles', 'sim_emu_remed_1', 'versions', 'sim_emu_remed_1_v9'),
+      {
+        versionId: 'sim_emu_remed_1_v9',
+        profileId: 'sim_emu_remed_1',
+        version: 1,
+        publicationStatus: 'published',
+        publishedAtUtc: '2026-12-09T02:00:00.000Z',
+        createdAtUtc: '2026-12-09T02:00:00.000Z',
+        publishedByAdminId: ADMIN_UID,
+        snapshot: { ...v1Prof, profitObjectivePct: 99 },
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }
+    )
+  );
+
+  // 4. Reusing idempotency key with altered payload rejects with ProfilePublicationConflictError
+  await assert.rejects(
+    () =>
+      saveCloudEvaluationProfile({
+        adminUid: ADMIN_UID,
+        profile: { ...v1Prof, profitObjectivePct: 12 },
+        mode: 'create',
+        idempotencyKey: 'emu_remed_v1',
+        firestoreDb: admDb,
+      }),
+    (err) => err instanceof ProfilePublicationConflictError
+  );
+
+  // 5. Archiving & verifying archived profile cannot transition directly back to active in rules or service
+  const archived = await transitionCloudProfileStatus({
+    adminUid: ADMIN_UID,
+    profile: savedV1.profile,
+    nextStatus: 'archived',
+    firestoreDb: admDb,
+  });
+  await assertFails(
+    updateDoc(doc(admDb, 'evaluation_profiles', 'sim_emu_remed_1'), {
+      status: 'active',
+      updatedAtUtc: '2026-12-09T02:05:00.000Z',
+      updatedByAdminId: ADMIN_UID,
+      updatedAt: serverTimestamp(),
+    })
+  );
+  await assert.rejects(
+    () =>
+      transitionCloudProfileStatus({
+        adminUid: ADMIN_UID,
+        profile: archived,
+        nextStatus: 'active',
+        firestoreDb: admDb,
+      }),
+    /archived profile/i
+  );
+
+  // Replacing archived profile with v2 succeeds
+  const v2Active = await saveCloudEvaluationProfile({
+    adminUid: ADMIN_UID,
+    profile: { ...archived, status: 'active', profitObjectivePct: 11 },
+    mode: 'replace_version',
+    previousProfile: archived,
+    firestoreDb: admDb,
+  });
+  assert.equal(v2Active.profile.version, 2);
+  assert.equal(v2Active.profile.status, 'active');
+
+  // 6. Ordinary user request create rejects pre-authored statusMessageToUser; valid empty message succeeds
+  await assertFails(
+    setDoc(doc(t1Db, 'evaluation_profile_requests', 'req_spoof_msg_emu'), {
+      id: 'req_spoof_msg_emu',
+      ownerId: TRADER1_UID,
+      requesterDisplayName: 'T1',
+      requesterEmail: 't1@example.com',
+      requestedName: 'Fake Msg Request',
+      reason: 'Need custom prop simulator preset.',
+      websiteReference: '',
+      additionalInfo: '',
+      submittedAtUtc: '2026-12-09T02:00:00.000Z',
+      updatedAtUtc: '2026-12-09T02:00:00.000Z',
+      status: 'submitted',
+      statusMessageToUser: 'Approved by Admin',
+      linkedProfileId: null,
+      linkedVersionId: null,
+      completedAtUtc: null,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+  const cleanReq = await submitCloudProfileRequest({
+    uid: TRADER1_UID,
+    displayName: 'Trader One',
+    email: 't1@example.com',
+    requestedName: 'Valid Request Emu',
+    reason: 'Testing clean submission invariants',
+    firestoreDb: t1Db,
+  });
+  assert.equal(cleanReq.status, 'submitted');
+  assert.equal(cleanReq.statusMessageToUser, '');
+
+  // Admin cannot mark submitted/unlinked request completed directly in rules or service
+  await assertFails(
+    updateDoc(doc(admDb, 'evaluation_profile_requests', cleanReq.id), {
+      completedAtUtc: '2026-12-09T02:10:00.000Z',
+      updatedAtUtc: '2026-12-09T02:10:00.000Z',
+      updatedAt: serverTimestamp(),
+    })
+  );
+  await assert.rejects(
+    () =>
+      updateCloudProfileRequestStatus({
+        adminUid: ADMIN_UID,
+        requestId: cleanReq.id,
+        nextStatus: 'under_review',
+        markCompleted: true,
+        firestoreDb: admDb,
+      }),
+    /cannot be marked completed/i
+  );
+
+  // 7. /admins/{uid} doc grants dynamic admin access & /users/{uid}.role tampering cannot elevate ordinary user
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const bypass = ctx.firestore() as unknown as Firestore;
+    await setDoc(doc(bypass, 'admins', TRADER2_UID), {
+      uid: TRADER2_UID,
+      email: 't2@example.com',
+      grantedAt: serverTimestamp(),
+    });
+    // Simulate tampered /users/{uid}.role = 'admin' for TRADER1_UID
+    await setDoc(doc(bypass, 'users', TRADER1_UID), {
+      uid: TRADER1_UID,
+      email: 't1@example.com',
+      displayName: 'T1',
+      role: 'admin',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  });
+
+  const t1MockUser = {
+    uid: TRADER1_UID,
+    email: 't1@example.com',
+    emailVerified: true,
+    displayName: 'T1',
+  } as unknown as User;
+  const t2MockUser = {
+    uid: TRADER2_UID,
+    email: 't2@example.com',
+    emailVerified: true,
+    displayName: 'T2',
+  } as unknown as User;
+
+  assert.equal(await resolveAdminAccess(t1MockUser, { firestoreDb: t1Db }), false);
+  const t1Ensured = await ensureUserProfile(t1MockUser, { firestoreDb: t1Db });
+  assert.equal(t1Ensured.role, 'user');
+  await assertFails(
+    setDoc(doc(t1Db, 'evaluation_catalog_meta', 'default'), {
+      initialized: true,
+      updatedAtUtc: '2026-12-09T02:00:00.000Z',
+      updatedByAdminId: TRADER1_UID,
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  assert.equal(await resolveAdminAccess(t2MockUser, { firestoreDb: t2Db }), true);
+  const t2Ensured = await ensureUserProfile(t2MockUser, { firestoreDb: t2Db });
+  assert.equal(t2Ensured.role, 'admin');
+  const t2Created = await saveCloudEvaluationProfile({
+    adminUid: TRADER2_UID,
+    profile: {
+      ...v1Prof,
+      id: 'sim_t2_adm',
+      name: 'Admin Doc User Profile',
+      version: 1,
+      versionId: 'sim_t2_adm_v1',
+    },
+    mode: 'create',
+    firestoreDb: t2Db,
+  });
+  assert.equal(t2Created.profile.createdByAdminId, TRADER2_UID);
+});
+
+test('Batch 12.6.4 Emulator Service: live catalog_meta empty vs uninitialized, draft-request activation, seeding v>1 safety, and chunked evaluation report lifecycle', async () => {
+  const admDb = adminDb();
+  const t1Db = traderDb(TRADER1_UID, 't1@example.com');
+  const t1ClientCtx = {
+    actor: { uid: TRADER1_UID, email: 't1@example.com', displayName: 'Trader 1', isAdmin: false },
+    useCloud: true,
+  };
+
+  // 1. Fresh uninitialized DB returns defaults to ordinary users
+  assert.equal(await isCloudEvaluationCatalogInitialized({ firestoreDb: t1Db }), false);
+  const freshCatalog = await fetchEvaluationProfilesCatalog(t1ClientCtx, { firestoreDb: t1Db });
+  assert.equal(freshCatalog.length, DEFAULT_PROP_EVALUATION_PROFILES.length);
+
+  // 2. After seeding, deactivating all profiles sets catalog initialized=true and ordinary users receive []
+  await seedDefaultEvaluationProfilesIfEmpty(ADMIN_UID, { firestoreDb: admDb });
+  assert.equal(await isCloudEvaluationCatalogInitialized({ firestoreDb: t1Db }), true);
+  const allSeeded = await listCloudEvaluationProfiles(true, { firestoreDb: admDb });
+  const deactivatedSeeded: PropEvaluationProfile[] = [];
+  for (const p of allSeeded) {
+    deactivatedSeeded.push(
+      await transitionCloudProfileStatus({
+        adminUid: ADMIN_UID,
+        profile: p,
+        nextStatus: 'inactive',
+        firestoreDb: admDb,
+      })
+    );
+  }
+  const emptiedCatalog = await fetchEvaluationProfilesCatalog(t1ClientCtx, { firestoreDb: t1Db });
+  assert.deepEqual(emptiedCatalog, []);
+
+  // 3. Approved request -> create draft -> activate transitions request atomically
+  const req = await submitCloudProfileRequest({
+    uid: TRADER1_UID,
+    displayName: 'T1',
+    email: 't1@example.com',
+    requestedName: 'Emulator Draft Request Profile',
+    reason: 'Verify draft->activate request linking',
+    firestoreDb: t1Db,
+  });
+  await updateCloudProfileRequestStatus({
+    adminUid: ADMIN_UID,
+    requestId: req.id,
+    nextStatus: 'approved',
+    statusMessageToUser: 'Approved as draft',
+    firestoreDb: admDb,
+  });
+  const basePreset = DEFAULT_PROP_EVALUATION_PROFILES[0];
+  const draftRes = await saveCloudEvaluationProfile({
+    adminUid: ADMIN_UID,
+    profile: {
+      ...structuredClone(basePreset),
+      id: 'sim_emu_req_draft',
+      name: 'Draft Request Profile',
+      status: 'draft',
+      version: 1,
+      versionId: 'sim_emu_req_draft_v1',
+    },
+    mode: 'create',
+    requestId: req.id,
+    firestoreDb: admDb,
+  });
+  assert.equal(draftRes.profile.sourceRequestId, req.id);
+  const reqBeforeAct = (await getDoc(doc(admDb, 'evaluation_profile_requests', req.id))).data() as PropEvaluationProfileRequest;
+  assert.equal(reqBeforeAct.linkedProfileId, null);
+
+  await transitionCloudProfileStatus({
+    adminUid: ADMIN_UID,
+    profile: draftRes.profile,
+    nextStatus: 'active',
+    firestoreDb: admDb,
+  });
+  const reqAfterAct = (await getDoc(doc(admDb, 'evaluation_profile_requests', req.id))).data() as PropEvaluationProfileRequest;
+  assert.equal(reqAfterAct.linkedProfileId, 'sim_emu_req_draft');
+  assert.equal(reqAfterAct.linkedVersionId, 'sim_emu_req_draft_v1');
+  assert.ok(reqAfterAct.completedAtUtc);
+
+  // 4. Seeding refuses to synthesize v1 for preset at version=2 without v1
+  const targetPreset = DEFAULT_PROP_EVALUATION_PROFILES[2];
+  const currentTargetProfile = deactivatedSeeded.find((x) => x.id === targetPreset.id)!;
+  await saveCloudEvaluationProfile({
+    adminUid: ADMIN_UID,
+    profile: {
+      ...currentTargetProfile,
+      status: 'active',
+      profitObjectivePct: 13,
+    },
+    mode: 'replace_version',
+    previousProfile: currentTargetProfile,
+    firestoreDb: admDb,
+  });
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const bypass = ctx.firestore() as unknown as Firestore;
+    await deleteDoc(
+      doc(bypass, 'evaluation_profiles', targetPreset.id, 'versions', `${targetPreset.id}_v1`)
+    );
+  });
+  await assert.rejects(
+    () => seedDefaultEvaluationProfilesIfEmpty(ADMIN_UID, { firestoreDb: admDb }),
+    (err) =>
+      err instanceof EvaluationProfileSeedError &&
+      err.report.failedProfiles.some((f) => f.profileId === targetPreset.id)
+  );
+  const syntheticV1 = await getDoc(
+    doc(admDb, 'evaluation_profiles', targetPreset.id, 'versions', `${targetPreset.id}_v1`)
+  );
+  assert.equal(syntheticV1.exists(), false);
+
+  // 5. Chunked evaluation report save, overwrite shrink-to-0, missing chunk detection, and rule enforcement
+  const makeEmuTimeline = (count: number) =>
+    Array.from({ length: count }, (_, idx) => ({
+      timestampUtc: new Date(Date.UTC(2026, 11, 1) + idx * 3600_000).toISOString(),
+      balance: 100_000 + idx * 10,
+      equity: 100_000 + idx * 10,
+      dailyLossFloor: 95_000,
+      overallLossFloor: 90_000,
+      profitTargetLevel: 108_000,
+      dailyDrawdownPct: 0.5,
+      overallDrawdownPct: 0.5,
+    }));
+  const chunkedReport = {
+    id: 'emu_rep_1',
+    ownerId: TRADER1_UID,
+    strategyId: 'strat_emu_rep',
+    strategyName: 'Emu Strategy',
+    sourceConfigFingerprint: 'cfg_fp_emu_1',
+    datasetFingerprint: 'ds_fp_emu_1',
+    symbol: 'EURUSD',
+    timeframe: 'H1',
+    datasetProvider: 'Emulator Feed',
+    isSyntheticData: true,
+    evaluatedAtUtc: '2026-12-09T03:00:00.000Z',
+    batchHash: 'hash_v1',
+    summary: {
+      totalProfilesTested: 3,
+      simulatedPasses: 2,
+      simulatedFails: 1,
+      compliantEndedCount: 2,
+    },
+    results: Array.from({ length: 3 }, (_, i) => ({
+      profileId: `p_${i}`,
+      profileName: `Sim Profile ${i}`,
+      timeline: makeEmuTimeline(1200),
+    })),
+  } as unknown as PropEvaluationBatchReport;
+
+  await saveCloudUserEvaluationReport(TRADER1_UID, chunkedReport, { firestoreDb: t1Db });
+  const manSnap1 = await getDoc(doc(t1Db, 'users', TRADER1_UID, 'evaluation_reports', 'emu_rep_1'));
+  const activeChunks1 = (manSnap1.data()?.activeChunkIds as string[]) || [];
+  assert.ok(activeChunks1.length > 0);
+  const loaded1 = await loadCloudUserEvaluationReports(TRADER1_UID, 'strat_emu_rep', {
+    firestoreDb: t1Db,
+  });
+  assert.equal(loaded1[0].results.length, 3);
+  assert.equal(loaded1[0].results[0].timeline.length, 1200);
+
+  // Overwrite shrinking to inline (< chunk limit) deletes all old chunks
+  const inlineReport = {
+    ...chunkedReport,
+    batchHash: 'hash_v2',
+    results: [{ profileId: 'p_compact', profileName: 'Compact', timeline: makeEmuTimeline(5) }],
+  } as unknown as PropEvaluationBatchReport;
+  await saveCloudUserEvaluationReport(TRADER1_UID, inlineReport, { firestoreDb: t1Db });
+  const loaded2 = await loadCloudUserEvaluationReports(TRADER1_UID, 'strat_emu_rep', {
+    firestoreDb: t1Db,
+  });
+  assert.equal(loaded2[0].results.length, 1);
+  assert.equal(loaded2[0].results[0].profileId, 'p_compact');
+  assert.equal(loaded2[0].results[0].timeline.length, 5);
+  for (const cid of activeChunks1) {
+    const oldChunk = await getDoc(
+      doc(t1Db, 'users', TRADER1_UID, 'evaluation_reports', 'emu_rep_1', 'chunks', cid)
+    );
+    assert.equal(oldChunk.exists(), false);
+  }
+
+  // Write chunked again, delete one chunk via bypass, verify load throws completeness error
+  await saveCloudUserEvaluationReport(TRADER1_UID, chunkedReport, { firestoreDb: t1Db });
+  const manSnap2 = await getDoc(doc(t1Db, 'users', TRADER1_UID, 'evaluation_reports', 'emu_rep_1'));
+  const activeChunks2 = (manSnap2.data()?.activeChunkIds as string[]) || [];
+  assert.ok(activeChunks2.length > 0);
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const bypass = ctx.firestore() as unknown as Firestore;
+    await deleteDoc(
+      doc(bypass, 'users', TRADER1_UID, 'evaluation_reports', 'emu_rep_1', 'chunks', activeChunks2[0])
+    );
+  });
+  await assert.rejects(
+    () => loadCloudUserEvaluationReports(TRADER1_UID, 'strat_emu_rep', { firestoreDb: t1Db }),
+    /incomplete.*missing chunk/i
+  );
+
+  // Injecting unexpected fields into user evaluation report update fails rules
+  await assertFails(
+    updateDoc(doc(t1Db, 'users', TRADER1_UID, 'evaluation_reports', 'emu_rep_1'), {
+      unexpectedMaliciousField: 'evil',
+      updatedAt: serverTimestamp(),
+    })
+  );
+});
+
 
 
 

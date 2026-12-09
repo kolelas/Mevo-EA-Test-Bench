@@ -10,6 +10,7 @@ import type {
 } from '../types/quant';
 import { DEFAULT_PROP_EVALUATION_PROFILES } from '../engine/propFirmEvaluator';
 import {
+  isCloudEvaluationCatalogInitialized,
   listCloudEvaluationAdminNotes,
   listCloudEvaluationAuditLogs,
   listCloudEvaluationProfiles,
@@ -22,6 +23,7 @@ import {
   submitCloudProfileRequest,
   transitionCloudProfileStatus,
   updateCloudProfileRequestStatus,
+  type EvaluationCloudDeps,
 } from '../firebase';
 import {
   getLocalAdminNotesMap,
@@ -43,16 +45,21 @@ export interface GovernanceRuntimeContext {
 }
 
 export async function fetchEvaluationProfilesCatalog(
-  ctx: GovernanceRuntimeContext
+  ctx: GovernanceRuntimeContext,
+  options?: EvaluationCloudDeps
 ): Promise<PropEvaluationProfile[]> {
   if (ctx.useCloud) {
     if (ctx.actor.isAdmin) {
-      await seedDefaultEvaluationProfilesIfEmpty(ctx.actor.uid);
-      return listCloudEvaluationProfiles(true);
+      await seedDefaultEvaluationProfilesIfEmpty(ctx.actor.uid, options);
+      return listCloudEvaluationProfiles(true, options);
     }
-    const cloud = await listCloudEvaluationProfiles(false);
+    const cloud = await listCloudEvaluationProfiles(false, options);
     if (cloud.length > 0) return cloud;
-    // Out-of-the-box baseline active presets if Firestore catalog hasn't been initialized yet
+    // Respect explicit empty active set once catalog has been initialized by administrators.
+    const initialized = await isCloudEvaluationCatalogInitialized(options);
+    if (initialized) {
+      return [];
+    }
     return DEFAULT_PROP_EVALUATION_PROFILES.map((p) => ({ ...p, status: 'active' }));
   }
   return listLocalEvaluationProfiles(ctx.actor);
@@ -60,10 +67,11 @@ export async function fetchEvaluationProfilesCatalog(
 
 export async function fetchEvaluationProfileVersions(
   ctx: GovernanceRuntimeContext,
-  profileId: string
+  profileId: string,
+  options?: EvaluationCloudDeps
 ): Promise<PropEvaluationProfileVersion[]> {
   if (ctx.useCloud) {
-    return listCloudEvaluationProfileVersions(profileId, ctx.actor.isAdmin);
+    return listCloudEvaluationProfileVersions(profileId, ctx.actor.isAdmin, options);
   }
   return listLocalEvaluationProfileVersions(profileId, ctx.actor);
 }
@@ -77,7 +85,8 @@ export async function saveAdminEvaluationProfile(
     adminNotes?: string;
     requestId?: string | null;
     previousProfile?: PropEvaluationProfile | null;
-  }
+  },
+  options?: EvaluationCloudDeps
 ): Promise<{
   profile: PropEvaluationProfile;
   versionRecord: PropEvaluationProfileVersion;
@@ -90,6 +99,7 @@ export async function saveAdminEvaluationProfile(
     return saveCloudEvaluationProfile({
       adminUid: ctx.actor.uid,
       ...params,
+      ...(options || {}),
     });
   }
   return saveLocalEvaluationProfile({
@@ -101,7 +111,9 @@ export async function saveAdminEvaluationProfile(
 export async function changeAdminProfileStatus(
   ctx: GovernanceRuntimeContext,
   profile: PropEvaluationProfile,
-  nextStatus: PropEvaluationProfileStatus
+  nextStatus: PropEvaluationProfileStatus,
+  requestId?: string | null,
+  options?: EvaluationCloudDeps
 ): Promise<PropEvaluationProfile> {
   if (!ctx.actor.isAdmin) {
     throw new Error('PERMISSION_DENIED: Administrator privileges are required.');
@@ -111,12 +123,15 @@ export async function changeAdminProfileStatus(
       adminUid: ctx.actor.uid,
       profile,
       nextStatus,
+      requestId: requestId ?? profile.sourceRequestId ?? null,
+      ...(options || {}),
     });
   }
   return transitionLocalProfileStatus({
     actor: ctx.actor,
     profileId: profile.id,
     nextStatus,
+    requestId: requestId ?? profile.sourceRequestId ?? null,
   });
 }
 
@@ -137,7 +152,8 @@ export async function submitUserProfileRequest(
     reason: string;
     websiteReference?: string;
     additionalInfo?: string;
-  }
+  },
+  options?: EvaluationCloudDeps
 ): Promise<PropEvaluationProfileRequest> {
   if (ctx.useCloud) {
     return submitCloudProfileRequest({
@@ -145,6 +161,7 @@ export async function submitUserProfileRequest(
       displayName: ctx.actor.displayName,
       email: ctx.actor.email,
       ...input,
+      ...(options || {}),
     });
   }
   return submitLocalProfileRequest({
@@ -154,12 +171,14 @@ export async function submitUserProfileRequest(
 }
 
 export async function fetchEvaluationProfileRequests(
-  ctx: GovernanceRuntimeContext
+  ctx: GovernanceRuntimeContext,
+  options?: EvaluationCloudDeps
 ): Promise<PropEvaluationProfileRequest[]> {
   if (ctx.useCloud) {
     return listCloudProfileRequests({
       uid: ctx.actor.uid,
       isAdminAccess: ctx.actor.isAdmin,
+      ...(options || {}),
     });
   }
   return listLocalProfileRequests(ctx.actor);
@@ -175,7 +194,8 @@ export async function updateAdminProfileRequest(
     linkedProfileId?: string | null;
     linkedVersionId?: string | null;
     markCompleted?: boolean;
-  }
+  },
+  options?: EvaluationCloudDeps
 ): Promise<PropEvaluationProfileRequest> {
   if (!ctx.actor.isAdmin) {
     throw new Error('PERMISSION_DENIED: Administrator privileges are required to update requests.');
@@ -184,6 +204,7 @@ export async function updateAdminProfileRequest(
     return updateCloudProfileRequestStatus({
       adminUid: ctx.actor.uid,
       ...params,
+      ...(options || {}),
     });
   }
   return updateLocalProfileRequestStatus({

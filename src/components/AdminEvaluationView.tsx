@@ -359,7 +359,12 @@ export const AdminEvaluationView: React.FC<AdminEvaluationViewProps> = ({
     nextStatus: PropEvaluationProfileStatus
   ) => {
     try {
-      const updated = await changeAdminProfileStatus(ctx, p, nextStatus);
+      const updated = await changeAdminProfileStatus(
+        ctx,
+        p,
+        nextStatus,
+        nextStatus === 'active' ? p.sourceRequestId ?? null : null
+      );
       setBanner({
         tone: 'ok',
         text: `Profile "${updated.name}" status changed to ${updated.status}.`,
@@ -421,6 +426,7 @@ export const AdminEvaluationView: React.FC<AdminEvaluationViewProps> = ({
           req.additionalInfo ? ` | ${req.additionalInfo}` : ''
         }`.slice(0, 1800);
         prefilled.status = 'draft'; // Strictly NEVER auto-activates on approval
+        prefilled.sourceRequestId = req.id;
         setEditorErrors([]);
         setEditorMode('create');
         setPreviousProfileForEdit(null);
@@ -1429,7 +1435,7 @@ export const AdminEvaluationView: React.FC<AdminEvaluationViewProps> = ({
                         </td>
                         <td className="py-2.5 px-2 text-right font-sans whitespace-nowrap">
                           <div className="inline-flex flex-wrap items-center justify-end gap-1">
-                            {st !== 'active' && (
+                            {st !== 'active' && st !== 'archived' && (
                               <button
                                 type="button"
                                 onClick={() => openEditDraftForm(p)}
@@ -1465,7 +1471,7 @@ export const AdminEvaluationView: React.FC<AdminEvaluationViewProps> = ({
                               <History className="w-3 h-3" />
                               <span>Versions</span>
                             </button>
-                            {st !== 'active' ? (
+                            {st !== 'active' && st !== 'archived' ? (
                               <button
                                 type="button"
                                 onClick={() => void handleStatusTransition(p, 'active')}
@@ -1474,7 +1480,7 @@ export const AdminEvaluationView: React.FC<AdminEvaluationViewProps> = ({
                                 <CheckCircle2 className="w-3 h-3" />
                                 <span>Activate</span>
                               </button>
-                            ) : (
+                            ) : st === 'active' ? (
                               <button
                                 type="button"
                                 onClick={() => void handleStatusTransition(p, 'inactive')}
@@ -1483,7 +1489,7 @@ export const AdminEvaluationView: React.FC<AdminEvaluationViewProps> = ({
                                 <ShieldAlert className="w-3 h-3" />
                                 <span>Deactivate</span>
                               </button>
-                            )}
+                            ) : null}
                             {st !== 'archived' && (
                               <button
                                 type="button"
@@ -1672,10 +1678,16 @@ export const AdminEvaluationView: React.FC<AdminEvaluationViewProps> = ({
                         </button>
                         <button
                           type="button"
+                          disabled={req.status !== 'approved' || !req.linkedProfileId || !req.linkedVersionId}
+                          title={
+                            req.status === 'approved' && req.linkedProfileId && req.linkedVersionId
+                              ? 'Mark linked evaluation profile request completed'
+                              : 'Requires approved status and a published linked profile version'
+                          }
                           onClick={() =>
                             void handleRequestAction(req, req.status, { markCompleted: true })
                           }
-                          className="px-2.5 py-1 rounded-full border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-semibold text-[11px] cursor-pointer"
+                          className="px-2.5 py-1 rounded-full border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-semibold text-[11px] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                         >
                           Mark Completed
                         </button>
