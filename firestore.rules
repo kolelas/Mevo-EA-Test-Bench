@@ -481,7 +481,7 @@ service cloud.firestore {
           'createdByAdminId', 'updatedByAdminId', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'id', 'name', 'description', 'category', 'status', 'version', 'versionId',
+          'id', 'name', 'description', 'affiliateUrl', 'category', 'status', 'version', 'versionId',
           'createdAtUtc', 'updatedAtUtc', 'effectiveDateUtc', 'publishedAtUtc',
           'createdByAdminId', 'updatedByAdminId', 'usageCount', 'isFictional',
           'initialBalance', 'accountCurrency', 'startingBalance', 'startingEquity',
@@ -499,6 +499,7 @@ service cloud.firestore {
         && data.id == profileId
         && data.name is string && data.name.size() >= 2 && data.name.size() <= 160
         && data.description is string && data.description.size() <= 2000
+        && (!('affiliateUrl' in data) || data.affiliateUrl == null || (data.affiliateUrl is string && data.affiliateUrl.size() <= 500 && (data.affiliateUrl.size() == 0 || data.affiliateUrl.matches('^https?://.*'))))
         && data.category in ['two_step', 'one_step', 'sprint', 'consistency', 'swing', 'custom_fictional']
         && data.status in ['draft', 'active', 'inactive', 'archived']
         && data.version is number && data.version >= 1

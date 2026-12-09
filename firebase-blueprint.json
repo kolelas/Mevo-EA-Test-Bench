@@ -886,6 +886,7 @@
         "id": { "type": "string" },
         "name": { "type": "string" },
         "description": { "type": "string" },
+        "affiliateUrl": { "type": "string", "maxLength": 500, "pattern": "^https?://.*" },
         "category": { "type": "string" },
         "status": { "type": "string" },
         "version": { "type": "number" },

@@ -1130,6 +1130,7 @@ export interface PropEvaluationProfile {
   id: string;
   name: string;
   description?: string;
+  affiliateUrl?: string;
   category?: PropEvaluationProfileCategory;
   status?: PropEvaluationProfileStatus;
   version?: number;

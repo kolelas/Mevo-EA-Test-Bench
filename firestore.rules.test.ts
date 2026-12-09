@@ -163,6 +163,14 @@ function canUserAccess(opts: {
     if (!isAdmin) {
       return { allowed: false, reason: 'PERMISSION_DENIED: only admins may mutate evaluation profiles' };
     }
+    if (
+      incoming &&
+      typeof incoming.affiliateUrl === 'string' &&
+      incoming.affiliateUrl.length > 0 &&
+      !/^https?:\/\//.test(incoming.affiliateUrl)
+    ) {
+      return { allowed: false, reason: 'PERMISSION_DENIED: unsafe affiliate URL scheme rejected' };
+    }
     return { allowed: true, reason: 'admin profile mutation' };
   }
 
@@ -505,10 +513,32 @@ test('Firestore Rules Structure & Dirty Dozen Security TDD', () => {
   assert.ok(rulesContent.includes('isValidUserEvaluationReport'));
   assert.ok(rulesContent.includes('isValidUserEvaluationReportChunk'));
   assert.ok(rulesContent.includes("data.websiteReference.matches('^https?://.*')"));
+  assert.ok(rulesContent.includes("'affiliateUrl'"));
+  assert.ok(rulesContent.includes("data.affiliateUrl.matches('^https?://.*')"));
 
   // Ordinary users blocked from writing/activating evaluation profiles, reading drafts, reading admin notes, or mutating requests
   assert.equal(
     canUserAccess({ collection: 'evaluation_profiles', op: 'create', auth: trader, docId: 'sim_evil' }).allowed,
+    false
+  );
+  assert.equal(
+    canUserAccess({
+      collection: 'evaluation_profiles',
+      op: 'create',
+      auth: realAdmin,
+      docId: 'sim_aff_ok',
+      incoming: { affiliateUrl: 'https://partner.example.com/?ref=ok' },
+    }).allowed,
+    true
+  );
+  assert.equal(
+    canUserAccess({
+      collection: 'evaluation_profiles',
+      op: 'create',
+      auth: realAdmin,
+      docId: 'sim_aff_bad',
+      incoming: { affiliateUrl: 'javascript:alert(1)' },
+    }).allowed,
     false
   );
   assert.equal(

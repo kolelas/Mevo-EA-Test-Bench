@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Clock,
   Download,
+  ExternalLink,
   FilePlus2,
   History,
   Info,
@@ -31,9 +32,9 @@ import type {
 import {
   DEFAULT_PROP_EVALUATION_PROFILES,
   PROP_SIMULATION_DISCLAIMER,
-  createUnconfiguredAffiliateResolver,
   evaluateBacktestAgainstProfilesAsync,
   matchesEvaluationResultIdentity,
+  sanitizeSafeExternalHttpUrl,
   sortAndFilterPropEvaluationResults,
   validateBacktestForPropEvaluation,
   validateProfileRequestInput,
@@ -225,6 +226,9 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
   const evalSeqRef = useRef(0);
   const loadSeqRef = useRef(0);
   const autoEvaluatedIdentitiesRef = useRef<Set<string>>(new Set());
+  const knownProfileIdsRef = useRef<string[]>(
+    DEFAULT_PROP_EVALUATION_PROFILES.map((p) => p.id)
+  );
 
   // Table filter, search & sort state
   const [statusFilter, setStatusFilter] = useState<PropEvaluationStatus | 'all'>('all');
@@ -234,10 +238,9 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
   const [inspectedProfileId, setInspectedProfileId] = useState<string | null>(null);
   const [detailTab, setDetailTab] = useState<'events' | 'daily'>('events');
 
-  const affiliateResolver = useMemo(() => createUnconfiguredAffiliateResolver(), []);
-  const verifiedPartners = useMemo(
-    () => affiliateResolver.listVerifiedPartners(),
-    [affiliateResolver]
+  const activePartnerLinkCount = useMemo(
+    () => profiles.filter((p) => Boolean(sanitizeSafeExternalHttpUrl(p.affiliateUrl))).length,
+    [profiles]
   );
 
   // Identity key uniquely binding the currently selected backtest/pass/window
@@ -258,11 +261,19 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
       ]);
       if (loadSeqRef.current !== seq) return;
       const activeOnly = catalog.filter((p) => !p.status || p.status === 'active');
+      const prevKnownSet = new Set(knownProfileIdsRef.current);
+      const newlyPublishedIds = activeOnly
+        .map((p) => p.id)
+        .filter((id) => !prevKnownSet.has(id));
+      knownProfileIdsRef.current = Array.from(
+        new Set([...knownProfileIdsRef.current, ...activeOnly.map((p) => p.id)])
+      );
       setProfiles(activeOnly);
       setSelectedProfileIds((prev) => {
         const activeIdSet = new Set(activeOnly.map((p) => p.id));
         const kept = prev.filter((id) => activeIdSet.has(id));
-        return kept.length > 0 ? kept : activeOnly.map((p) => p.id);
+        const merged = Array.from(new Set([...kept, ...newlyPublishedIds]));
+        return merged.length > 0 ? merged : activeOnly.map((p) => p.id);
       });
       setUserRequests(requests);
     } finally {
@@ -284,6 +295,13 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
     autoEvaluatedIdentitiesRef.current.clear();
 
     const loaded = loadPropEvaluationStore(persistenceUserKey, strategyId);
+    knownProfileIdsRef.current =
+      loaded.state.knownProfileIds && loaded.state.knownProfileIds.length > 0
+        ? [...loaded.state.knownProfileIds]
+        : [...loaded.state.selectedProfileIds];
+    if (loaded.status === 'loaded') {
+      setSelectedProfileIds(loaded.state.selectedProfileIds);
+    }
     setSavedReports(loaded.state.savedReports);
     if (loaded.status === 'corrupt' || loaded.status === 'incompatible_version') {
       setStoreRecoveryNote(loaded.reason);
@@ -319,6 +337,7 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
     if (hydratedKey !== key || storeRecoveryNote) return;
     const res = savePropEvaluationStore(persistenceUserKey, strategyId, {
       selectedProfileIds,
+      knownProfileIds: knownProfileIdsRef.current,
       savedReports,
       activeReportId,
     });
@@ -1026,7 +1045,24 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
                   />
                   <div className="min-w-0 space-y-0.5 flex-1">
                     <div className="flex flex-wrap items-center justify-between gap-1">
-                      <span className="font-bold text-slate-900 truncate">{p.name}</span>
+                      {(() => {
+                        const drawerSafeUrl = sanitizeSafeExternalHttpUrl(p.affiliateUrl);
+                        return drawerSafeUrl ? (
+                          <a
+                            href={drawerSafeUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            onClick={(e) => e.stopPropagation()}
+                            title={`Visit ${p.name}`}
+                            className="inline-flex items-center gap-1 font-bold text-slate-900 hover:text-purple-700 underline decoration-purple-300 underline-offset-2 truncate"
+                          >
+                            <span className="truncate">{p.name}</span>
+                            <ExternalLink className="w-3 h-3 text-purple-600 shrink-0" />
+                          </a>
+                        ) : (
+                          <span className="font-bold text-slate-900 truncate">{p.name}</span>
+                        );
+                      })()}
                       <span className="px-1.5 py-0.5 rounded-full text-[9px] font-mono font-semibold bg-purple-100 text-purple-800 border border-purple-200">
                         v{p.version ?? 1}
                       </span>
@@ -1464,6 +1500,9 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
                   {filteredResults.map((row) => {
                     const isSelected = inspectedResult?.profileId === row.profileId;
                     const badge = STATUS_BADGE_MAP[row.status];
+                    const rowSafeAffiliateUrl = sanitizeSafeExternalHttpUrl(
+                      row.profileSnapshot.affiliateUrl
+                    );
                     return (
                       <tr
                         key={row.profileId}
@@ -1474,7 +1513,22 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
                       >
                         <td className="py-2 px-1.5 font-sans min-w-[140px] max-w-[205px]">
                           <div className="font-semibold text-white leading-snug">
-                            {row.profileName}{' '}
+                            {rowSafeAffiliateUrl ? (
+                              <a
+                                href={rowSafeAffiliateUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                onClick={(e) => e.stopPropagation()}
+                                data-testid={`prop-firm-name-link-${row.profileId}`}
+                                title={`Open ${row.profileName}`}
+                                className="inline-flex items-center gap-1 text-white hover:text-purple-300 underline decoration-purple-400/50 underline-offset-2 transition-colors"
+                              >
+                                <span>{row.profileName}</span>
+                                <ExternalLink className="w-3 h-3 text-purple-300 shrink-0" />
+                              </a>
+                            ) : (
+                              <span>{row.profileName}</span>
+                            )}{' '}
                             <span className="text-[9px] font-mono text-purple-300">
                               v{row.profileVersion ?? row.profileSnapshot.version ?? 1}
                             </span>
@@ -1547,7 +1601,11 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
           </div>
 
           {/* Selected Profile Detail & Chronological Event Log */}
-          {inspectedResult && (
+          {inspectedResult && (() => {
+            const inspectedSafeAffiliateUrl = sanitizeSafeExternalHttpUrl(
+              inspectedResult.profileSnapshot.affiliateUrl
+            );
+            return (
             <div
               data-testid="prop-eval-detail-panel"
               className="card-purple-glass rounded-xl p-4 space-y-3"
@@ -1556,7 +1614,23 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
                 <div className="space-y-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-xs font-bold text-white">
-                      Profile Audit: {inspectedResult.profileName} (v{inspectedResult.profileVersion ?? 1})
+                      Profile Audit:{' '}
+                      {inspectedSafeAffiliateUrl ? (
+                        <a
+                          href={inspectedSafeAffiliateUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          data-testid="prop-eval-audit-name-link"
+                          title={`Open ${inspectedResult.profileName}`}
+                          className="inline-flex items-center gap-1 text-white hover:text-purple-300 underline decoration-purple-400/50 underline-offset-2 transition-colors"
+                        >
+                          <span>{inspectedResult.profileName}</span>
+                          <ExternalLink className="w-3 h-3 text-purple-300 shrink-0" />
+                        </a>
+                      ) : (
+                        inspectedResult.profileName
+                      )}{' '}
+                      (v{inspectedResult.profileVersion ?? 1})
                     </span>
                     <span
                       className={`px-2 py-0.5 rounded-full text-[9px] font-bold border ${
@@ -1575,29 +1649,43 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
                   </div>
                 </div>
 
-                <div className="flex items-center gap-1 p-0.5 card-purple-glass-inner rounded-full text-[11px]">
-                  <button
-                    type="button"
-                    onClick={() => setDetailTab('events')}
-                    className={`px-3 py-1 rounded-full font-semibold cursor-pointer ${
-                      detailTab === 'events'
-                        ? 'btn-neon-purple'
-                        : 'text-purple-200 hover:text-white'
-                    }`}
-                  >
-                    Chronological Events ({inspectedResult.events.length})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setDetailTab('daily')}
-                    className={`px-3 py-1 rounded-full font-semibold cursor-pointer ${
-                      detailTab === 'daily'
-                        ? 'btn-neon-purple'
-                        : 'text-purple-200 hover:text-white'
-                    }`}
-                  >
-                    Daily Ledger ({inspectedResult.dailySnapshots.length})
-                  </button>
+                <div className="w-full sm:w-auto flex flex-wrap items-center gap-2">
+                  {inspectedSafeAffiliateUrl && (
+                    <a
+                      href={inspectedSafeAffiliateUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      data-testid="prop-eval-affiliate-cta-btn"
+                      className="btn-neon-purple inline-flex max-w-full items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-full text-[11px] font-semibold text-center leading-tight transition-opacity hover:opacity-95"
+                    >
+                      <span className="truncate">Start {inspectedResult.profileName} Challenge</span>
+                      <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                    </a>
+                  )}
+                  <div className="grid w-full sm:w-auto grid-cols-2 sm:inline-flex items-center gap-1 p-0.5 card-purple-glass-inner rounded-full text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setDetailTab('events')}
+                      className={`px-3 py-1 rounded-full font-semibold cursor-pointer text-center transition-colors ${
+                        detailTab === 'events'
+                          ? 'bg-purple-500/45 border border-purple-300/50 text-white shadow-sm'
+                          : 'text-purple-200 hover:text-white'
+                      }`}
+                    >
+                      Chronological Events ({inspectedResult.events.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDetailTab('daily')}
+                      className={`px-3 py-1 rounded-full font-semibold cursor-pointer text-center transition-colors ${
+                        detailTab === 'daily'
+                          ? 'bg-purple-500/45 border border-purple-300/50 text-white shadow-sm'
+                          : 'text-purple-200 hover:text-white'
+                      }`}
+                    >
+                      Daily Ledger ({inspectedResult.dailySnapshots.length})
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -1755,7 +1843,8 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
                 </div>
               )}
             </div>
-          )}
+            );
+          })()}
         </>
       )}
 
@@ -1763,7 +1852,8 @@ export const PropFirmEvaluationPanel: React.FC<PropFirmEvaluationPanelProps> = (
       <div className="rounded-xl border border-purple-200 bg-purple-50/70 px-3.5 py-2.5 flex items-start gap-2 text-[10px] text-slate-700">
         <Info className="w-3.5 h-3.5 text-purple-600 shrink-0 mt-0.5" />
         <span>
-          Provider integration architecture is decoupled from rule simulation math ({verifiedPartners.length} external partner links active). No real-firm pass-rate claims, endorsements, rankings, or external affiliate URLs are embedded in simulation results.
+          Provider integration architecture is decoupled from rule simulation math ({activePartnerLinkCount} optional administrator partner{' '}
+          {activePartnerLinkCount === 1 ? 'link' : 'links'} active). No real-firm pass-rate guarantees, endorsements, or rankings are implied.
         </span>
       </div>
     </div>

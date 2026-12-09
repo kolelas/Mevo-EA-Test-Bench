@@ -11,6 +11,7 @@ import type {
 import {
   DEFAULT_PROP_EVALUATION_PROFILES,
   diffProfileChangedParameters,
+  validateOptionalHttpUrl,
   validateProfileRequestInput,
   validatePropEvaluationProfile,
 } from '../engine/propFirmEvaluator';
@@ -242,8 +243,14 @@ export function saveLocalEvaluationProfile(params: {
         ? 'archived'
         : 'draft';
 
+  const normalizedAffiliate = validateOptionalHttpUrl(
+    profile.affiliateUrl,
+    'Affiliate link URL'
+  ).sanitized;
+
   const savedProfile: PropEvaluationProfile = {
     ...profile,
+    affiliateUrl: normalizedAffiliate,
     isFictional: true,
     status: nextStatus,
     version: nextVersion,

@@ -268,20 +268,30 @@ export function isValidIanaTimezone(timeZone: string): boolean {
   }
 }
 
-export function validateOptionalHttpUrl(rawUrl: string | undefined | null): {
+export function validateOptionalHttpUrl(
+  rawUrl: string | undefined | null,
+  fieldLabel = 'Website reference URL'
+): {
   valid: boolean;
   sanitized: string;
   error?: string;
 } {
   const trimmed = (rawUrl || '').trim();
   if (!trimmed) return { valid: true, sanitized: '' };
+  if (trimmed.length > 500) {
+    return {
+      valid: false,
+      sanitized: '',
+      error: `${fieldLabel} cannot exceed 500 characters.`,
+    };
+  }
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
       return {
         valid: false,
         sanitized: '',
-        error: 'Website reference URL must use https:// or http:// protocol.',
+        error: `${fieldLabel} must use https:// or http:// protocol.`,
       };
     }
     return { valid: true, sanitized: parsed.toString().slice(0, 500) };
@@ -289,9 +299,14 @@ export function validateOptionalHttpUrl(rawUrl: string | undefined | null): {
     return {
       valid: false,
       sanitized: '',
-      error: 'Website reference URL is invalid. Provide a valid https:// URL or leave blank.',
+      error: `${fieldLabel} is invalid. Provide a valid https:// URL or leave blank.`,
     };
   }
+}
+
+export function sanitizeSafeExternalHttpUrl(rawUrl: string | undefined | null): string | null {
+  const res = validateOptionalHttpUrl(rawUrl, 'Affiliate link URL');
+  return res.valid && res.sanitized ? res.sanitized : null;
 }
 
 export function validateProfileRequestInput(input: {
@@ -334,6 +349,7 @@ export function diffProfileChangedParameters(
   const keysToCompare: (keyof PropEvaluationProfile)[] = [
     'name',
     'description',
+    'affiliateUrl',
     'category',
     'status',
     'effectiveDateUtc',
@@ -389,6 +405,10 @@ export function validatePropEvaluationProfile(
   }
   if (!profile.name || typeof profile.name !== 'string' || profile.name.trim().length < 2) {
     errors.push('Profile name must be at least 2 characters.');
+  }
+  const affiliateUrlCheck = validateOptionalHttpUrl(profile.affiliateUrl, 'Affiliate link URL');
+  if (!affiliateUrlCheck.valid && affiliateUrlCheck.error) {
+    errors.push(affiliateUrlCheck.error);
   }
   if (!Number.isFinite(profile.initialBalance) || profile.initialBalance <= 0) {
     errors.push('Initial balance must be greater than $0.');

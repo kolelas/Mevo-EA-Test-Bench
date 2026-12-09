@@ -685,25 +685,37 @@ test.describe('Mevo Quant Lab — Interactive Testing Loop & Workspace Acceptanc
     await page.getByTestId('admin-save-profile-btn').click();
     await expect(page.getByTestId('admin-profile-form-errors')).toBeVisible();
 
-    // Fix validation, set active, add confidential admin notes, and save
+    // Fix validation, test unsafe affiliate URL rejection, then set valid affiliate link + confidential admin notes and save
     await page.locator('#adm-name').fill('Sim Admin Governed ($75k)');
     await page.locator('#adm-status').selectOption('active');
     await page.locator('#adm-bal').fill('75000');
     await page.locator('#adm-daily-dd').fill('4');
     await page.locator('#adm-overall-dd').fill('8');
+    await page.getByTestId('admin-profile-affiliate-input').fill('javascript:alert(1)');
+    await page.getByTestId('admin-save-profile-btn').click();
+    await expect(page.getByTestId('admin-profile-form-errors')).toContainText(/https:\/\/|http:\/\//i);
+
+    await page.getByTestId('admin-profile-affiliate-input').fill('https://partner.example.com/?ref=mevo_v1');
     await page.locator('#adm-internal-notes').fill('Confidential governance note');
     await page.getByTestId('admin-save-profile-btn').click();
     await expect(page.getByTestId('admin-profile-form-errors')).toBeHidden();
     await expect(page.getByTestId('admin-profile-directory-table')).toContainText('Sim Admin Governed ($75k)');
 
-    // Replace active profile configuration (v1 -> v2) and confirm Version History preserves both v1 superseded and v2 published
-    const replaceBtn = page.locator('[data-testid^="replace-version-sim_"]').last();
+    // Replace active profile configuration (v1 -> v2) with updated affiliate URL and confirm Version History preserves both v1 superseded and v2 published
+    const createdRow = page
+      .locator('[data-testid="admin-profile-directory-table"] tbody tr', {
+        hasText: 'Sim Admin Governed ($75k)',
+      })
+      .first();
+    const replaceBtn = createdRow.locator('[data-testid^="replace-version-"]');
     const replaceTestId = await replaceBtn.getAttribute('data-testid');
     const createdProfileId = (replaceTestId || '').replace('replace-version-', '');
+    await expect(page.getByTestId(`admin-affiliate-badge-${createdProfileId}`)).toBeVisible();
     await replaceBtn.click();
     await expect(page.getByTestId('admin-profile-config-form')).toBeVisible();
     await page.locator('#adm-daily-dd').fill('3');
-    await page.locator('#adm-change-summary').fill('Tighten daily drawdown floor to 3%');
+    await page.getByTestId('admin-profile-affiliate-input').fill('https://partner.example.com/?ref=mevo_v2');
+    await page.locator('#adm-change-summary').fill('Tighten daily drawdown floor to 3% & update affiliate URL');
     await page.getByTestId('admin-save-profile-btn').click();
     await expect(page.getByTestId('admin-eval-banner')).toContainText('v2');
 
@@ -713,6 +725,7 @@ test.describe('Mevo Quant Lab — Interactive Testing Loop & Workspace Acceptanc
     await expect(page.getByTestId('admin-version-history-panel')).toContainText('superseded');
     await expect(page.getByTestId('admin-version-history-panel')).toContainText('v2');
     await expect(page.getByTestId('admin-version-history-panel')).toContainText('published');
+    await expect(page.getByTestId('admin-version-history-panel')).toContainText('Affiliate CTA linked');
 
     // 4. Switch to Profile Requests tab, approve request -> verify editor opens strictly in DRAFT mode (never auto-active)
     await page.getByTestId('admin-eval-tab-requests').click();
@@ -728,6 +741,58 @@ test.describe('Mevo Quant Lab — Interactive Testing Loop & Workspace Acceptanc
     await expect(page.getByTestId('admin-audit-log-table')).toContainText('profile_created');
     await expect(page.getByTestId('admin-audit-log-table')).toContainText('profile_version_replaced');
     await expect(page.getByTestId('admin-audit-log-table')).toContainText('request_approved');
+
+    // 6. Verify user Evaluation Results page hides raw affiliate URL while linking firm name + rendering neon CTA button
+    await openOptimisationWorkspace(page);
+    await configureLoopPlan(page, {
+      timeframe: 'H1',
+      algorithm: 'slow_complete',
+      durationUnit: 'sec',
+      durationValue: '15',
+      quickRange: '1M',
+    });
+    await configureTwoAxisSpace(
+      page,
+      { start: '5', step: '5', end: '10' },
+      { start: '20', step: '5', end: '25' }
+    );
+    await page.getByRole('button', { name: 'Loop', exact: true }).click();
+    await page.getByRole('button', { name: /Run Testing Loop/i }).click();
+    await expect(page.getByTestId('loop-status-badge')).toHaveText('EXHAUSTED', { timeout: 20_000 });
+
+    await page.getByRole('button', { name: 'Prop Firm Evaluation', exact: true }).click();
+    await expect(page.getByTestId('prop-eval-comparison-table')).toBeVisible();
+
+    // Raw affiliate URL must NOT appear as visible text anywhere on the results page
+    await expect(page.getByTestId('prop-firm-evaluation-panel')).not.toContainText(
+      'partner.example.com/?ref=mevo_v2'
+    );
+
+    const firmNameLink = page.getByTestId(`prop-firm-name-link-${createdProfileId}`);
+    await expect(firmNameLink).toBeVisible();
+    await expect(firmNameLink).toHaveAttribute('href', 'https://partner.example.com/?ref=mevo_v2');
+    await expect(firmNameLink).toHaveAttribute('target', '_blank');
+    await expect(firmNameLink).toHaveAttribute('rel', /noopener/);
+
+    // Select that row's parent <tr> (via non-link cell) to inspect the Profile Audit detail & CTA button
+    await page
+      .locator('[data-testid="prop-eval-comparison-table"] tbody tr', {
+        has: firmNameLink,
+      })
+      .locator('td')
+      .nth(2)
+      .click();
+
+    await expect(page.getByTestId('prop-eval-audit-name-link')).toHaveAttribute(
+      'href',
+      'https://partner.example.com/?ref=mevo_v2'
+    );
+    const ctaBtn = page.getByTestId('prop-eval-affiliate-cta-btn');
+    await expect(ctaBtn).toBeVisible();
+    await expect(ctaBtn).toContainText('Start Sim Admin Governed ($75k) Challenge');
+    await expect(ctaBtn).toHaveAttribute('href', 'https://partner.example.com/?ref=mevo_v2');
+    await expect(ctaBtn).toHaveAttribute('target', '_blank');
+    await expect(ctaBtn).toHaveAttribute('rel', /noopener/);
 
     assertCleanRuntime(guards);
   });

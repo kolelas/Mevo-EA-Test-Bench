@@ -8,6 +8,7 @@ import {
   FileClock,
   GitBranch,
   History,
+  Link2,
   Lock,
   Plus,
   RefreshCw,
@@ -31,6 +32,7 @@ import type {
 } from '../types/quant';
 import {
   COMMON_PROP_TIMEZONES,
+  sanitizeSafeExternalHttpUrl,
   validatePropEvaluationProfile,
 } from '../engine/propFirmEvaluator';
 import {
@@ -82,6 +84,7 @@ function makeEmptyAdminProfile(seedName = ''): PropEvaluationProfile {
     id,
     name: seedName ? `${seedName} (Draft)` : 'New Fictional Evaluation Profile',
     description: 'Administrator-configured fictional evaluation rule profile.',
+    affiliateUrl: '',
     category: 'custom_fictional',
     status: 'draft',
     version: 1,
@@ -698,6 +701,25 @@ export const AdminEvaluationView: React.FC<AdminEvaluationViewProps> = ({
                   className="w-full card-purple-glass-inner rounded-lg px-2.5 py-1.5 text-white"
                 />
               </div>
+              <div className="md:col-span-3">
+                <label htmlFor="adm-affiliate-url" className="block text-[10px] text-purple-200 mb-1">
+                  Affiliate / Partner Link URL{' '}
+                  <span className="text-purple-300/75">
+                    (Optional · hidden behind prop firm name &amp; results CTA button)
+                  </span>
+                </label>
+                <input
+                  id="adm-affiliate-url"
+                  data-testid="admin-profile-affiliate-input"
+                  type="url"
+                  value={editingProfile.affiliateUrl ?? ''}
+                  placeholder="https://partner.example.com/?ref=yourcode"
+                  onChange={(e) =>
+                    setEditingProfile({ ...editingProfile, affiliateUrl: e.target.value })
+                  }
+                  className="w-full card-purple-glass-inner rounded-lg px-2.5 py-1.5 text-white font-mono"
+                />
+              </div>
             </div>
 
             {/* Group 2: Account & Scaling */}
@@ -1299,6 +1321,9 @@ export const AdminEvaluationView: React.FC<AdminEvaluationViewProps> = ({
                       {ver.snapshot.initialBalance.toLocaleString()} · Obj +
                       {ver.snapshot.profitObjectivePct}% · Daily {ver.snapshot.dailyLossLimitPct}% ·
                       Overall {ver.snapshot.maxOverallLossPct}% ({ver.snapshot.overallLossBasis})
+                      {sanitizeSafeExternalHttpUrl(ver.snapshot.affiliateUrl)
+                        ? ' · Affiliate CTA linked'
+                        : ''}
                     </div>
                   </div>
                 ))}
@@ -1363,7 +1388,19 @@ export const AdminEvaluationView: React.FC<AdminEvaluationViewProps> = ({
                     return (
                       <tr key={p.id} className="hover:bg-purple-50/40">
                         <td className="py-2.5 px-2 font-sans max-w-[260px]">
-                          <div className="font-bold text-slate-900">{p.name}</div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-bold text-slate-900">{p.name}</span>
+                            {sanitizeSafeExternalHttpUrl(p.affiliateUrl) && (
+                              <span
+                                data-testid={`admin-affiliate-badge-${p.id}`}
+                                title="Affiliate CTA link configured"
+                                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[9px] font-semibold bg-purple-100 border border-purple-300 text-purple-800"
+                              >
+                                <Link2 className="w-2.5 h-2.5" />
+                                <span>Affiliate CTA</span>
+                              </span>
+                            )}
+                          </div>
                           <div className="text-[11px] text-slate-600 line-clamp-1">
                             {p.description}
                           </div>

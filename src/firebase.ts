@@ -69,6 +69,7 @@ import { computeCloudChunksSha256 } from './engine/contentHash';
 import {
   DEFAULT_PROP_EVALUATION_PROFILES,
   diffProfileChangedParameters,
+  validateOptionalHttpUrl,
   validateProfileRequestInput,
   validatePropEvaluationProfile,
 } from './engine/propFirmEvaluator';
@@ -2030,10 +2031,15 @@ export async function deleteUserCloudDataset(
 // -----------------------------------------------------------------------------
 
 function stripProfileForPublicFirestore(profile: PropEvaluationProfile): PropEvaluationProfile {
+  const cleanAffiliate = validateOptionalHttpUrl(
+    profile.affiliateUrl,
+    'Affiliate link URL'
+  ).sanitized;
   return stripUndefinedForFirestore({
     id: profile.id,
     name: profile.name.trim().slice(0, 160),
     description: (profile.description || '').trim().slice(0, 2000),
+    affiliateUrl: cleanAffiliate,
     category: profile.category || 'custom_fictional',
     status: profile.status || 'draft',
     version: Math.max(1, Math.floor(profile.version ?? 1)),

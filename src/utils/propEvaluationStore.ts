@@ -10,6 +10,7 @@ export const PROP_EVALUATION_STORE_VERSION = 2;
 
 export interface PropEvaluationStoreState {
   selectedProfileIds: string[];
+  knownProfileIds?: string[];
   savedReports: PropEvaluationBatchReport[];
   activeReportId: string | null;
 }
@@ -18,6 +19,7 @@ export interface PropEvaluationStoreEnvelope {
   envelopeVersion: number;
   updatedAtUtc: string;
   selectedProfileIds: string[];
+  knownProfileIds?: string[];
   savedReports: PropEvaluationBatchReport[];
   activeReportId: string | null;
 }
@@ -63,6 +65,7 @@ export function createDefaultPropEvaluationStoreState(
   const base = activeDefaults.length > 0 ? activeDefaults : DEFAULT_PROP_EVALUATION_PROFILES;
   return {
     selectedProfileIds: base.map((p) => p.id),
+    knownProfileIds: base.map((p) => p.id),
     savedReports: [],
     activeReportId: null,
   };
@@ -116,6 +119,7 @@ export function savePropEvaluationStore(
     envelopeVersion: PROP_EVALUATION_STORE_VERSION,
     updatedAtUtc: new Date().toISOString(),
     selectedProfileIds: [...state.selectedProfileIds],
+    knownProfileIds: state.knownProfileIds ? [...state.knownProfileIds] : undefined,
     savedReports: state.savedReports.map((r) => preserveLosslessReportForStorage(r)),
     activeReportId: state.activeReportId,
   };
@@ -195,12 +199,17 @@ export function loadPropEvaluationStore(
   const validSelected = Array.isArray(obj.selectedProfileIds)
     ? obj.selectedProfileIds.filter((id): id is string => typeof id === 'string')
     : fallback.selectedProfileIds;
+  const resolvedSelected =
+    validSelected.length > 0 ? validSelected : fallback.selectedProfileIds;
+  const validKnown = Array.isArray(obj.knownProfileIds)
+    ? obj.knownProfileIds.filter((id): id is string => typeof id === 'string')
+    : resolvedSelected;
 
   return {
     status: 'loaded',
     state: {
-      selectedProfileIds:
-        validSelected.length > 0 ? validSelected : fallback.selectedProfileIds,
+      selectedProfileIds: resolvedSelected,
+      knownProfileIds: validKnown,
       savedReports,
       activeReportId:
         typeof obj.activeReportId === 'string' &&

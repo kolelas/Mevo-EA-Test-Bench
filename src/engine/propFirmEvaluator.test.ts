@@ -15,6 +15,7 @@ import {
   evaluateBacktestAgainstProfilesAsync,
   getTradingDayKey,
   matchesEvaluationResultIdentity,
+  sanitizeSafeExternalHttpUrl,
   sortAndFilterPropEvaluationResults,
   validateBacktestForPropEvaluation,
   validateProfileRequestInput,
@@ -1064,4 +1065,64 @@ test('20. Strict evaluation identity matching prevents stale report bleed-throug
     matchesEvaluationResultIdentity(reportPass1, pass1Bt, 'strat_prop_1', 'other_user'),
     false
   );
+});
+
+test('21. Affiliate URL validation blocks unsafe schemes, sanitizes links, and preserves historical version snapshots', () => {
+  const storage = createMemoryStorage();
+  const adminActor: GovernanceActor = {
+    uid: 'admin_1',
+    email: 'blacquebeat@gmail.com',
+    displayName: 'Quant Admin',
+    isAdmin: true,
+  };
+
+  assert.equal(sanitizeSafeExternalHttpUrl('javascript:alert(1)'), null);
+  assert.equal(sanitizeSafeExternalHttpUrl('data:text/html,<script>'), null);
+  assert.equal(sanitizeSafeExternalHttpUrl('ftp://invalid.example.com'), null);
+  assert.equal(
+    sanitizeSafeExternalHttpUrl('  https://partner.example.com/?ref=mevo99  '),
+    'https://partner.example.com/?ref=mevo99'
+  );
+
+  // Reject profile validation with unsafe affiliate URL scheme
+  const invalidCheck = validatePropEvaluationProfile(
+    makeProfile({ id: 'bad_aff_link', affiliateUrl: 'javascript:alert(1)' })
+  );
+  assert.equal(invalidCheck.valid, false);
+  assert.ok(invalidCheck.errors.some((e) => /https:\/\/|http:\/\//i.test(e)));
+
+  // Save v1 with initial affiliate URL
+  const v1 = saveLocalEvaluationProfile({
+    actor: adminActor,
+    profile: makeProfile({
+      id: 'aff_profile_1',
+      name: 'Partner Alpha Challenge',
+      status: 'active',
+      affiliateUrl: 'https://partner.example.com/?ref=alpha_v1',
+    }),
+    mode: 'create',
+    storageOverride: storage,
+  });
+  assert.equal(v1.profile.affiliateUrl, 'https://partner.example.com/?ref=alpha_v1');
+
+  // Replace v1 -> v2 with updated affiliate URL and verify v1 snapshot retains original link
+  const v2 = saveLocalEvaluationProfile({
+    actor: adminActor,
+    profile: {
+      ...v1.profile,
+      affiliateUrl: 'https://partner.example.com/?ref=alpha_v2',
+    },
+    mode: 'replace_version',
+    changeSummary: 'Update affiliate campaign link',
+    storageOverride: storage,
+  });
+  assert.equal(v2.profile.version, 2);
+  assert.equal(v2.profile.affiliateUrl, 'https://partner.example.com/?ref=alpha_v2');
+
+  const versions = listLocalEvaluationProfileVersions('aff_profile_1', adminActor, storage);
+  assert.equal(versions.length, 2);
+  const ver1 = versions.find((v) => v.version === 1);
+  const ver2 = versions.find((v) => v.version === 2);
+  assert.equal(ver1?.snapshot.affiliateUrl, 'https://partner.example.com/?ref=alpha_v1');
+  assert.equal(ver2?.snapshot.affiliateUrl, 'https://partner.example.com/?ref=alpha_v2');
 });
