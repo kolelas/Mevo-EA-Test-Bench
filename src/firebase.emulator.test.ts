@@ -35,6 +35,7 @@ import {
   saveUserCloudDataset,
   saveUserOptimisation,
   seedDefaultEvaluationProfilesIfEmpty,
+  transitionCloudProfileStatus,
   type UserCloudUploadPhase,
 } from './firebase';
 import { DEFAULT_PROP_EVALUATION_PROFILES } from './engine/propFirmEvaluator';
@@ -1368,8 +1369,6 @@ test('Cloud Optimisation Chunks: Legacy v2 flat rules, invalid payloads, and mix
 test('Evaluation Profiles: atomic publication rollback, approved request protection, concurrency guard, historical immutability, and rules enforcement', async () => {
   const admDb = adminDb();
   const t1Db = traderDb(TRADER1_UID, 't1@example.com');
-  await seedUserProfile(admDb, ADMIN_UID, ADMIN_EMAIL, 'admin');
-  await seedUserProfile(t1Db, TRADER1_UID, 't1@example.com', 'user');
 
   const basePreset = DEFAULT_PROP_EVALUATION_PROFILES[0];
   const initialProfile: PropEvaluationProfile = {
@@ -1394,15 +1393,99 @@ test('Evaluation Profiles: atomic publication rollback, approved request protect
     })
   );
 
-  // Valid atomic creation succeeds
+  // Orphan version write WITHOUT parent doc is rejected by firestore.rules (existsAfter)
+  await assertFails(
+    setDoc(doc(admDb, 'evaluation_profiles', 'sim_emu_orphan_ver', 'versions', 'sim_emu_orphan_ver_v1'), {
+      versionId: 'sim_emu_orphan_ver_v1',
+      profileId: 'sim_emu_orphan_ver',
+      version: 1,
+      publicationStatus: 'published',
+      publishedAtUtc: '2026-12-08T10:00:00.000Z',
+      createdAtUtc: '2026-12-08T10:00:00.000Z',
+      publishedByAdminId: ADMIN_UID,
+      changeSummary: 'Orphan version should fail',
+      snapshot: initialProfile,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // Unauthorized non-admin user cannot create/modify evaluation profiles, versions, notes, or audit logs
+  await assertFails(
+    setDoc(doc(t1Db, 'evaluation_profiles', 'sim_emu_unauth'), {
+      ...initialProfile,
+      id: 'sim_emu_unauth',
+      versionId: 'sim_emu_unauth_v1',
+      createdByAdminId: TRADER1_UID,
+      updatedByAdminId: TRADER1_UID,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    setDoc(doc(t1Db, 'evaluation_profile_audit_logs', 'audit_unauth_1'), {
+      id: 'audit_unauth_1',
+      adminUid: TRADER1_UID,
+      action: 'profile_created',
+      profileId: 'sim_emu_unauth',
+      changedParameters: ['all'],
+      timestampUtc: '2026-12-08T10:00:00.000Z',
+      publicationStatus: 'active',
+      createdAt: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    setDoc(doc(t1Db, 'evaluation_profile_admin_notes', 'note_unauth_1'), {
+      id: 'note_unauth_1',
+      targetType: 'profile',
+      targetId: 'sim_emu_unauth',
+      adminNotes: 'Unauthorized',
+      updatedAtUtc: '2026-12-08T10:00:00.000Z',
+      updatedByAdminId: TRADER1_UID,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+  await assert.rejects(
+    () =>
+      saveCloudEvaluationProfile({
+        adminUid: TRADER1_UID,
+        profile: { ...initialProfile, id: 'sim_emu_unauth_svc', versionId: 'sim_emu_unauth_svc_v1' },
+        mode: 'create',
+        firestoreDb: t1Db,
+      }),
+    /permission|insufficient|PERMISSION_DENIED/i
+  );
+
+  // Valid atomic creation succeeds (parent + v1 version + audit log)
   const created = await saveCloudEvaluationProfile({
     adminUid: ADMIN_UID,
     profile: initialProfile,
     mode: 'create',
     changeSummary: 'Initial emulator v1',
+    idempotencyKey: 'emu_v1_create_idem',
     firestoreDb: admDb,
   });
   assert.equal(created.profile.version, 1);
+
+  const v1Snap = await getDoc(
+    doc(admDb, 'evaluation_profiles', 'sim_emu_atomic', 'versions', 'sim_emu_atomic_v1')
+  );
+  assert.equal(v1Snap.exists(), true);
+  assert.equal(v1Snap.data()?.publicationStatus, 'published');
+  const v1AuditSnap = await getDoc(doc(admDb, 'evaluation_profile_audit_logs', 'audit_emu_v1_create_idem'));
+  assert.equal(v1AuditSnap.exists(), true);
+  assert.equal(v1AuditSnap.data()?.action, 'profile_created');
+
+  // Non-admin user cannot mutate or delete an existing profile or version
+  await assertFails(
+    updateDoc(doc(t1Db, 'evaluation_profiles', 'sim_emu_atomic'), {
+      profitObjectivePct: 25,
+      updatedByAdminId: TRADER1_UID,
+      updatedAt: serverTimestamp(),
+    })
+  );
+  await assertFails(deleteDoc(doc(t1Db, 'evaluation_profiles', 'sim_emu_atomic')));
 
   // Seed approved request to link during v2 publication
   await testEnv.withSecurityRulesDisabled(async (ctx) => {
@@ -1427,6 +1510,17 @@ test('Evaluation Profiles: atomic publication rollback, approved request protect
       updatedAt: serverTimestamp(),
     });
   });
+
+  // Bypassing publication to link an approved request to a non-existent profile/version is rejected by rules
+  await assertFails(
+    updateDoc(doc(admDb, 'evaluation_profile_requests', 'req_emu_1'), {
+      linkedProfileId: 'missing_profile_id',
+      linkedVersionId: 'missing_profile_id_v99',
+      completedAtUtc: '2026-12-08T11:00:00.000Z',
+      updatedAtUtc: '2026-12-08T11:00:00.000Z',
+      updatedAt: serverTimestamp(),
+    })
+  );
 
   // Failure injection at write_version_record, write_audit_log, and link_approved_request rolls back cleanly
   for (const phase of [
@@ -1468,7 +1562,7 @@ test('Evaluation Profiles: atomic publication rollback, approved request protect
     assert.equal(reqData.completedAtUtc, null);
   }
 
-  // Successful replace_version atomically links request, supersedes v1, and creates v2
+  // Successful replace_version atomically links request, supersedes v1, creates v2, and records audit log
   const v2Res = await saveCloudEvaluationProfile({
     adminUid: ADMIN_UID,
     profile: { ...created.profile, profitObjectivePct: 14 },
@@ -1479,6 +1573,27 @@ test('Evaluation Profiles: atomic publication rollback, approved request protect
     firestoreDb: admDb,
   });
   assert.equal(v2Res.profile.version, 2);
+
+  const reqCompletedSnap = await getDoc(doc(admDb, 'evaluation_profile_requests', 'req_emu_1'));
+  const reqCompleted = reqCompletedSnap.data() as PropEvaluationProfileRequest;
+  assert.equal(reqCompleted.linkedProfileId, 'sim_emu_atomic');
+  assert.equal(reqCompleted.linkedVersionId, 'sim_emu_atomic_v2');
+  assert.ok(reqCompleted.completedAtUtc);
+
+  const v2AuditSnap = await getDoc(doc(admDb, 'evaluation_profile_audit_logs', 'audit_emu_v2_idem'));
+  assert.equal(v2AuditSnap.exists(), true);
+  assert.equal(v2AuditSnap.data()?.action, 'profile_version_replaced');
+
+  // Historical immutable version snapshot modification & deletion fail even for admin
+  await assertFails(
+    updateDoc(doc(admDb, 'evaluation_profiles', 'sim_emu_atomic', 'versions', 'sim_emu_atomic_v1'), {
+      snapshot: { ...created.profile, profitObjectivePct: 99 },
+      updatedAt: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    deleteDoc(doc(admDb, 'evaluation_profiles', 'sim_emu_atomic', 'versions', 'sim_emu_atomic_v1'))
+  );
 
   // Stale concurrent admin trying to replace from v1 snapshot is blocked with ProfilePublicationConflictError
   await assert.rejects(
@@ -1516,11 +1631,89 @@ test('Evaluation Profiles: atomic publication rollback, approved request protect
     basePreset.profitObjectivePct
   );
   assert.equal(postVers.find((v) => v.version === 2)?.publicationStatus, 'published');
+
+  // Draft creation, in-place draft edit, and activation transition maintain rule invariants
+  const draftCreated = await saveCloudEvaluationProfile({
+    adminUid: ADMIN_UID,
+    profile: {
+      ...structuredClone(basePreset),
+      id: 'sim_emu_draft',
+      name: 'Draft Transition Profile',
+      status: 'draft',
+      version: 1,
+      versionId: 'sim_emu_draft_v1',
+    },
+    mode: 'create',
+    firestoreDb: admDb,
+  });
+  assert.equal(draftCreated.profile.status, 'draft');
+  // Non-admin cannot read draft profiles
+  const t1Visible = await listCloudEvaluationProfiles(false, { firestoreDb: t1Db });
+  assert.equal(t1Visible.some((p) => p.id === 'sim_emu_draft'), false);
+
+  const draftActivated = await transitionCloudProfileStatus({
+    adminUid: ADMIN_UID,
+    profile: draftCreated.profile,
+    nextStatus: 'active',
+    firestoreDb: admDb,
+  });
+  assert.equal(draftActivated.status, 'active');
+  const draftVerAfter = await getDoc(
+    doc(admDb, 'evaluation_profiles', 'sim_emu_draft', 'versions', 'sim_emu_draft_v1')
+  );
+  assert.equal(draftVerAfter.data()?.publicationStatus, 'published');
 });
 
 test('Evaluation Profiles: recoverable default seeding restores partial presets and missing v1 versions without overwriting existing profiles', async () => {
   const admDb = adminDb();
-  await seedUserProfile(admDb, ADMIN_UID, ADMIN_EMAIL, 'admin');
+  const t1Db = traderDb(TRADER1_UID, 't1@example.com');
+
+  // Non-admin user cannot seed default evaluation profiles
+  await assert.rejects(
+    () =>
+      seedDefaultEvaluationProfilesIfEmpty(TRADER1_UID, {
+        firestoreDb: t1Db,
+      }),
+    (err) => err instanceof EvaluationProfileSeedError && err.report.failedProfiles.length > 0
+  );
+
+  // Customize preset[0] BEFORE seeding; preset[1] exists WITHOUT _v1 version record
+  const firstPreset = DEFAULT_PROP_EVALUATION_PROFILES[0];
+  await saveCloudEvaluationProfile({
+    adminUid: ADMIN_UID,
+    profile: {
+      ...structuredClone(firstPreset),
+      name: 'Customized Admin Preset One',
+      profitObjectivePct: 16,
+      status: 'active',
+      version: 1,
+      versionId: `${firstPreset.id}_v1`,
+    },
+    mode: 'create',
+    firestoreDb: admDb,
+  });
+
+  const secondPreset = DEFAULT_PROP_EVALUATION_PROFILES[1];
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const bypassDb = ctx.firestore() as unknown as Firestore;
+    await setDoc(doc(bypassDb, 'evaluation_profiles', secondPreset.id), {
+      ...structuredClone(secondPreset),
+      name: 'Legacy Preset Two No V1',
+      status: 'active',
+      version: 1,
+      versionId: `${secondPreset.id}_v1`,
+      createdAtUtc: '2026-12-01T00:00:00.000Z',
+      updatedAtUtc: '2026-12-01T00:00:00.000Z',
+      publishedAtUtc: '2026-12-01T00:00:00.000Z',
+      effectiveDateUtc: '2026-12-01T00:00:00.000Z',
+      createdByAdminId: ADMIN_UID,
+      updatedByAdminId: ADMIN_UID,
+      usageCount: 3,
+      sourceTag: 'admin',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  });
 
   const thirdId = DEFAULT_PROP_EVALUATION_PROFILES[2].id;
   await assert.rejects(
@@ -1542,6 +1735,23 @@ test('Evaluation Profiles: recoverable default seeding restores partial presets 
   });
   assert.equal(recovered.complete, true);
   assert.deepEqual(recovered.createdProfileIds, [thirdId]);
+  assert.equal(recovered.skippedExistingProfileIds.includes(firstPreset.id), true);
+  assert.equal(recovered.skippedExistingProfileIds.includes(secondPreset.id), true);
+
+  // Customized preset[0] was never overwritten
+  const firstAfter = await getDoc(doc(admDb, 'evaluation_profiles', firstPreset.id));
+  assert.equal(firstAfter.data()?.name, 'Customized Admin Preset One');
+  assert.equal(firstAfter.data()?.profitObjectivePct, 16);
+
+  // Legacy preset[1] kept its custom name & usageCount AND had its missing _v1 version recovered
+  const secondAfter = await getDoc(doc(admDb, 'evaluation_profiles', secondPreset.id));
+  assert.equal(secondAfter.data()?.name, 'Legacy Preset Two No V1');
+  assert.equal(secondAfter.data()?.usageCount, 3);
+  const secondV1 = await getDoc(
+    doc(admDb, 'evaluation_profiles', secondPreset.id, 'versions', `${secondPreset.id}_v1`)
+  );
+  assert.equal(secondV1.exists(), true);
+  assert.equal(secondV1.data()?.publicationStatus, 'published');
 
   const all = await listCloudEvaluationProfiles(true, { firestoreDb: admDb });
   assert.equal(all.length, DEFAULT_PROP_EVALUATION_PROFILES.length);
