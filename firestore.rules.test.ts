@@ -618,4 +618,26 @@ test('Firestore Rules Structure & Dirty Dozen Security TDD', () => {
     canUserAccess({ collection: 'user_evaluation_reports', op: 'get', auth: trader, targetUserId: 'trader_1', docId: 'r1' }).allowed,
     true
   );
+
+  // Batch 12.6: Atomic relational consistency rules (existsAfter / getAfter) for profile publication & request linking
+  assert.ok(
+    rulesContent.includes('existsAfter(/databases/$(database)/documents/evaluation_profiles/$(profileId)/versions/$(incoming().versionId))'),
+    'evaluation_profiles must require matching version document via existsAfter'
+  );
+  assert.ok(
+    rulesContent.includes("getAfter(/databases/$(database)/documents/evaluation_profiles/$(profileId)/versions/$(incoming().versionId)).data.publicationStatus == 'published'"),
+    'active evaluation_profiles must require published version publicationStatus via getAfter'
+  );
+  assert.ok(
+    rulesContent.includes('existsAfter(/databases/$(database)/documents/evaluation_profiles/$(profileId))'),
+    'versions create must use existsAfter so initial profile + v1 version commit atomically in a single transaction'
+  );
+  assert.ok(
+    rulesContent.includes('getAfter(/databases/$(database)/documents/evaluation_profiles/$(profileId)).data.version >= incoming().version'),
+    'versions create must enforce monotonic parent version >= incoming version'
+  );
+  assert.ok(
+    rulesContent.includes('existsAfter(/databases/$(database)/documents/evaluation_profiles/$(incoming().linkedProfileId))'),
+    'request linking must verify linked profile exists after commit'
+  );
 });

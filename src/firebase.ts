@@ -2088,15 +2088,75 @@ function stripProfileForPublicFirestore(profile: PropEvaluationProfile): PropEva
   });
 }
 
+export class ProfilePublicationConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ProfilePublicationConflictError';
+  }
+}
+
+export interface SeedEvaluationProfilesResult {
+  seeded: boolean;
+  createdProfileIds: string[];
+  recoveredVersionProfileIds: string[];
+  skippedExistingProfileIds: string[];
+  failedProfiles: Array<{ profileId: string; error: string }>;
+  complete: boolean;
+}
+
+export class EvaluationProfileSeedError extends Error {
+  readonly report: SeedEvaluationProfilesResult;
+
+  constructor(message: string, report: SeedEvaluationProfilesResult) {
+    super(message);
+    this.name = 'EvaluationProfileSeedError';
+    this.report = report;
+  }
+}
+
+export type CloudProfilePublishPhase =
+  | 'precheck_reads'
+  | 'before_transaction_commit'
+  | 'stage_parent_profile'
+  | 'supersede_prior_versions'
+  | 'write_version_record'
+  | 'write_admin_notes'
+  | 'write_audit_log'
+  | 'link_approved_request'
+  | 'overflow_supersede_batch';
+
+export interface CloudProfilePublishPhaseInfo {
+  profileId: string;
+  versionId: string;
+  mode: 'create' | 'edit_draft' | 'replace_version' | 'duplicate';
+  attempt: number;
+}
+
+export type SeedProfilePhase =
+  | 'before_profile'
+  | 'inside_transaction_before_write'
+  | 'after_profile_commit';
+
+export interface EvaluationCloudDeps {
+  firestoreDb?: Firestore;
+  firestoreOps?: Partial<FirestoreArchiveOps>;
+}
+
+const MAX_TX_PRIOR_SUPERSESSIONS = 480;
+const OVERFLOW_SUPERSESSION_BATCH_SIZE = 400;
+
 export async function listCloudEvaluationProfiles(
-  isAdminAccess: boolean
+  isAdminAccess: boolean,
+  options?: EvaluationCloudDeps
 ): Promise<PropEvaluationProfile[]> {
+  const targetDb = options?.firestoreDb ?? db;
+  const ops: FirestoreArchiveOps = { ...DEFAULT_FIRESTORE_ARCHIVE_OPS, ...(options?.firestoreOps || {}) };
   const path = 'evaluation_profiles';
   try {
     const q = isAdminAccess
-      ? query(collection(db, path))
-      : query(collection(db, path), where('status', '==', 'active'));
-    const snap = await getDocs(q);
+      ? ops.query(ops.collection(targetDb, path))
+      : ops.query(ops.collection(targetDb, path), ops.where('status', '==', 'active'));
+    const snap = await ops.getDocs(q);
     return snap.docs
       .map((d) => d.data() as PropEvaluationProfile)
       .sort((a, b) => a.name.localeCompare(b.name));
@@ -2105,64 +2165,191 @@ export async function listCloudEvaluationProfiles(
   }
 }
 
-export async function seedDefaultEvaluationProfilesIfEmpty(adminUid: string): Promise<boolean> {
-  if (!adminUid) return false;
-  try {
-    const existing = await getDocs(query(collection(db, 'evaluation_profiles')));
-    if (!existing.empty) return false;
-
-    const now = new Date().toISOString();
-    for (const preset of DEFAULT_PROP_EVALUATION_PROFILES) {
-      const cleanProfile = stripProfileForPublicFirestore({
-        ...preset,
-        status: 'active',
-        version: preset.version ?? 1,
-        versionId: preset.versionId ?? `${preset.id}_v1`,
-        createdAtUtc: preset.createdAtUtc ?? now,
-        updatedAtUtc: now,
-        publishedAtUtc: preset.publishedAtUtc ?? now,
-        effectiveDateUtc: preset.effectiveDateUtc ?? now,
-        createdByAdminId: adminUid,
-        updatedByAdminId: adminUid,
-        usageCount: 0,
-      });
-      const profileRef = doc(db, 'evaluation_profiles', cleanProfile.id);
-      await setDoc(profileRef, {
-        ...cleanProfile,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      const versionRef = doc(db, 'evaluation_profiles', cleanProfile.id, 'versions', cleanProfile.versionId!);
-      await setDoc(versionRef, {
-        versionId: cleanProfile.versionId!,
-        profileId: cleanProfile.id,
-        version: cleanProfile.version!,
-        publicationStatus: 'published',
-        publishedAtUtc: now,
-        createdAtUtc: now,
-        publishedByAdminId: adminUid,
-        changeSummary: 'Initial administrator baseline fictional profile seed',
-        snapshot: cleanProfile,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-    return true;
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, 'evaluation_profiles');
+export async function seedDefaultEvaluationProfilesIfEmpty(
+  adminUid: string,
+  options?: EvaluationCloudDeps & {
+    beforeProfileSeed?: (profileId: string, phase: SeedProfilePhase) => void | Promise<void>;
+    throwOnFailure?: boolean;
   }
+): Promise<SeedEvaluationProfilesResult> {
+  const emptyReport: SeedEvaluationProfilesResult = {
+    seeded: false,
+    createdProfileIds: [],
+    recoveredVersionProfileIds: [],
+    skippedExistingProfileIds: [],
+    failedProfiles: [],
+    complete: true,
+  };
+  if (!adminUid) return emptyReport;
+  if (!FIRESTORE_DOC_ID_RE.test(adminUid)) {
+    throw new Error(`Invalid administrator UID "${adminUid}" for evaluation profile seeding.`);
+  }
+
+  const targetDb = options?.firestoreDb ?? db;
+  const ops: FirestoreArchiveOps = { ...DEFAULT_FIRESTORE_ARCHIVE_OPS, ...(options?.firestoreOps || {}) };
+
+  const createdProfileIds: string[] = [];
+  const recoveredVersionProfileIds: string[] = [];
+  const skippedExistingProfileIds: string[] = [];
+  const failedProfiles: Array<{ profileId: string; error: string }> = [];
+
+  for (const preset of DEFAULT_PROP_EVALUATION_PROFILES) {
+    const profileId = preset.id;
+    const v1Id = `${profileId}_v1`;
+    const profileRef = ops.doc(targetDb, 'evaluation_profiles', profileId);
+    const v1Ref = ops.doc(targetDb, 'evaluation_profiles', profileId, 'versions', v1Id);
+
+    try {
+      await options?.beforeProfileSeed?.(profileId, 'before_profile');
+      const now = new Date().toISOString();
+
+      const outcome = await runWithRetry(() =>
+        ops.runTransaction(targetDb, async (tx) => {
+          const profileSnap = await tx.get(profileRef);
+          const v1Snap = await tx.get(v1Ref);
+
+          if (!profileSnap.exists()) {
+            await options?.beforeProfileSeed?.(profileId, 'inside_transaction_before_write');
+            const cleanProfile = stripProfileForPublicFirestore({
+              ...preset,
+              status: 'active',
+              version: 1,
+              versionId: v1Id,
+              createdAtUtc: preset.createdAtUtc ?? now,
+              updatedAtUtc: now,
+              publishedAtUtc: preset.publishedAtUtc ?? now,
+              effectiveDateUtc: preset.effectiveDateUtc ?? now,
+              createdByAdminId: adminUid,
+              updatedByAdminId: adminUid,
+              usageCount: 0,
+              sourceTag: 'admin',
+            });
+            tx.set(profileRef, {
+              ...cleanProfile,
+              createdAt: ops.serverTimestamp(),
+              updatedAt: ops.serverTimestamp(),
+            });
+            if (!v1Snap.exists()) {
+              tx.set(v1Ref, {
+                versionId: v1Id,
+                profileId,
+                version: 1,
+                publicationStatus: 'published',
+                publishedAtUtc: now,
+                createdAtUtc: now,
+                publishedByAdminId: adminUid,
+                changeSummary: 'Initial administrator baseline fictional profile seed',
+                snapshot: cleanProfile,
+                createdAt: ops.serverTimestamp(),
+                updatedAt: ops.serverTimestamp(),
+              });
+            }
+            return 'created' as const;
+          }
+
+          // Existing valid profile MUST NEVER be overwritten; only recover missing initial _v1 record
+          if (!v1Snap.exists()) {
+            await options?.beforeProfileSeed?.(profileId, 'inside_transaction_before_write');
+            const existingData = profileSnap.data() as PropEvaluationProfile;
+            const existingVersion = existingData.version ?? 1;
+            const v1Snapshot =
+              existingVersion === 1
+                ? stripProfileForPublicFirestore(existingData)
+                : stripProfileForPublicFirestore({
+                    ...preset,
+                    status: 'active',
+                    version: 1,
+                    versionId: v1Id,
+                    createdAtUtc: existingData.createdAtUtc ?? preset.createdAtUtc ?? now,
+                    updatedAtUtc: existingData.createdAtUtc ?? now,
+                    publishedAtUtc: existingData.publishedAtUtc ?? existingData.createdAtUtc ?? now,
+                    effectiveDateUtc: existingData.effectiveDateUtc ?? existingData.createdAtUtc ?? now,
+                    createdByAdminId: existingData.createdByAdminId || adminUid,
+                    updatedByAdminId: existingData.createdByAdminId || adminUid,
+                    usageCount: 0,
+                    sourceTag: 'admin',
+                  });
+
+            const v1PubStatus: PropEvaluationProfileVersion['publicationStatus'] =
+              existingVersion > 1
+                ? 'superseded'
+                : existingData.status === 'active'
+                  ? 'published'
+                  : existingData.status === 'archived'
+                    ? 'archived'
+                    : 'draft';
+
+            tx.set(v1Ref, {
+              versionId: v1Id,
+              profileId,
+              version: 1,
+              publicationStatus: v1PubStatus,
+              publishedAtUtc:
+                v1PubStatus === 'published' || v1PubStatus === 'superseded'
+                  ? (existingData.publishedAtUtc ?? existingData.createdAtUtc ?? now)
+                  : null,
+              createdAtUtc: existingData.createdAtUtc ?? now,
+              publishedByAdminId: existingData.createdByAdminId || adminUid,
+              changeSummary: 'Recovered missing initial v1 version record',
+              snapshot: v1Snapshot,
+              createdAt: ops.serverTimestamp(),
+              updatedAt: ops.serverTimestamp(),
+            });
+            return 'recovered_version' as const;
+          }
+
+          return 'skipped' as const;
+        })
+      );
+
+      await options?.beforeProfileSeed?.(profileId, 'after_profile_commit');
+
+      if (outcome === 'created') {
+        createdProfileIds.push(profileId);
+      } else if (outcome === 'recovered_version') {
+        recoveredVersionProfileIds.push(profileId);
+      } else {
+        skippedExistingProfileIds.push(profileId);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      failedProfiles.push({ profileId, error: msg });
+    }
+  }
+
+  const report: SeedEvaluationProfilesResult = {
+    seeded: createdProfileIds.length > 0 || recoveredVersionProfileIds.length > 0,
+    createdProfileIds,
+    recoveredVersionProfileIds,
+    skippedExistingProfileIds,
+    failedProfiles,
+    complete: failedProfiles.length === 0,
+  };
+
+  if (failedProfiles.length > 0 && options?.throwOnFailure !== false) {
+    const summary = failedProfiles.map((f) => `${f.profileId}: ${f.error}`).join('; ');
+    throw new EvaluationProfileSeedError(
+      `Evaluation profile default seeding incomplete (${createdProfileIds.length} created, ${recoveredVersionProfileIds.length} recovered, ${skippedExistingProfileIds.length} skipped, ${failedProfiles.length} failed): ${summary}`,
+      report
+    );
+  }
+
+  return report;
 }
 
 export async function listCloudEvaluationProfileVersions(
   profileId: string,
-  isAdminAccess: boolean
+  isAdminAccess: boolean,
+  options?: EvaluationCloudDeps
 ): Promise<PropEvaluationProfileVersion[]> {
+  const targetDb = options?.firestoreDb ?? db;
+  const ops: FirestoreArchiveOps = { ...DEFAULT_FIRESTORE_ARCHIVE_OPS, ...(options?.firestoreOps || {}) };
   const path = `evaluation_profiles/${profileId}/versions`;
   try {
     const q = isAdminAccess
-      ? query(collection(db, path))
-      : query(collection(db, path), where('publicationStatus', '==', 'published'));
-    const snap = await getDocs(q);
+      ? ops.query(ops.collection(targetDb, path))
+      : ops.query(ops.collection(targetDb, path), ops.where('publicationStatus', '==', 'published'));
+    const snap = await ops.getDocs(q);
     return snap.docs
       .map((d) => d.data() as PropEvaluationProfileVersion)
       .sort((a, b) => b.version - a.version);
@@ -2171,293 +2358,679 @@ export async function listCloudEvaluationProfileVersions(
   }
 }
 
-export async function saveCloudEvaluationProfile(params: {
-  adminUid: string;
-  profile: PropEvaluationProfile;
-  mode: 'create' | 'edit_draft' | 'replace_version' | 'duplicate';
-  changeSummary?: string;
-  adminNotes?: string;
-  requestId?: string | null;
-  previousProfile?: PropEvaluationProfile | null;
-}): Promise<{
+export async function saveCloudEvaluationProfile(
+  params: {
+    adminUid: string;
+    profile: PropEvaluationProfile;
+    mode: 'create' | 'edit_draft' | 'replace_version' | 'duplicate';
+    changeSummary?: string;
+    adminNotes?: string;
+    requestId?: string | null;
+    previousProfile?: PropEvaluationProfile | null;
+    idempotencyKey?: string;
+    beforePhase?: (
+      phase: CloudProfilePublishPhase,
+      info: CloudProfilePublishPhaseInfo
+    ) => void | Promise<void>;
+  } & EvaluationCloudDeps
+): Promise<{
   profile: PropEvaluationProfile;
   versionRecord: PropEvaluationProfileVersion;
   auditLog: PropEvaluationAuditLogEntry;
 }> {
-  const { adminUid, profile, mode, changeSummary, adminNotes, requestId, previousProfile } = params;
+  const {
+    adminUid,
+    profile,
+    mode,
+    changeSummary,
+    adminNotes,
+    requestId,
+    previousProfile,
+    idempotencyKey,
+    beforePhase,
+    firestoreDb,
+    firestoreOps,
+  } = params;
+
+  if (!FIRESTORE_DOC_ID_RE.test(adminUid)) {
+    throw new Error(`Invalid administrator UID "${adminUid}" for evaluation profile publication.`);
+  }
+  if (!FIRESTORE_DOC_ID_RE.test(profile.id)) {
+    throw new Error(`Invalid evaluation profile ID "${profile.id}".`);
+  }
+  if (idempotencyKey !== undefined && !FIRESTORE_DOC_ID_RE.test(idempotencyKey)) {
+    throw new Error(`Invalid idempotency key "${idempotencyKey}".`);
+  }
+  if (requestId && !FIRESTORE_DOC_ID_RE.test(requestId)) {
+    throw new Error(`Invalid request ID "${requestId}".`);
+  }
+
   const check = validatePropEvaluationProfile(profile);
   if (!check.valid) {
     throw new Error(`Invalid evaluation profile configuration: ${check.errors.join(' ')}`);
   }
 
-  const profileRef = doc(db, 'evaluation_profiles', profile.id);
-  const existingSnap = await getDoc(profileRef);
-  const existing = existingSnap.exists()
-    ? (existingSnap.data() as PropEvaluationProfile)
-    : previousProfile ?? null;
-
-  if ((mode === 'create' || mode === 'duplicate') && existingSnap.exists()) {
-    throw new Error(`Evaluation profile ID "${profile.id}" already exists in Firestore.`);
-  }
-  if (mode === 'edit_draft' && existing?.status === 'active') {
-    throw new Error(
-      'Cannot edit an active profile in place. Use "Replace Configuration (New Version)" so historical versions and reports stay intact.'
-    );
-  }
+  const targetDb = firestoreDb ?? db;
+  const ops: FirestoreArchiveOps = { ...DEFAULT_FIRESTORE_ARCHIVE_OPS, ...(firestoreOps || {}) };
+  const profileRef = ops.doc(targetDb, 'evaluation_profiles', profile.id);
 
   const now = new Date().toISOString();
   const nextStatus: PropEvaluationProfileStatus = profile.status || 'draft';
-  let nextVersion = existing ? existing.version ?? 1 : 1;
-  const prevVersion: number | null = existing ? existing.version ?? 1 : null;
-  let action: PropEvaluationAuditAction = 'profile_created';
 
-  if (mode === 'replace_version') {
-    nextVersion = (existing?.version ?? 0) + 1;
-    action = 'profile_version_replaced';
-  } else if (mode === 'duplicate') {
-    nextVersion = 1;
-    action = 'profile_duplicated';
-  } else if (mode === 'edit_draft') {
-    action = 'profile_updated_draft';
+  // Establish fixed optimistic concurrency baseline BEFORE entering runTransaction
+  // so automatic Firestore transaction retries cannot silently rebase onto concurrent admin writes.
+  let expectedBaseline: {
+    exists: boolean;
+    version: number;
+    updatedAtUtc: string | null;
+    status: PropEvaluationProfileStatus | null;
+  };
+
+  if (mode === 'create' || mode === 'duplicate') {
+    expectedBaseline = {
+      exists: false,
+      version: 0,
+      updatedAtUtc: null,
+      status: null,
+    };
+  } else if (previousProfile) {
+    if (mode === 'edit_draft' && previousProfile.status === 'active') {
+      throw new Error(
+        'Cannot edit an active profile in place. Use "Replace Configuration (New Version)" so historical versions and reports stay intact.'
+      );
+    }
+    expectedBaseline = {
+      exists: true,
+      version: previousProfile.version ?? 1,
+      updatedAtUtc: previousProfile.updatedAtUtc ?? null,
+      status: previousProfile.status ?? null,
+    };
+  } else {
+    const preSnap = await ops.getDoc(profileRef);
+    if (!preSnap.exists()) {
+      throw new Error(`Evaluation profile "${profile.id}" does not exist in Firestore.`);
+    }
+    const preData = preSnap.data() as PropEvaluationProfile;
+    if (mode === 'edit_draft' && preData.status === 'active') {
+      throw new Error(
+        'Cannot edit an active profile in place. Use "Replace Configuration (New Version)" so historical versions and reports stay intact.'
+      );
+    }
+    expectedBaseline = {
+      exists: true,
+      version: preData.version ?? 1,
+      updatedAtUtc: preData.updatedAtUtc ?? null,
+      status: preData.status ?? null,
+    };
   }
 
-  const versionId = `${profile.id}_v${nextVersion}`;
-  const publicationStatus: PropEvaluationProfileVersion['publicationStatus'] =
-    nextStatus === 'active'
-      ? 'published'
-      : nextStatus === 'archived'
-        ? 'archived'
-        : 'draft';
+  // Pre-query currently published versions to supply candidate DocumentReferences to the transaction
+  // (Firestore client transactions only support tx.get(DocumentReference), never queries).
+  const candidatePriorPublishedIds: string[] = [];
+  if (mode === 'replace_version' || nextStatus === 'active') {
+    const priorSnap = await ops.getDocs(
+      ops.query(
+        ops.collection(targetDb, 'evaluation_profiles', profile.id, 'versions'),
+        ops.where('publicationStatus', '==', 'published')
+      )
+    );
+    for (const d of priorSnap.docs) {
+      if (!candidatePriorPublishedIds.includes(d.id)) {
+        candidatePriorPublishedIds.push(d.id);
+      }
+    }
+  }
 
-  const savedProfile = stripProfileForPublicFirestore({
-    ...profile,
-    status: nextStatus,
-    version: nextVersion,
-    versionId,
-    createdAtUtc: existing?.createdAtUtc ?? now,
-    updatedAtUtc: now,
-    publishedAtUtc: nextStatus === 'active' ? now : existing?.publishedAtUtc ?? null,
-    effectiveDateUtc: profile.effectiveDateUtc ?? (nextStatus === 'active' ? now : null),
-    createdByAdminId: existing?.createdByAdminId ?? adminUid,
-    updatedByAdminId: adminUid,
-    usageCount: existing?.usageCount ?? 0,
-    sourceTag: 'admin',
-  });
+  const logId = idempotencyKey
+    ? (idempotencyKey.startsWith('audit_') ? idempotencyKey : `audit_${idempotencyKey}`).slice(0, 128)
+    : `audit_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  const auditRef = ops.doc(targetDb, 'evaluation_profile_audit_logs', logId);
+  const noteId = `profile_${profile.id}`;
+  const noteRef = ops.doc(targetDb, 'evaluation_profile_admin_notes', noteId);
+  const reqRef =
+    requestId && nextStatus === 'active'
+      ? ops.doc(targetDb, 'evaluation_profile_requests', requestId)
+      : null;
+
+  let attempt = 0;
 
   try {
-    // 1. Write parent profile FIRST so version child rule exists(/evaluation_profiles/{id}) passes cleanly
-    if (!existingSnap.exists()) {
-      await setDoc(profileRef, {
-        ...savedProfile,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await updateDoc(profileRef, {
-        ...savedProfile,
-        createdAt: existingSnap.data().createdAt ?? serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
+    const txOutcome = await runWithRetry(() =>
+      ops.runTransaction(targetDb, async (tx) => {
+        attempt += 1;
+        const provisionalVersion =
+          mode === 'replace_version'
+            ? expectedBaseline.version + 1
+            : mode === 'create' || mode === 'duplicate'
+              ? 1
+              : expectedBaseline.version;
+        const provisionalPhaseInfo: CloudProfilePublishPhaseInfo = {
+          profileId: profile.id,
+          versionId: `${profile.id}_v${provisionalVersion}`,
+          mode,
+          attempt,
+        };
 
-    // 2. If replacing active configuration, supersede previously published versions immutably
-    if (mode === 'replace_version') {
-      const priorVersionsSnap = await getDocs(
-        query(collection(db, 'evaluation_profiles', savedProfile.id, 'versions'))
-      );
-      for (const vDoc of priorVersionsSnap.docs) {
-        const vData = vDoc.data() as PropEvaluationProfileVersion;
-        if (vData.publicationStatus === 'published' && vDoc.id !== versionId) {
-          await updateDoc(vDoc.ref, {
-            publicationStatus: 'superseded',
-            updatedAt: serverTimestamp(),
+        await beforePhase?.('precheck_reads', provisionalPhaseInfo);
+
+        // ------------------------------------------------------------------
+        // PHASE A: ALL TRANSACTION READS BEFORE ANY WRITES
+        // ------------------------------------------------------------------
+        const parentSnap = await tx.get(profileRef);
+        const existingAuditSnap = idempotencyKey ? await tx.get(auditRef) : null;
+
+        // Idempotent retry verification: if the exact same idempotencyKey already committed
+        // this profile/version/audit record, return the already-committed snapshot cleanly.
+        if (existingAuditSnap?.exists()) {
+          const committedAudit = existingAuditSnap.data() as PropEvaluationAuditLogEntry;
+          if (!parentSnap.exists()) {
+            throw new ProfilePublicationConflictError(
+              `Idempotency key "${logId}" matches an audit log, but parent profile "${profile.id}" is missing.`
+            );
+          }
+          const committedProfile = parentSnap.data() as PropEvaluationProfile;
+          const committedVerId =
+            committedProfile.versionId || `${committedProfile.id}_v${committedProfile.version ?? 1}`;
+          const committedVerRef = ops.doc(
+            targetDb,
+            'evaluation_profiles',
+            profile.id,
+            'versions',
+            committedVerId
+          );
+          const committedVerSnap = await tx.get(committedVerRef);
+          if (!committedVerSnap.exists()) {
+            throw new ProfilePublicationConflictError(
+              `Idempotency key "${logId}" matched audit log, but committed version "${committedVerId}" is missing.`
+            );
+          }
+          return {
+            profile: committedProfile,
+            versionRecord: committedVerSnap.data() as PropEvaluationProfileVersion,
+            auditLog: committedAudit,
+            overflowPriorIds: [] as string[],
+            idempotentHit: true,
+          };
+        }
+
+        const existingParent = parentSnap.exists()
+          ? (parentSnap.data() as PropEvaluationProfile)
+          : null;
+
+        if (!expectedBaseline.exists) {
+          if (existingParent) {
+            throw new ProfilePublicationConflictError(
+              `Evaluation profile ID "${profile.id}" already exists in Firestore (concurrently created at v${existingParent.version ?? 1}).`
+            );
+          }
+        } else {
+          if (!existingParent) {
+            throw new ProfilePublicationConflictError(
+              `Evaluation profile "${profile.id}" was removed concurrently before this update.`
+            );
+          }
+          if (mode === 'edit_draft' && existingParent.status === 'active') {
+            throw new Error(
+              'Cannot edit an active profile in place. Use "Replace Configuration (New Version)" so historical versions and reports stay intact.'
+            );
+          }
+          const actualVersion = existingParent.version ?? 1;
+          const actualUpdatedAt = existingParent.updatedAtUtc ?? null;
+          const actualStatus = existingParent.status ?? null;
+          if (
+            actualVersion !== expectedBaseline.version ||
+            (expectedBaseline.updatedAtUtc &&
+              actualUpdatedAt &&
+              actualUpdatedAt !== expectedBaseline.updatedAtUtc) ||
+            (expectedBaseline.status && actualStatus && actualStatus !== expectedBaseline.status)
+          ) {
+            throw new ProfilePublicationConflictError(
+              `Concurrent administrator modification detected on "${profile.id}" (expected v${expectedBaseline.version} @ ${expectedBaseline.updatedAtUtc ?? 'unknown'}, found v${actualVersion} @ ${actualUpdatedAt ?? 'unknown'}). Reload and review before publishing.`
+            );
+          }
+        }
+
+        let nextVersion = existingParent ? existingParent.version ?? 1 : 1;
+        const prevVersion: number | null = existingParent ? existingParent.version ?? 1 : null;
+        let action: PropEvaluationAuditAction = 'profile_created';
+
+        if (mode === 'replace_version') {
+          nextVersion = (existingParent?.version ?? 0) + 1;
+          action = 'profile_version_replaced';
+        } else if (mode === 'duplicate') {
+          nextVersion = 1;
+          action = 'profile_duplicated';
+        } else if (mode === 'edit_draft') {
+          action = 'profile_updated_draft';
+        }
+
+        const versionId = `${profile.id}_v${nextVersion}`;
+        const phaseInfo: CloudProfilePublishPhaseInfo = {
+          profileId: profile.id,
+          versionId,
+          mode,
+          attempt,
+        };
+
+        const publicationStatus: PropEvaluationProfileVersion['publicationStatus'] =
+          nextStatus === 'active'
+            ? 'published'
+            : nextStatus === 'archived'
+              ? 'archived'
+              : 'draft';
+
+        const savedProfile = stripProfileForPublicFirestore({
+          ...profile,
+          status: nextStatus,
+          version: nextVersion,
+          versionId,
+          createdAtUtc: existingParent?.createdAtUtc ?? now,
+          updatedAtUtc: now,
+          publishedAtUtc: nextStatus === 'active' ? now : existingParent?.publishedAtUtc ?? null,
+          effectiveDateUtc: profile.effectiveDateUtc ?? (nextStatus === 'active' ? now : null),
+          createdByAdminId: existingParent?.createdByAdminId ?? adminUid,
+          updatedByAdminId: adminUid,
+          usageCount: existingParent?.usageCount ?? 0,
+          sourceTag: 'admin',
+        });
+
+        const versionRef = ops.doc(
+          targetDb,
+          'evaluation_profiles',
+          savedProfile.id,
+          'versions',
+          versionId
+        );
+        const targetVerSnap = await tx.get(versionRef);
+
+        // Build deduplicated list of prior published versions to supersede (prioritizing active parent's versionId)
+        const orderedPriorIds: string[] = [];
+        if (
+          (mode === 'replace_version' || nextStatus === 'active') &&
+          existingParent?.versionId &&
+          existingParent.versionId !== versionId
+        ) {
+          orderedPriorIds.push(existingParent.versionId);
+        }
+        if (mode === 'replace_version' || nextStatus === 'active') {
+          for (const cid of candidatePriorPublishedIds) {
+            if (cid !== versionId && !orderedPriorIds.includes(cid)) {
+              orderedPriorIds.push(cid);
+            }
+          }
+        }
+
+        // Reserve transaction headroom for parent (1) + version (1) + note (<=1) + audit (1) + request (<=1)
+        const txPriorIds = orderedPriorIds.slice(0, MAX_TX_PRIOR_SUPERSESSIONS);
+        const overflowPriorIds = orderedPriorIds.slice(MAX_TX_PRIOR_SUPERSESSIONS);
+
+        const priorVerSnaps = [];
+        for (const pVerId of txPriorIds) {
+          const pRef = ops.doc(targetDb, 'evaluation_profiles', savedProfile.id, 'versions', pVerId);
+          priorVerSnaps.push(await tx.get(pRef));
+        }
+
+        const noteSnap = typeof adminNotes === 'string' ? await tx.get(noteRef) : null;
+        const reqSnap = reqRef ? await tx.get(reqRef) : null;
+        if (reqRef && (!reqSnap || !reqSnap.exists())) {
+          throw new Error(
+            `Approved evaluation profile request "${requestId}" was not found and cannot be linked.`
+          );
+        }
+
+        // Enforce strict historical immutability before staging writes
+        if (mode === 'replace_version' && targetVerSnap.exists()) {
+          throw new ProfilePublicationConflictError(
+            `Target version snapshot "${versionId}" already exists; historical snapshots are strictly immutable.`
+          );
+        }
+        if (
+          mode === 'edit_draft' &&
+          targetVerSnap.exists() &&
+          (targetVerSnap.data() as PropEvaluationProfileVersion).publicationStatus !== 'draft'
+        ) {
+          throw new ProfilePublicationConflictError(
+            `Version "${versionId}" is not a draft and cannot be modified in place. Use "Replace Configuration (New Version)" instead.`
+          );
+        }
+
+        const versionRecord: PropEvaluationProfileVersion = stripUndefinedForFirestore({
+          versionId,
+          profileId: savedProfile.id,
+          version: nextVersion,
+          publicationStatus,
+          publishedAtUtc: nextStatus === 'active' ? now : null,
+          createdAtUtc:
+            targetVerSnap.exists()
+              ? (targetVerSnap.data() as PropEvaluationProfileVersion).createdAtUtc ?? now
+              : now,
+          publishedByAdminId: adminUid,
+          changeSummary: (changeSummary || action).slice(0, 400),
+          snapshot: savedProfile,
+        });
+
+        const changedParameters = diffProfileChangedParameters(
+          existingParent,
+          savedProfile
+        ).slice(0, 80);
+        const auditLog: PropEvaluationAuditLogEntry = stripUndefinedForFirestore({
+          id: logId,
+          adminUid,
+          action,
+          profileId: savedProfile.id,
+          profileName: savedProfile.name,
+          previousVersion: mode === 'create' || mode === 'duplicate' ? null : prevVersion,
+          newVersion: nextVersion,
+          changedParameters,
+          timestampUtc: now,
+          publicationStatus: nextStatus,
+          ...(requestId ? { requestId } : {}),
+          ...(changeSummary ? { note: changeSummary.slice(0, 400) } : {}),
+        });
+
+        // ------------------------------------------------------------------
+        // PHASE B: ATOMIC TRANSACTION WRITES (ALL OR NOTHING)
+        // ------------------------------------------------------------------
+        await beforePhase?.('before_transaction_commit', phaseInfo);
+
+        await beforePhase?.('stage_parent_profile', phaseInfo);
+        if (!parentSnap.exists()) {
+          tx.set(profileRef, {
+            ...savedProfile,
+            createdAt: ops.serverTimestamp(),
+            updatedAt: ops.serverTimestamp(),
+          });
+        } else {
+          tx.update(profileRef, {
+            ...savedProfile,
+            createdAt: parentSnap.data().createdAt ?? ops.serverTimestamp(),
+            updatedAt: ops.serverTimestamp(),
           });
         }
-      }
-    }
 
-    // 3. Create/update current version document
-    const versionRef = doc(db, 'evaluation_profiles', savedProfile.id, 'versions', versionId);
-    const versionRecord: PropEvaluationProfileVersion = stripUndefinedForFirestore({
-      versionId,
-      profileId: savedProfile.id,
-      version: nextVersion,
-      publicationStatus,
-      publishedAtUtc: nextStatus === 'active' ? now : null,
-      createdAtUtc: now,
-      publishedByAdminId: adminUid,
-      changeSummary: (changeSummary || action).slice(0, 400),
-      snapshot: savedProfile,
-    });
-    const existingVerSnap = await getDoc(versionRef);
-    if (!existingVerSnap.exists()) {
-      await setDoc(versionRef, {
-        ...versionRecord,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await updateDoc(versionRef, {
-        ...versionRecord,
-        createdAt: existingVerSnap.data().createdAt ?? serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
+        await beforePhase?.('supersede_prior_versions', phaseInfo);
+        for (const priorSnap of priorVerSnaps) {
+          if (!priorSnap.exists()) continue;
+          const vData = priorSnap.data() as PropEvaluationProfileVersion;
+          if (vData.publicationStatus === 'published' && priorSnap.id !== versionId) {
+            tx.update(priorSnap.ref, {
+              publicationStatus: 'superseded',
+              updatedAt: ops.serverTimestamp(),
+            });
+          }
+        }
 
-    // 4. Write strictly admin-only internal notes if provided
-    if (typeof adminNotes === 'string') {
-      const noteId = `profile_${savedProfile.id}`;
-      const noteRef = doc(db, 'evaluation_profile_admin_notes', noteId);
-      const noteSnap = await getDoc(noteRef);
-      const noteBody: PropEvaluationAdminNoteRecord = {
-        id: noteId,
-        targetType: 'profile',
-        targetId: savedProfile.id,
-        adminNotes: adminNotes.slice(0, 4000),
-        updatedAtUtc: now,
-        updatedByAdminId: adminUid,
+        await beforePhase?.('write_version_record', phaseInfo);
+        if (!targetVerSnap.exists()) {
+          tx.set(versionRef, {
+            ...versionRecord,
+            createdAt: ops.serverTimestamp(),
+            updatedAt: ops.serverTimestamp(),
+          });
+        } else {
+          tx.update(versionRef, {
+            ...versionRecord,
+            createdAt: targetVerSnap.data().createdAt ?? ops.serverTimestamp(),
+            updatedAt: ops.serverTimestamp(),
+          });
+        }
+
+        if (typeof adminNotes === 'string') {
+          await beforePhase?.('write_admin_notes', phaseInfo);
+          const noteBody: PropEvaluationAdminNoteRecord = {
+            id: noteId,
+            targetType: 'profile',
+            targetId: savedProfile.id,
+            adminNotes: adminNotes.slice(0, 4000),
+            updatedAtUtc: now,
+            updatedByAdminId: adminUid,
+          };
+          if (!noteSnap || !noteSnap.exists()) {
+            tx.set(noteRef, {
+              ...noteBody,
+              createdAt: ops.serverTimestamp(),
+              updatedAt: ops.serverTimestamp(),
+            });
+          } else {
+            tx.update(noteRef, {
+              ...noteBody,
+              createdAt: noteSnap.data().createdAt ?? ops.serverTimestamp(),
+              updatedAt: ops.serverTimestamp(),
+            });
+          }
+        }
+
+        await beforePhase?.('write_audit_log', phaseInfo);
+        tx.set(auditRef, {
+          ...auditLog,
+          createdAt: ops.serverTimestamp(),
+        });
+
+        if (reqRef && reqSnap?.exists()) {
+          await beforePhase?.('link_approved_request', phaseInfo);
+          tx.update(reqRef, {
+            linkedProfileId: savedProfile.id,
+            linkedVersionId: savedProfile.versionId ?? null,
+            completedAtUtc: now,
+            updatedAtUtc: now,
+            updatedAt: ops.serverTimestamp(),
+          });
+        }
+
+        return {
+          profile: savedProfile,
+          versionRecord,
+          auditLog,
+          overflowPriorIds,
+          idempotentHit: false,
+        };
+      })
+    );
+
+    // Bounded fallback for >480 legacy simultaneously-published prior versions:
+    // ONLY executed strictly AFTER the new active version transaction succeeded.
+    if (txOutcome.overflowPriorIds.length > 0) {
+      const overflowInfo: CloudProfilePublishPhaseInfo = {
+        profileId: txOutcome.profile.id,
+        versionId: txOutcome.versionRecord.versionId,
+        mode,
+        attempt,
       };
-      if (!noteSnap.exists()) {
-        await setDoc(noteRef, {
-          ...noteBody,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        await updateDoc(noteRef, {
-          ...noteBody,
-          createdAt: noteSnap.data().createdAt ?? serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+      for (let i = 0; i < txOutcome.overflowPriorIds.length; i += OVERFLOW_SUPERSESSION_BATCH_SIZE) {
+        await beforePhase?.('overflow_supersede_batch', overflowInfo);
+        const batch = ops.writeBatch(targetDb);
+        for (const overflowVerId of txOutcome.overflowPriorIds.slice(
+          i,
+          i + OVERFLOW_SUPERSESSION_BATCH_SIZE
+        )) {
+          const overflowRef = ops.doc(
+            targetDb,
+            'evaluation_profiles',
+            txOutcome.profile.id,
+            'versions',
+            overflowVerId
+          );
+          batch.update(overflowRef, {
+            publicationStatus: 'superseded',
+            updatedAt: ops.serverTimestamp(),
+          });
+        }
+        await batch.commit();
       }
     }
 
-    // 5. Append immutable audit log entry
-    const changedParameters = diffProfileChangedParameters(existing, savedProfile).slice(0, 80);
-    const logId = `audit_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-    const auditLog: PropEvaluationAuditLogEntry = stripUndefinedForFirestore({
-      id: logId,
-      adminUid,
-      action,
-      profileId: savedProfile.id,
-      profileName: savedProfile.name,
-      previousVersion: mode === 'create' || mode === 'duplicate' ? null : prevVersion,
-      newVersion: nextVersion,
-      changedParameters,
-      timestampUtc: now,
-      publicationStatus: nextStatus,
-      ...(requestId ? { requestId } : {}),
-      ...(changeSummary ? { note: changeSummary.slice(0, 400) } : {}),
-    });
-    await setDoc(doc(db, 'evaluation_profile_audit_logs', logId), {
-      ...auditLog,
-      createdAt: serverTimestamp(),
-    });
-
-    // 6. Link request upon explicit activation if launched from an approved request
-    if (requestId && nextStatus === 'active') {
-      const reqRef = doc(db, 'evaluation_profile_requests', requestId);
-      const reqSnap = await getDoc(reqRef);
-      if (reqSnap.exists()) {
-        await updateDoc(reqRef, {
-          linkedProfileId: savedProfile.id,
-          linkedVersionId: savedProfile.versionId ?? null,
-          completedAtUtc: now,
-          updatedAtUtc: now,
-          updatedAt: serverTimestamp(),
-        });
-      }
-    }
-
-    return { profile: savedProfile, versionRecord, auditLog };
+    return {
+      profile: txOutcome.profile,
+      versionRecord: txOutcome.versionRecord,
+      auditLog: txOutcome.auditLog,
+    };
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, `evaluation_profiles/${savedProfile.id}`);
+    if (err instanceof ProfilePublicationConflictError) {
+      throw err;
+    }
+    handleFirestoreError(err, OperationType.WRITE, `evaluation_profiles/${profile.id}`);
   }
 }
 
-export async function transitionCloudProfileStatus(params: {
-  adminUid: string;
-  profile: PropEvaluationProfile;
-  nextStatus: PropEvaluationProfileStatus;
-}): Promise<PropEvaluationProfile> {
-  const { adminUid, profile, nextStatus } = params;
+export async function transitionCloudProfileStatus(
+  params: {
+    adminUid: string;
+    profile: PropEvaluationProfile;
+    nextStatus: PropEvaluationProfileStatus;
+  } & EvaluationCloudDeps
+): Promise<PropEvaluationProfile> {
+  const { adminUid, profile, nextStatus, firestoreDb, firestoreOps } = params;
+  if (!FIRESTORE_DOC_ID_RE.test(adminUid)) {
+    throw new Error(`Invalid administrator UID "${adminUid}".`);
+  }
+  if (!FIRESTORE_DOC_ID_RE.test(profile.id)) {
+    throw new Error(`Invalid profile ID "${profile.id}".`);
+  }
   if (nextStatus === 'active') {
     const check = validatePropEvaluationProfile(profile);
     if (!check.valid) {
       throw new Error(`Cannot activate invalid profile: ${check.errors.join(' ')}`);
     }
   }
+
+  const targetDb = firestoreDb ?? db;
+  const ops: FirestoreArchiveOps = { ...DEFAULT_FIRESTORE_ARCHIVE_OPS, ...(firestoreOps || {}) };
+  const profileRef = ops.doc(targetDb, 'evaluation_profiles', profile.id);
   const now = new Date().toISOString();
-  const updated = stripProfileForPublicFirestore({
-    ...profile,
-    status: nextStatus,
-    updatedAtUtc: now,
-    updatedByAdminId: adminUid,
-    publishedAtUtc: nextStatus === 'active' ? now : profile.publishedAtUtc ?? null,
-  });
+  const logId = `audit_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  const auditRef = ops.doc(targetDb, 'evaluation_profile_audit_logs', logId);
+  const expectedVersion = profile.version ?? 1;
+  const expectedUpdatedAtUtc = profile.updatedAtUtc ?? null;
 
-  const profileRef = doc(db, 'evaluation_profiles', profile.id);
   try {
-    const snap = await getDoc(profileRef);
-    if (!snap.exists()) {
-      await setDoc(profileRef, {
-        ...updated,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await updateDoc(profileRef, {
-        ...updated,
-        createdAt: snap.data().createdAt ?? serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
+    return await runWithRetry(() =>
+      ops.runTransaction(targetDb, async (tx) => {
+        const snap = await tx.get(profileRef);
+        const existing = snap.exists() ? (snap.data() as PropEvaluationProfile) : null;
+        if (existing) {
+          if (
+            (existing.version ?? 1) !== expectedVersion ||
+            (expectedUpdatedAtUtc && existing.updatedAtUtc && existing.updatedAtUtc !== expectedUpdatedAtUtc)
+          ) {
+            throw new ProfilePublicationConflictError(
+              `Concurrent profile update detected on "${profile.id}" while changing status.`
+            );
+          }
+        }
 
-    const verId = updated.versionId || `${updated.id}_v${updated.version ?? 1}`;
-    const verRef = doc(db, 'evaluation_profiles', updated.id, 'versions', verId);
-    const verSnap = await getDoc(verRef);
-    const nextPubStatus: PropEvaluationProfileVersion['publicationStatus'] =
-      nextStatus === 'active'
-        ? 'published'
-        : nextStatus === 'archived'
-          ? 'archived'
-          : 'draft';
-    if (verSnap.exists()) {
-      await updateDoc(verRef, {
-        publicationStatus: nextPubStatus,
-        publishedAtUtc: nextStatus === 'active' ? now : verSnap.data().publishedAtUtc ?? null,
-        updatedAt: serverTimestamp(),
-      });
-    }
+        const base = existing ?? profile;
+        const verId = base.versionId || `${base.id}_v${base.version ?? 1}`;
+        const verRef = ops.doc(targetDb, 'evaluation_profiles', base.id, 'versions', verId);
+        const verSnap = await tx.get(verRef);
 
-    const action: PropEvaluationAuditAction =
-      nextStatus === 'active'
-        ? 'profile_activated'
-        : nextStatus === 'inactive'
-          ? 'profile_deactivated'
-          : nextStatus === 'archived'
-            ? 'profile_archived'
-            : 'profile_updated_draft';
+        const updated = stripProfileForPublicFirestore({
+          ...base,
+          status: nextStatus,
+          version: base.version ?? 1,
+          versionId: verId,
+          updatedAtUtc: now,
+          createdByAdminId: base.createdByAdminId || adminUid,
+          updatedByAdminId: adminUid,
+          publishedAtUtc: nextStatus === 'active' ? now : base.publishedAtUtc ?? null,
+          effectiveDateUtc: base.effectiveDateUtc ?? (nextStatus === 'active' ? now : null),
+          sourceTag: 'admin',
+        });
 
-    const logId = `audit_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-    const auditLog: PropEvaluationAuditLogEntry = {
-      id: logId,
-      adminUid,
-      action,
-      profileId: updated.id,
-      profileName: updated.name,
-      previousVersion: profile.version ?? 1,
-      newVersion: updated.version ?? 1,
-      changedParameters: ['status'],
-      timestampUtc: now,
-      publicationStatus: nextStatus,
-    };
-    await setDoc(doc(db, 'evaluation_profile_audit_logs', logId), {
-      ...auditLog,
-      createdAt: serverTimestamp(),
-    });
-    return updated;
+        const existingVerPub = verSnap.exists()
+          ? (verSnap.data() as PropEvaluationProfileVersion).publicationStatus
+          : null;
+
+        if (!snap.exists()) {
+          tx.set(profileRef, {
+            ...updated,
+            createdAt: ops.serverTimestamp(),
+            updatedAt: ops.serverTimestamp(),
+          });
+        } else {
+          tx.update(profileRef, {
+            ...updated,
+            createdAt: snap.data().createdAt ?? ops.serverTimestamp(),
+            updatedAt: ops.serverTimestamp(),
+          });
+        }
+
+        if (!verSnap.exists()) {
+          const initialPub: PropEvaluationProfileVersion['publicationStatus'] =
+            nextStatus === 'active'
+              ? 'published'
+              : nextStatus === 'archived'
+                ? 'archived'
+                : 'draft';
+          tx.set(verRef, {
+            versionId: verId,
+            profileId: updated.id,
+            version: updated.version ?? 1,
+            publicationStatus: initialPub,
+            publishedAtUtc: nextStatus === 'active' ? now : null,
+            createdAtUtc: updated.createdAtUtc ?? now,
+            publishedByAdminId: adminUid,
+            changeSummary: `Status transition -> ${nextStatus}`,
+            snapshot: updated,
+            createdAt: ops.serverTimestamp(),
+            updatedAt: ops.serverTimestamp(),
+          });
+        } else if (existingVerPub === 'draft') {
+          const nextPubStatus: PropEvaluationProfileVersion['publicationStatus'] =
+            nextStatus === 'active'
+              ? 'published'
+              : nextStatus === 'archived'
+                ? 'archived'
+                : 'draft';
+          tx.update(verRef, {
+            publicationStatus: nextPubStatus,
+            publishedAtUtc: nextStatus === 'active' ? now : verSnap.data().publishedAtUtc ?? null,
+            snapshot: updated,
+            updatedAt: ops.serverTimestamp(),
+          });
+        } else if (nextStatus === 'archived' && existingVerPub !== 'archived') {
+          // Preserve immutable snapshot/publishedByAdminId; only transition publicationStatus -> archived
+          tx.update(verRef, {
+            publicationStatus: 'archived',
+            updatedAt: ops.serverTimestamp(),
+          });
+        }
+        // Note: if existingVerPub === 'published' and nextStatus === 'inactive',
+        // keep version publicationStatus = 'published' so historical published snapshot stays immutable
+        // and ordinary user access remains gated by parent status === 'active'.
+
+        const action: PropEvaluationAuditAction =
+          nextStatus === 'active'
+            ? 'profile_activated'
+            : nextStatus === 'inactive'
+              ? 'profile_deactivated'
+              : nextStatus === 'archived'
+                ? 'profile_archived'
+                : 'profile_updated_draft';
+
+        const auditLog: PropEvaluationAuditLogEntry = {
+          id: logId,
+          adminUid,
+          action,
+          profileId: updated.id,
+          profileName: updated.name,
+          previousVersion: base.version ?? 1,
+          newVersion: updated.version ?? 1,
+          changedParameters: ['status'],
+          timestampUtc: now,
+          publicationStatus: nextStatus,
+        };
+        tx.set(auditRef, {
+          ...auditLog,
+          createdAt: ops.serverTimestamp(),
+        });
+
+        return updated;
+      })
+    );
   } catch (err) {
+    if (err instanceof ProfilePublicationConflictError) {
+      throw err;
+    }
     handleFirestoreError(err, OperationType.WRITE, `evaluation_profiles/${profile.id}`);
   }
 }
@@ -2532,16 +3105,18 @@ export async function listCloudProfileRequests(params: {
   }
 }
 
-export async function updateCloudProfileRequestStatus(params: {
-  adminUid: string;
-  requestId: string;
-  nextStatus: PropEvaluationRequestStatus;
-  statusMessageToUser?: string;
-  adminNotes?: string;
-  linkedProfileId?: string | null;
-  linkedVersionId?: string | null;
-  markCompleted?: boolean;
-}): Promise<PropEvaluationProfileRequest> {
+export async function updateCloudProfileRequestStatus(
+  params: {
+    adminUid: string;
+    requestId: string;
+    nextStatus: PropEvaluationRequestStatus;
+    statusMessageToUser?: string;
+    adminNotes?: string;
+    linkedProfileId?: string | null;
+    linkedVersionId?: string | null;
+    markCompleted?: boolean;
+  } & EvaluationCloudDeps
+): Promise<PropEvaluationProfileRequest> {
   const {
     adminUid,
     requestId,
@@ -2551,89 +3126,112 @@ export async function updateCloudProfileRequestStatus(params: {
     linkedProfileId,
     linkedVersionId,
     markCompleted,
+    firestoreDb,
+    firestoreOps,
   } = params;
-  const reqRef = doc(db, 'evaluation_profile_requests', requestId);
+
+  const targetDb = firestoreDb ?? db;
+  const ops: FirestoreArchiveOps = { ...DEFAULT_FIRESTORE_ARCHIVE_OPS, ...(firestoreOps || {}) };
+  const reqRef = ops.doc(targetDb, 'evaluation_profile_requests', requestId);
+  const noteId = `request_${requestId}`;
+  const noteRef = ops.doc(targetDb, 'evaluation_profile_admin_notes', noteId);
+  const logId = `audit_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  const auditRef = ops.doc(targetDb, 'evaluation_profile_audit_logs', logId);
+
   try {
-    const reqSnap = await getDoc(reqRef);
-    if (!reqSnap.exists()) {
-      throw new Error(`Evaluation profile request "${requestId}" not found.`);
-    }
-    const existing = reqSnap.data() as PropEvaluationProfileRequest;
-    const now = new Date().toISOString();
-    const updated: PropEvaluationProfileRequest = stripUndefinedForFirestore({
-      ...existing,
-      status: nextStatus,
-      statusMessageToUser:
-        statusMessageToUser !== undefined
-          ? statusMessageToUser.trim().slice(0, 1000)
-          : existing.statusMessageToUser ?? '',
-      linkedProfileId: linkedProfileId !== undefined ? linkedProfileId : existing.linkedProfileId ?? null,
-      linkedVersionId: linkedVersionId !== undefined ? linkedVersionId : existing.linkedVersionId ?? null,
-      completedAtUtc: markCompleted ? now : existing.completedAtUtc ?? null,
-      updatedAtUtc: now,
-    });
+    return await runWithRetry(() =>
+      ops.runTransaction(targetDb, async (tx) => {
+        const reqSnap = await tx.get(reqRef);
+        if (!reqSnap.exists()) {
+          throw new Error(`Evaluation profile request "${requestId}" not found.`);
+        }
+        const noteSnap = typeof adminNotes === 'string' ? await tx.get(noteRef) : null;
+        const linkedProfileRef = linkedProfileId
+          ? ops.doc(targetDb, 'evaluation_profiles', linkedProfileId)
+          : null;
+        const linkedProfileSnap = linkedProfileRef ? await tx.get(linkedProfileRef) : null;
+        if (linkedProfileId && (!linkedProfileSnap || !linkedProfileSnap.exists())) {
+          throw new Error(
+            `Cannot link request "${requestId}" to missing evaluation profile "${linkedProfileId}".`
+          );
+        }
 
-    await updateDoc(reqRef, {
-      ...updated,
-      createdAt: reqSnap.data().createdAt ?? serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-
-    if (typeof adminNotes === 'string') {
-      const noteId = `request_${requestId}`;
-      const noteRef = doc(db, 'evaluation_profile_admin_notes', noteId);
-      const noteSnap = await getDoc(noteRef);
-      const noteBody: PropEvaluationAdminNoteRecord = {
-        id: noteId,
-        targetType: 'request',
-        targetId: requestId,
-        adminNotes: adminNotes.slice(0, 4000),
-        updatedAtUtc: now,
-        updatedByAdminId: adminUid,
-      };
-      if (!noteSnap.exists()) {
-        await setDoc(noteRef, {
-          ...noteBody,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
+        const existing = reqSnap.data() as PropEvaluationProfileRequest;
+        const now = new Date().toISOString();
+        const updated: PropEvaluationProfileRequest = stripUndefinedForFirestore({
+          ...existing,
+          status: nextStatus,
+          statusMessageToUser:
+            statusMessageToUser !== undefined
+              ? statusMessageToUser.trim().slice(0, 1000)
+              : existing.statusMessageToUser ?? '',
+          linkedProfileId:
+            linkedProfileId !== undefined ? linkedProfileId : existing.linkedProfileId ?? null,
+          linkedVersionId:
+            linkedVersionId !== undefined ? linkedVersionId : existing.linkedVersionId ?? null,
+          completedAtUtc: markCompleted ? now : existing.completedAtUtc ?? null,
+          updatedAtUtc: now,
         });
-      } else {
-        await updateDoc(noteRef, {
-          ...noteBody,
-          createdAt: noteSnap.data().createdAt ?? serverTimestamp(),
-          updatedAt: serverTimestamp(),
+
+        tx.update(reqRef, {
+          ...updated,
+          createdAt: reqSnap.data().createdAt ?? ops.serverTimestamp(),
+          updatedAt: ops.serverTimestamp(),
         });
-      }
-    }
 
-    const action: PropEvaluationAuditAction = markCompleted
-      ? 'request_completed'
-      : nextStatus === 'approved'
-        ? 'request_approved'
-        : nextStatus === 'rejected'
-          ? 'request_rejected'
-          : nextStatus === 'more_info_required'
-            ? 'request_more_info'
-            : 'request_reviewed';
+        if (typeof adminNotes === 'string') {
+          const noteBody: PropEvaluationAdminNoteRecord = {
+            id: noteId,
+            targetType: 'request',
+            targetId: requestId,
+            adminNotes: adminNotes.slice(0, 4000),
+            updatedAtUtc: now,
+            updatedByAdminId: adminUid,
+          };
+          if (!noteSnap || !noteSnap.exists()) {
+            tx.set(noteRef, {
+              ...noteBody,
+              createdAt: ops.serverTimestamp(),
+              updatedAt: ops.serverTimestamp(),
+            });
+          } else {
+            tx.update(noteRef, {
+              ...noteBody,
+              createdAt: noteSnap.data().createdAt ?? ops.serverTimestamp(),
+              updatedAt: ops.serverTimestamp(),
+            });
+          }
+        }
 
-    const logId = `audit_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-    await setDoc(doc(db, 'evaluation_profile_audit_logs', logId), {
-      id: logId,
-      adminUid,
-      action,
-      profileId: updated.linkedProfileId || requestId,
-      profileName: updated.requestedName,
-      previousVersion: null,
-      newVersion: null,
-      changedParameters: ['request_status'],
-      timestampUtc: now,
-      publicationStatus: nextStatus,
-      requestId,
-      ...(statusMessageToUser ? { note: statusMessageToUser.slice(0, 400) } : {}),
-      createdAt: serverTimestamp(),
-    });
+        const action: PropEvaluationAuditAction = markCompleted
+          ? 'request_completed'
+          : nextStatus === 'approved'
+            ? 'request_approved'
+            : nextStatus === 'rejected'
+              ? 'request_rejected'
+              : nextStatus === 'more_info_required'
+                ? 'request_more_info'
+                : 'request_reviewed';
 
-    return sanitizeRequestForOrdinaryUser(updated);
+        tx.set(auditRef, {
+          id: logId,
+          adminUid,
+          action,
+          profileId: updated.linkedProfileId || requestId,
+          profileName: updated.requestedName,
+          previousVersion: null,
+          newVersion: null,
+          changedParameters: ['request_status'],
+          timestampUtc: now,
+          publicationStatus: nextStatus,
+          requestId,
+          ...(statusMessageToUser ? { note: statusMessageToUser.slice(0, 400) } : {}),
+          createdAt: ops.serverTimestamp(),
+        });
+
+        return sanitizeRequestForOrdinaryUser(updated);
+      })
+    );
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `evaluation_profile_requests/${requestId}`);
   }

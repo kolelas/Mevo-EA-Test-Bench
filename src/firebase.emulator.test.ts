@@ -23,19 +23,28 @@ import {
   type Firestore,
 } from 'firebase/firestore';
 import {
+  EvaluationProfileSeedError,
+  ProfilePublicationConflictError,
   deleteUserCloudDataset,
   fetchUserCloudDatasetTicksWindow,
+  listCloudEvaluationProfiles,
+  listCloudEvaluationProfileVersions,
   loadUserCloudDatasets,
   loadUserOptimisations,
+  saveCloudEvaluationProfile,
   saveUserCloudDataset,
   saveUserOptimisation,
+  seedDefaultEvaluationProfilesIfEmpty,
   type UserCloudUploadPhase,
 } from './firebase';
+import { DEFAULT_PROP_EVALUATION_PROFILES } from './engine/propFirmEvaluator';
 import { finalizeCheckpoint } from './engine/testingLoop';
 import type {
   DatasetInfo,
   OptimisationRun,
   OptimisationSearchSummary,
+  PropEvaluationProfile,
+  PropEvaluationProfileRequest,
   TickQuoteProvenance,
   TickRecord,
 } from './types/quant';
@@ -1354,6 +1363,194 @@ test('Cloud Optimisation Chunks: Legacy v2 flat rules, invalid payloads, and mix
     () => loadUserOptimisations(TRADER1_UID, { firestoreDb: t1Db }),
     /Missing archive chunk/i
   );
+});
+
+test('Evaluation Profiles: atomic publication rollback, approved request protection, concurrency guard, historical immutability, and rules enforcement', async () => {
+  const admDb = adminDb();
+  const t1Db = traderDb(TRADER1_UID, 't1@example.com');
+  await seedUserProfile(admDb, ADMIN_UID, ADMIN_EMAIL, 'admin');
+  await seedUserProfile(t1Db, TRADER1_UID, 't1@example.com', 'user');
+
+  const basePreset = DEFAULT_PROP_EVALUATION_PROFILES[0];
+  const initialProfile: PropEvaluationProfile = {
+    ...structuredClone(basePreset),
+    id: 'sim_emu_atomic',
+    name: 'Emulator Atomic Evaluation',
+    status: 'active',
+    version: 1,
+    versionId: 'sim_emu_atomic_v1',
+  };
+
+  // Orphan parent write WITHOUT version doc is rejected by firestore.rules (existsAfter/getAfter)
+  await assertFails(
+    setDoc(doc(admDb, 'evaluation_profiles', 'sim_emu_orphan'), {
+      ...initialProfile,
+      id: 'sim_emu_orphan',
+      versionId: 'sim_emu_orphan_v1',
+      createdByAdminId: ADMIN_UID,
+      updatedByAdminId: ADMIN_UID,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // Valid atomic creation succeeds
+  const created = await saveCloudEvaluationProfile({
+    adminUid: ADMIN_UID,
+    profile: initialProfile,
+    mode: 'create',
+    changeSummary: 'Initial emulator v1',
+    firestoreDb: admDb,
+  });
+  assert.equal(created.profile.version, 1);
+
+  // Seed approved request to link during v2 publication
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const bypassDb = ctx.firestore() as unknown as Firestore;
+    await setDoc(doc(bypassDb, 'evaluation_profile_requests', 'req_emu_1'), {
+      id: 'req_emu_1',
+      ownerId: TRADER1_UID,
+      requesterDisplayName: 'Trader 1',
+      requesterEmail: 't1@example.com',
+      requestedName: 'Emulator Atomic Evaluation',
+      reason: 'Need custom intraday rule simulation profile.',
+      websiteReference: 'https://example.com',
+      additionalInfo: '',
+      submittedAtUtc: '2026-12-08T10:00:00.000Z',
+      updatedAtUtc: '2026-12-08T10:00:00.000Z',
+      status: 'approved',
+      statusMessageToUser: 'Approved',
+      linkedProfileId: null,
+      linkedVersionId: null,
+      completedAtUtc: null,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  });
+
+  // Failure injection at write_version_record, write_audit_log, and link_approved_request rolls back cleanly
+  for (const phase of [
+    'before_transaction_commit',
+    'write_version_record',
+    'write_audit_log',
+    'link_approved_request',
+  ] as const) {
+    await assert.rejects(
+      () =>
+        saveCloudEvaluationProfile({
+          adminUid: ADMIN_UID,
+          profile: { ...created.profile, profitObjectivePct: 14 },
+          mode: 'replace_version',
+          previousProfile: created.profile,
+          requestId: 'req_emu_1',
+          firestoreDb: admDb,
+          beforePhase: (p) => {
+            if (p === phase) throw new Error(`EMU_FAIL_${phase}`);
+          },
+        }),
+      new RegExp(`EMU_FAIL_${phase}`)
+    );
+
+    const live = await listCloudEvaluationProfiles(false, { firestoreDb: t1Db });
+    assert.equal(live.length, 1);
+    assert.equal(live[0].version, 1);
+    assert.equal(live[0].profitObjectivePct, basePreset.profitObjectivePct);
+
+    const vers = await listCloudEvaluationProfileVersions('sim_emu_atomic', true, {
+      firestoreDb: admDb,
+    });
+    assert.equal(vers.length, 1);
+    assert.equal(vers[0].publicationStatus, 'published');
+
+    const reqSnap = await getDoc(doc(admDb, 'evaluation_profile_requests', 'req_emu_1'));
+    const reqData = reqSnap.data() as PropEvaluationProfileRequest;
+    assert.equal(reqData.linkedProfileId, null);
+    assert.equal(reqData.completedAtUtc, null);
+  }
+
+  // Successful replace_version atomically links request, supersedes v1, and creates v2
+  const v2Res = await saveCloudEvaluationProfile({
+    adminUid: ADMIN_UID,
+    profile: { ...created.profile, profitObjectivePct: 14 },
+    mode: 'replace_version',
+    previousProfile: created.profile,
+    requestId: 'req_emu_1',
+    idempotencyKey: 'emu_v2_idem',
+    firestoreDb: admDb,
+  });
+  assert.equal(v2Res.profile.version, 2);
+
+  // Stale concurrent admin trying to replace from v1 snapshot is blocked with ProfilePublicationConflictError
+  await assert.rejects(
+    () =>
+      saveCloudEvaluationProfile({
+        adminUid: ADMIN_UID,
+        profile: { ...created.profile, dailyLossLimitPct: 3 },
+        mode: 'replace_version',
+        previousProfile: created.profile,
+        firestoreDb: admDb,
+      }),
+    (err) => err instanceof ProfilePublicationConflictError
+  );
+
+  // Idempotent retry returns committed v2 without bumping to v3
+  const retryRes = await saveCloudEvaluationProfile({
+    adminUid: ADMIN_UID,
+    profile: { ...created.profile, profitObjectivePct: 14 },
+    mode: 'replace_version',
+    previousProfile: created.profile,
+    requestId: 'req_emu_1',
+    idempotencyKey: 'emu_v2_idem',
+    firestoreDb: admDb,
+  });
+  assert.equal(retryRes.profile.version, 2);
+
+  // Verify immutable v1 snapshot preserved as superseded
+  const postVers = await listCloudEvaluationProfileVersions('sim_emu_atomic', true, {
+    firestoreDb: admDb,
+  });
+  assert.equal(postVers.length, 2);
+  assert.equal(postVers.find((v) => v.version === 1)?.publicationStatus, 'superseded');
+  assert.equal(
+    postVers.find((v) => v.version === 1)?.snapshot.profitObjectivePct,
+    basePreset.profitObjectivePct
+  );
+  assert.equal(postVers.find((v) => v.version === 2)?.publicationStatus, 'published');
+});
+
+test('Evaluation Profiles: recoverable default seeding restores partial presets and missing v1 versions without overwriting existing profiles', async () => {
+  const admDb = adminDb();
+  await seedUserProfile(admDb, ADMIN_UID, ADMIN_EMAIL, 'admin');
+
+  const thirdId = DEFAULT_PROP_EVALUATION_PROFILES[2].id;
+  await assert.rejects(
+    () =>
+      seedDefaultEvaluationProfilesIfEmpty(ADMIN_UID, {
+        firestoreDb: admDb,
+        beforeProfileSeed: (pid, phase) => {
+          if (pid === thirdId && phase === 'inside_transaction_before_write') {
+            throw new Error('EMU_SEED_INTERRUPT');
+          }
+        },
+      }),
+    (err) => err instanceof EvaluationProfileSeedError && err.report.failedProfiles.length === 1
+  );
+
+  // Recover missing preset and run idempotently
+  const recovered = await seedDefaultEvaluationProfilesIfEmpty(ADMIN_UID, {
+    firestoreDb: admDb,
+  });
+  assert.equal(recovered.complete, true);
+  assert.deepEqual(recovered.createdProfileIds, [thirdId]);
+
+  const all = await listCloudEvaluationProfiles(true, { firestoreDb: admDb });
+  assert.equal(all.length, DEFAULT_PROP_EVALUATION_PROFILES.length);
+
+  const noop = await seedDefaultEvaluationProfilesIfEmpty(ADMIN_UID, {
+    firestoreDb: admDb,
+  });
+  assert.equal(noop.seeded, false);
+  assert.equal(noop.skippedExistingProfileIds.length, DEFAULT_PROP_EVALUATION_PROFILES.length);
 });
 
 

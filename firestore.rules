@@ -1159,7 +1159,14 @@ service cloud.firestore {
         && isValidEvaluationProfile(incoming(), profileId)
         && incoming().createdByAdminId == request.auth.uid
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/evaluation_profiles/$(profileId)/versions/$(incoming().versionId))
+        && getAfter(/databases/$(database)/documents/evaluation_profiles/$(profileId)/versions/$(incoming().versionId)).data.profileId == profileId
+        && getAfter(/databases/$(database)/documents/evaluation_profiles/$(profileId)/versions/$(incoming().versionId)).data.version == incoming().version
+        && (
+          incoming().status != 'active'
+          || getAfter(/databases/$(database)/documents/evaluation_profiles/$(profileId)/versions/$(incoming().versionId)).data.publicationStatus == 'published'
+        );
       allow update: if isValidId(profileId)
         && isAdmin()
         && isValidEvaluationProfile(incoming(), profileId)
@@ -1167,7 +1174,14 @@ service cloud.firestore {
         && incoming().createdByAdminId == existing().createdByAdminId
         && incoming().createdAt == existing().createdAt
         && incoming().version >= existing().version
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/evaluation_profiles/$(profileId)/versions/$(incoming().versionId))
+        && getAfter(/databases/$(database)/documents/evaluation_profiles/$(profileId)/versions/$(incoming().versionId)).data.profileId == profileId
+        && getAfter(/databases/$(database)/documents/evaluation_profiles/$(profileId)/versions/$(incoming().versionId)).data.version == incoming().version
+        && (
+          incoming().status != 'active'
+          || getAfter(/databases/$(database)/documents/evaluation_profiles/$(profileId)/versions/$(incoming().versionId)).data.publicationStatus == 'published'
+        );
       allow delete: if isValidId(profileId) && isAdmin();
 
       match /versions/{versionId} {
@@ -1190,7 +1204,8 @@ service cloud.firestore {
           && isValidEvaluationProfileVersion(incoming(), profileId, versionId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
-          && exists(/databases/$(database)/documents/evaluation_profiles/$(profileId));
+          && existsAfter(/databases/$(database)/documents/evaluation_profiles/$(profileId))
+          && getAfter(/databases/$(database)/documents/evaluation_profiles/$(profileId)).data.version >= incoming().version;
         allow update: if isValidId(profileId)
           && isValidId(versionId)
           && isAdmin()
@@ -1237,7 +1252,19 @@ service cloud.firestore {
         && incoming().requesterEmail == existing().requesterEmail
         && incoming().submittedAtUtc == existing().submittedAtUtc
         && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && (
+          !('linkedProfileId' in incoming())
+          || incoming().linkedProfileId == null
+          || (
+            existsAfter(/databases/$(database)/documents/evaluation_profiles/$(incoming().linkedProfileId))
+            && (
+              !('linkedVersionId' in incoming())
+              || incoming().linkedVersionId == null
+              || existsAfter(/databases/$(database)/documents/evaluation_profiles/$(incoming().linkedProfileId)/versions/$(incoming().linkedVersionId))
+            )
+          )
+        );
       allow delete: if isValidId(requestId) && isAdmin();
     }
 
