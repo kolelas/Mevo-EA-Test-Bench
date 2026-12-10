@@ -15,9 +15,30 @@ import {
   validateProfileRequestInput,
   validatePropEvaluationProfile,
 } from '../engine/propFirmEvaluator';
+import { canonicalJsonStringify, sha256HexSync } from '../engine/contentHash';
 import type { StorageLike } from './testingLoopCheckpointStore';
 
 const LOCAL_GOV_KEY = 'mevo_prop_eval_governance_v1';
+
+interface LocalIdempotencyRecord {
+  profileId: string;
+  mode: 'create' | 'edit_draft' | 'replace_version' | 'duplicate';
+  adminUid: string;
+  nextStatus: PropEvaluationProfileStatus;
+  requestId: string | null;
+  previousVersion: number | null;
+  newVersion: number;
+  fingerprint: string;
+  versionId: string;
+  auditLogId: string;
+}
+
+class LocalProfilePublicationConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ProfilePublicationConflictError';
+  }
+}
 
 interface LocalGovernanceDatabase {
   profiles: Record<string, PropEvaluationProfile>;
@@ -25,6 +46,7 @@ interface LocalGovernanceDatabase {
   requests: Record<string, PropEvaluationProfileRequest>;
   adminNotes: Record<string, PropEvaluationAdminNoteRecord>;
   auditLogs: PropEvaluationAuditLogEntry[];
+  idempotencyRecords?: Record<string, LocalIdempotencyRecord>;
 }
 
 export interface GovernanceActor {
@@ -113,6 +135,7 @@ function readDb(storageOverride?: StorageLike | null): LocalGovernanceDatabase {
       requests: parsed.requests || {},
       adminNotes: parsed.adminNotes || {},
       auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
+      idempotencyRecords: parsed.idempotencyRecords || {},
     };
   } catch {
     return buildInitialSeedDatabase();
@@ -179,13 +202,14 @@ export function saveLocalEvaluationProfile(params: {
   changeSummary?: string;
   adminNotes?: string;
   requestId?: string | null;
+  idempotencyKey?: string;
   storageOverride?: StorageLike | null;
 }): {
   profile: PropEvaluationProfile;
   versionRecord: PropEvaluationProfileVersion;
   auditLog: PropEvaluationAuditLogEntry;
 } {
-  const { actor, profile, mode, changeSummary, adminNotes, requestId, storageOverride } = params;
+  const { actor, profile, mode, changeSummary, adminNotes, requestId, idempotencyKey, storageOverride } = params;
   requireAdminActor(actor);
 
   const check = validatePropEvaluationProfile(profile);
@@ -197,6 +221,91 @@ export function saveLocalEvaluationProfile(params: {
   const now = new Date().toISOString();
   const existing = dbState.profiles[profile.id];
   const existingVersions = dbState.versions[profile.id] || [];
+  const nextStatus: PropEvaluationProfileStatus =
+    mode === 'edit_draft' && existing && existing.status === 'active'
+      ? profile.status || 'draft'
+      : profile.status || 'draft';
+
+  const normalizedEffective = profile.effectiveDateUtc
+    ? (() => {
+        const ms = Date.parse(profile.effectiveDateUtc);
+        return Number.isFinite(ms) ? new Date(ms).toISOString() : profile.effectiveDateUtc.trim();
+      })()
+    : null;
+  const localFingerprint = idempotencyKey
+    ? sha256HexSync(
+        canonicalJsonStringify({
+          adminUid: actor.uid,
+          mode,
+          nextStatus,
+          profileId: profile.id,
+          name: profile.name.trim(),
+          description: (profile.description || '').trim(),
+          affiliateUrl: validateOptionalHttpUrl(profile.affiliateUrl, 'Affiliate link URL').sanitized,
+          category: profile.category || 'custom_fictional',
+          initialBalance: profile.initialBalance,
+          accountCurrency: (profile.accountCurrency || 'USD').toUpperCase(),
+          startingBalance: profile.startingBalance ?? profile.initialBalance,
+          startingEquity: profile.startingEquity ?? profile.startingBalance ?? profile.initialBalance,
+          scalingFactor: profile.scalingFactor ?? 1,
+          accountMetadata: profile.accountMetadata || '',
+          maxCalendarDays: profile.maxCalendarDays ?? null,
+          maxTradingDays: profile.maxTradingDays ?? null,
+          dailyLossLimitPct: profile.dailyLossLimitPct,
+          dailyLossBasis: profile.dailyLossBasis,
+          dailyResetBoundaryMode: profile.dailyResetBoundaryMode ?? null,
+          maxOverallLossPct: profile.maxOverallLossPct,
+          overallLossBasis: profile.overallLossBasis,
+          overallBreachBasis: profile.overallBreachBasis ?? 'equity',
+          overallTrailingLockAtInitial: Boolean(profile.overallTrailingLockAtInitial),
+          profitObjectivePct: profile.profitObjectivePct,
+          stagedObjectives: profile.stagedObjectives ?? null,
+          completionConditionMode: profile.completionConditionMode ?? null,
+          minTradingDays: profile.minTradingDays,
+          minTrades: profile.minTrades,
+          maxSingleDayProfitSharePct: profile.maxSingleDayProfitSharePct ?? null,
+          consistencyMethod: profile.consistencyMethod ?? null,
+          recoveryRequiredAfterWarningPct: profile.recoveryRequiredAfterWarningPct ?? null,
+          warningThresholdPct: profile.warningThresholdPct ?? null,
+          tradingDayDefinition: profile.tradingDayDefinition ?? null,
+          rulePriority: profile.rulePriority ?? null,
+          ruleToggles: profile.ruleToggles ?? null,
+          ruleDescriptions: profile.ruleDescriptions ?? null,
+          resetTimezone: profile.resetTimezone || 'UTC',
+          resetHourLocal: profile.resetHourLocal ?? 0,
+          effectiveDateUtc: normalizedEffective,
+          changeSummary: typeof changeSummary === 'string' ? changeSummary.trim().slice(0, 400) : null,
+          adminNotes: typeof adminNotes === 'string' ? adminNotes.slice(0, 4000) : null,
+          requestId: requestId ?? null,
+        })
+      )
+    : null;
+
+  if (idempotencyKey && dbState.idempotencyRecords?.[idempotencyKey]) {
+    const rec = dbState.idempotencyRecords[idempotencyKey];
+    if (
+      rec.profileId !== profile.id ||
+      rec.mode !== mode ||
+      rec.adminUid !== actor.uid ||
+      rec.nextStatus !== nextStatus ||
+      rec.requestId !== (requestId ?? null) ||
+      rec.fingerprint !== localFingerprint
+    ) {
+      throw new LocalProfilePublicationConflictError(
+        `Idempotency key "${idempotencyKey}" was reused with mismatched profile, mode, request, or payload.`
+      );
+    }
+    const existingAudit = dbState.auditLogs.find((a) => a.id === rec.auditLogId);
+    const existingVer = (dbState.versions[profile.id] || []).find(
+      (v) => v.versionId === rec.versionId
+    );
+    if (!existing || !existingVer || !existingAudit || existing.versionId !== rec.versionId || existing.status !== rec.nextStatus) {
+      throw new LocalProfilePublicationConflictError(
+        `Idempotency key "${idempotencyKey}" cannot replay because stored local governance state has diverged.`
+      );
+    }
+    return { profile: existing, versionRecord: existingVer, auditLog: existingAudit };
+  }
 
   if ((mode === 'create' || mode === 'duplicate') && existing) {
     throw new Error(`Evaluation profile ID "${profile.id}" already exists.`);
@@ -215,11 +324,6 @@ export function saveLocalEvaluationProfile(params: {
       );
     }
   }
-
-  const nextStatus: PropEvaluationProfileStatus =
-    mode === 'edit_draft' && existing && existing.status === 'active'
-      ? profile.status || 'draft'
-      : profile.status || 'draft';
 
   let nextVersion = existing ? existing.version ?? 1 : 1;
   let prevVersion: number | null = existing ? existing.version ?? 1 : null;
@@ -353,6 +457,24 @@ export function saveLocalEvaluationProfile(params: {
       linkedVersionId: savedProfile.versionId,
       completedAtUtc: now,
       updatedAtUtc: now,
+    };
+  }
+
+  if (idempotencyKey && localFingerprint) {
+    dbState.idempotencyRecords = {
+      ...(dbState.idempotencyRecords || {}),
+      [idempotencyKey]: {
+        profileId: savedProfile.id,
+        mode,
+        adminUid: actor.uid,
+        nextStatus,
+        requestId: requestId ?? null,
+        previousVersion: prevVersion,
+        newVersion: nextVersion,
+        fingerprint: localFingerprint,
+        versionId,
+        auditLogId: auditLog.id,
+      },
     };
   }
 
@@ -611,19 +733,36 @@ export function updateLocalProfileRequestStatus(params: {
   if (nextLinkedVersionId !== null && !nextLinkedProfileId) {
     throw new Error('linkedVersionId requires linkedProfileId.');
   }
-  if (nextLinkedProfileId) {
-    if (!dbState.profiles[nextLinkedProfileId]) {
-      throw new Error(`Linked profile "${nextLinkedProfileId}" does not exist.`);
-    }
-    if (nextLinkedVersionId) {
-      const vers = dbState.versions[nextLinkedProfileId] || [];
-      if (!vers.some((v) => v.versionId === nextLinkedVersionId)) {
-        throw new Error(`Linked version "${nextLinkedVersionId}" does not exist.`);
-      }
-    }
+  const linkedProfileObj = nextLinkedProfileId ? dbState.profiles[nextLinkedProfileId] : undefined;
+  if (nextLinkedProfileId && !linkedProfileObj) {
+    throw new Error(`Linked profile "${nextLinkedProfileId}" does not exist.`);
   }
-  if (markCompleted && (nextStatus !== 'approved' || !nextLinkedProfileId || !nextLinkedVersionId)) {
-    throw new Error('Requests can only be marked completed when approved and linked to a profile version.');
+  const linkedVersionObj =
+    nextLinkedProfileId && nextLinkedVersionId
+      ? (dbState.versions[nextLinkedProfileId] || []).find((v) => v.versionId === nextLinkedVersionId)
+      : undefined;
+  if (nextLinkedProfileId && nextLinkedVersionId && !linkedVersionObj) {
+    throw new Error(`Linked version "${nextLinkedVersionId}" does not exist.`);
+  }
+  if (markCompleted || existing.completedAtUtc) {
+    if (nextStatus !== 'approved' || !nextLinkedProfileId || !nextLinkedVersionId) {
+      throw new Error('Requests can only be marked completed when approved and linked to a profile version.');
+    }
+    if (!linkedProfileObj || linkedProfileObj.status !== 'active') {
+      throw new Error(
+        `Request "${requestId}" cannot be marked completed unless linked profile "${nextLinkedProfileId}" is active.`
+      );
+    }
+    if (linkedProfileObj.versionId !== nextLinkedVersionId) {
+      throw new Error(
+        `Request "${requestId}" linkedVersionId "${nextLinkedVersionId}" must match active profile version "${linkedProfileObj.versionId ?? 'unknown'}".`
+      );
+    }
+    if (!linkedVersionObj || linkedVersionObj.publicationStatus !== 'published') {
+      throw new Error(
+        `Request "${requestId}" linked version "${nextLinkedVersionId}" must have publicationStatus "published".`
+      );
+    }
   }
 
   const now = new Date().toISOString();

@@ -38,6 +38,8 @@ import {
 } from '../engine/propFirmEvaluator';
 import {
   changeAdminProfileStatus,
+  createAdminEditorSubmissionCoordinator,
+  createAdminSubmissionSignature,
   detectPendingSupersessionProfiles,
   fetchAdminEvaluationAuditLogs,
   fetchAdminEvaluationNotesMap,
@@ -166,12 +168,18 @@ export const AdminEvaluationView: React.FC<AdminEvaluationViewProps> = ({
   const [auditLogs, setAuditLogs] = useState<PropEvaluationAuditLogEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [banner, setBanner] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
+  const [seedWarning, setSeedWarning] = useState<{
+    message: string;
+    failedProfiles: Array<{ profileId: string; error: string }>;
+  } | null>(null);
   const [overflowRecoveryStatus, setOverflowRecoveryStatus] = useState<OverflowRecoveryStatus>({
     phase: 'idle',
     summary: null,
     errorText: null,
   });
   const recoveryInFlightRef = useRef(false);
+  const editorSubmittingRef = useRef(false);
+  const submissionCoordinatorRef = useRef(createAdminEditorSubmissionCoordinator());
   const componentMountedRef = useRef(true);
 
   useEffect(() => {
@@ -279,10 +287,27 @@ export const AdminEvaluationView: React.FC<AdminEvaluationViewProps> = ({
 
   const refreshAll = useCallback(async () => {
     setLoading(true);
+    setSeedWarning(null);
     try {
       const [profs, reqs, notes, logs] = await Promise.all([
-        fetchEvaluationProfilesCatalog(ctx),
-        fetchEvaluationProfileRequests(ctx),
+        fetchEvaluationProfilesCatalog(ctx, {
+          onSeedError: (seedErr) => {
+            if (!componentMountedRef.current) return;
+            setSeedWarning({
+              message: seedErr.message,
+              failedProfiles: seedErr.report.failedProfiles,
+            });
+          },
+        }),
+        fetchEvaluationProfileRequests(ctx).catch((err) => {
+          if (componentMountedRef.current) {
+            setBanner({
+              tone: 'error',
+              text: err instanceof Error ? err.message : 'Unable to load evaluation profile requests.',
+            });
+          }
+          return [] as PropEvaluationProfileRequest[];
+        }),
         fetchAdminEvaluationNotesMap(ctx).catch(() => ({} as Record<string, PropEvaluationAdminNoteRecord>)),
         fetchAdminEvaluationAuditLogs(ctx).catch(() => [] as PropEvaluationAuditLogEntry[]),
       ]);
@@ -356,6 +381,7 @@ export const AdminEvaluationView: React.FC<AdminEvaluationViewProps> = ({
   }, [profiles, requests]);
 
   const openCreateForm = () => {
+    submissionCoordinatorRef.current.reset();
     setEditorErrors([]);
     setEditorMode('create');
     setPreviousProfileForEdit(null);
@@ -366,6 +392,7 @@ export const AdminEvaluationView: React.FC<AdminEvaluationViewProps> = ({
   };
 
   const openEditDraftForm = (p: PropEvaluationProfile) => {
+    submissionCoordinatorRef.current.reset();
     setEditorErrors([]);
     setEditorMode('edit_draft');
     setPreviousProfileForEdit(p);
@@ -380,6 +407,7 @@ export const AdminEvaluationView: React.FC<AdminEvaluationViewProps> = ({
   };
 
   const openReplaceVersionForm = (p: PropEvaluationProfile) => {
+    submissionCoordinatorRef.current.reset();
     setEditorErrors([]);
     setEditorMode('replace_version');
     setPreviousProfileForEdit(p);
@@ -395,6 +423,7 @@ export const AdminEvaluationView: React.FC<AdminEvaluationViewProps> = ({
   };
 
   const openDuplicateForm = (p: PropEvaluationProfile) => {
+    submissionCoordinatorRef.current.reset();
     setEditorErrors([]);
     setEditorMode('duplicate');
     setPreviousProfileForEdit(null);
@@ -417,14 +446,24 @@ export const AdminEvaluationView: React.FC<AdminEvaluationViewProps> = ({
 
   const handleSaveEditor = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingProfile || !editorMode) return;
+    if (!editingProfile || !editorMode || editorSubmittingRef.current) return;
     const validation = validatePropEvaluationProfile(editingProfile);
     if (!validation.valid) {
       setEditorErrors(validation.errors);
       return;
     }
+    editorSubmittingRef.current = true;
     setEditorErrors([]);
     setEditorSaving(true);
+    const signature = createAdminSubmissionSignature({
+      mode: editorMode,
+      profile: editingProfile,
+      changeSummary: editorChangeSummary,
+      adminNotes: editorAdminNotes,
+      requestId: editorRequestId,
+      previousProfile: previousProfileForEdit,
+    });
+    const idempotencyKey = submissionCoordinatorRef.current.resolveKey(signature);
     try {
       const res = await saveAdminEvaluationProfile(ctx, {
         profile: editingProfile,
@@ -433,7 +472,9 @@ export const AdminEvaluationView: React.FC<AdminEvaluationViewProps> = ({
         adminNotes: editorAdminNotes,
         requestId: editorRequestId,
         previousProfile: previousProfileForEdit,
+        idempotencyKey,
       });
+      submissionCoordinatorRef.current.reset();
       setBanner({
         tone: 'ok',
         text: `Saved "${res.profile.name}" (v${res.profile.version} · ${res.profile.status}).`,
@@ -447,7 +488,10 @@ export const AdminEvaluationView: React.FC<AdminEvaluationViewProps> = ({
         err instanceof Error ? err.message : 'Unable to save evaluation profile.',
       ]);
     } finally {
-      setEditorSaving(false);
+      editorSubmittingRef.current = false;
+      if (componentMountedRef.current) {
+        setEditorSaving(false);
+      }
     }
   };
 
@@ -524,6 +568,7 @@ export const AdminEvaluationView: React.FC<AdminEvaluationViewProps> = ({
         }`.slice(0, 1800);
         prefilled.status = 'draft'; // Strictly NEVER auto-activates on approval
         prefilled.sourceRequestId = req.id;
+        submissionCoordinatorRef.current.reset();
         setEditorErrors([]);
         setEditorMode('create');
         setPreviousProfileForEdit(null);
@@ -664,6 +709,43 @@ export const AdminEvaluationView: React.FC<AdminEvaluationViewProps> = ({
           </div>
         )}
 
+        {/* Resilient Default Catalog Seeding Warning Banner */}
+        {seedWarning && (
+          <div
+            role="status"
+            data-testid="admin-seed-warning-banner"
+            className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950 space-y-1.5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="font-semibold flex items-center gap-1.5">
+                <ShieldAlert className="w-4 h-4 shrink-0 text-amber-700" />
+                <span>
+                  Partial Default Preset Seeding Warning — existing profiles and admin tabs remain available
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSeedWarning(null)}
+                className="text-[11px] font-semibold underline cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+            <p className="text-[11px] text-amber-900">
+              {seedWarning.message} Missing historical v1 version snapshots must be recovered manually or via Version Replacement rather than synthesizing historical snapshots.
+            </p>
+            {seedWarning.failedProfiles.length > 0 && (
+              <ul className="list-disc pl-5 text-[11px] text-amber-900 space-y-0.5">
+                {seedWarning.failedProfiles.map((fp) => (
+                  <li key={fp.profileId}>
+                    <span className="font-mono font-semibold">{fp.profileId}</span>: {fp.error}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+
         {/* Automatic Overflow Version Supersession Recovery Panel */}
         {(overflowRecoveryStatus.phase !== 'idle' ||
           detectPendingSupersessionProfiles(profiles).length > 0) && (
@@ -774,6 +856,7 @@ export const AdminEvaluationView: React.FC<AdminEvaluationViewProps> = ({
               <button
                 type="button"
                 onClick={() => {
+                  submissionCoordinatorRef.current.reset();
                   setEditorMode(null);
                   setEditingProfile(null);
                   setEditorErrors([]);

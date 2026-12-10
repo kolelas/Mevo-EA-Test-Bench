@@ -2633,6 +2633,441 @@ test('Batch 12.6.5 Emulator: automatic recoverable overflow supersession resumes
   ]);
 });
 
+test('Batch 12.6.6 HIGH-01 & LOW-02 Emulator: concurrent transactional recovery & inactive-parent published-prior-version supersession rules', async () => {
+  const admDb = adminDb();
+  const basePreset = DEFAULT_PROP_EVALUATION_PROFILES[0];
+
+  // HIGH-01: Seed active profile at v6 with 5 stale published versions pending supersession
+  const pendingIds = Array.from({ length: 5 }, (_, idx) => `sim_emu_h01_v${idx + 1}`);
+  const activeV6: PropEvaluationProfile = {
+    ...structuredClone(basePreset),
+    id: 'sim_emu_h01',
+    name: 'Emulator Concurrent Overflow H01',
+    status: 'active',
+    version: 6,
+    versionId: 'sim_emu_h01_v6',
+    profitObjectivePct: 12,
+    createdAtUtc: '2026-12-01T00:00:00.000Z',
+    updatedAtUtc: '2026-12-06T00:00:00.000Z',
+    publishedAtUtc: '2026-12-06T00:00:00.000Z',
+    effectiveDateUtc: '2026-12-06T00:00:00.000Z',
+    createdByAdminId: ADMIN_UID,
+    updatedByAdminId: ADMIN_UID,
+    usageCount: 0,
+    sourceTag: 'admin',
+  };
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const bypass = ctx.firestore() as unknown as Firestore;
+    await setDoc(doc(bypass, 'evaluation_profiles', 'sim_emu_h01'), {
+      ...activeV6,
+      pendingSupersessionVersionIds: pendingIds,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    for (let v = 1; v <= 6; v++) {
+      await setDoc(doc(bypass, 'evaluation_profiles', 'sim_emu_h01', 'versions', `sim_emu_h01_v${v}`), {
+        versionId: `sim_emu_h01_v${v}`,
+        profileId: 'sim_emu_h01',
+        version: v,
+        publicationStatus: 'published',
+        publishedAtUtc: '2026-12-06T00:00:00.000Z',
+        createdAtUtc: '2026-12-01T00:00:00.000Z',
+        publishedByAdminId: ADMIN_UID,
+        snapshot: { ...activeV6, version: v, versionId: `sim_emu_h01_v${v}` },
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  });
+
+  // Two concurrent workers run transactional slice supersession cleanly without PERMISSION_DENIED
+  const [w1, w2] = await Promise.all([
+    recoverPendingEvaluationProfileSupersessions({
+      adminUid: ADMIN_UID,
+      profileId: 'sim_emu_h01',
+      batchSize: 2,
+      firestoreDb: admDb,
+    }).catch((err) => {
+      throw new Error(`STEP_HIGH01_W1: ${err instanceof Error ? err.message : String(err)}`);
+    }),
+    recoverPendingEvaluationProfileSupersessions({
+      adminUid: ADMIN_UID,
+      profileId: 'sim_emu_h01',
+      batchSize: 2,
+      firestoreDb: admDb,
+    }).catch((err) => {
+      throw new Error(`STEP_HIGH01_W2: ${err instanceof Error ? err.message : String(err)}`);
+    }),
+  ]);
+  assert.equal(w1.remainingPendingIds.length, 0);
+  assert.equal(w2.remainingPendingIds.length, 0);
+  const h01Snap = await getDoc(doc(admDb, 'evaluation_profiles', 'sim_emu_h01'));
+  assert.deepEqual(h01Snap.data()?.pendingSupersessionVersionIds, []);
+  const h01Vers = await listCloudEvaluationProfileVersions('sim_emu_h01', true, { firestoreDb: admDb });
+  assert.equal(h01Vers.filter((v) => v.publicationStatus === 'published').length, 1);
+  assert.equal(h01Vers.find((v) => v.version === 6)?.publicationStatus, 'published');
+
+  // LOW-02: Inactive parent profile whose prior version is STILL 'published' must supersede prior version atomically
+  const createdActive = await saveCloudEvaluationProfile({
+    adminUid: ADMIN_UID,
+    profile: { ...structuredClone(basePreset), id: 'sim_emu_low02', versionId: 'sim_emu_low02_v1', status: 'active' },
+    mode: 'create',
+    firestoreDb: admDb,
+  });
+  const deactivated = await transitionCloudProfileStatus({
+    adminUid: ADMIN_UID,
+    profile: createdActive.profile,
+    nextStatus: 'inactive',
+    firestoreDb: admDb,
+  });
+  // Verify v1 is still 'published' while parent is 'inactive'
+  const v1Before = await getDoc(doc(admDb, 'evaluation_profiles', 'sim_emu_low02', 'versions', 'sim_emu_low02_v1'));
+  assert.equal(v1Before.data()?.publicationStatus, 'published');
+
+  // Direct rule-level attempt to bump parent to v2 without superseding published v1 fails assertFails
+  await assertFails(
+    updateDoc(doc(admDb, 'evaluation_profiles', 'sim_emu_low02'), {
+      version: 2,
+      versionId: 'sim_emu_low02_v2',
+      status: 'active',
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // Clean replace_version supersedes v1 -> superseded and publishes v2
+  const replacedFromInactive = await saveCloudEvaluationProfile({
+    adminUid: ADMIN_UID,
+    profile: { ...deactivated, status: 'active', profitObjectivePct: 15 },
+    mode: 'replace_version',
+    previousProfile: deactivated,
+    firestoreDb: admDb,
+  });
+  assert.equal(replacedFromInactive.profile.version, 2);
+  const v1After = await getDoc(doc(admDb, 'evaluation_profiles', 'sim_emu_low02', 'versions', 'sim_emu_low02_v1'));
+  assert.equal(v1After.data()?.publicationStatus, 'superseded');
+});
+
+test('Batch 12.6.6 MED-01, MED-02, MED-HIGH-01, LOW-03 & LOW-04 Emulator: completion invariants, resilient seeding, injective idempotency, multi-batch report rollback & strict admin email claim', async () => {
+  const admDb = adminDb();
+  const t1Db = traderDb(TRADER1_UID, 't1@example.com');
+  const basePreset = DEFAULT_PROP_EVALUATION_PROFILES[0];
+
+  // MED-01: Create draft profile + submitted request, enforce completion rules
+  const draftRes = await saveCloudEvaluationProfile({
+    adminUid: ADMIN_UID,
+    profile: { ...structuredClone(basePreset), id: 'sim_emu_med01', versionId: 'sim_emu_med01_v1', status: 'draft' },
+    mode: 'create',
+    firestoreDb: admDb,
+  });
+  const reqCreated = await submitCloudProfileRequest({
+    uid: TRADER1_UID,
+    displayName: 'T1',
+    email: 't1@example.com',
+    requestedName: 'MED-01 Request',
+    reason: 'Testing completion linkage rules',
+    firestoreDb: t1Db,
+  });
+
+  // Rules reject linkedVersionId without linkedProfileId, and reject completedAtUtc on draft profile
+  await assertFails(
+    updateDoc(doc(admDb, 'evaluation_profile_requests', reqCreated.id), {
+      status: 'approved',
+      linkedProfileId: null,
+      linkedVersionId: 'sim_emu_med01_v1',
+      updatedAtUtc: new Date().toISOString(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    updateDoc(doc(admDb, 'evaluation_profile_requests', reqCreated.id), {
+      status: 'approved',
+      linkedProfileId: 'sim_emu_med01',
+      linkedVersionId: 'sim_emu_med01_v1',
+      completedAtUtc: new Date().toISOString(),
+      updatedAtUtc: new Date().toISOString(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // Non-completed link to draft succeeds; completion rejected by service until activated
+  const linkedToDraft = await updateCloudProfileRequestStatus({
+    adminUid: ADMIN_UID,
+    requestId: reqCreated.id,
+    nextStatus: 'approved',
+    linkedProfileId: 'sim_emu_med01',
+    linkedVersionId: 'sim_emu_med01_v1',
+    firestoreDb: admDb,
+  });
+  assert.equal(linkedToDraft.completedAtUtc, null);
+
+  await assert.rejects(
+    () =>
+      updateCloudProfileRequestStatus({
+        adminUid: ADMIN_UID,
+        requestId: reqCreated.id,
+        nextStatus: 'approved',
+        markCompleted: true,
+        firestoreDb: admDb,
+      }),
+    /is active|published/i
+  );
+
+  await transitionCloudProfileStatus({
+    adminUid: ADMIN_UID,
+    profile: draftRes.profile,
+    nextStatus: 'active',
+    firestoreDb: admDb,
+  });
+  const completedReq = await updateCloudProfileRequestStatus({
+    adminUid: ADMIN_UID,
+    requestId: reqCreated.id,
+    nextStatus: 'approved',
+    markCompleted: true,
+    firestoreDb: admDb,
+  });
+  assert.ok(completedReq.completedAtUtc);
+
+  // MED-HIGH-01: Long >122-char and audit_-prefixed idempotency keys do not collide; replace_version retry without previousProfile succeeds
+  const longBase = 'z'.repeat(123);
+  const inj1 = await saveCloudEvaluationProfile({
+    adminUid: ADMIN_UID,
+    profile: { ...structuredClone(basePreset), id: 'sim_emu_mh_1', versionId: 'sim_emu_mh_1_v1', status: 'active' },
+    mode: 'create',
+    changeSummary: 'Initial summary',
+    adminNotes: 'Initial note',
+    idempotencyKey: `${longBase}1`,
+    firestoreDb: admDb,
+  });
+  const inj2 = await saveCloudEvaluationProfile({
+    adminUid: ADMIN_UID,
+    profile: { ...structuredClone(basePreset), id: 'sim_emu_mh_2', versionId: 'sim_emu_mh_2_v1', status: 'draft' },
+    mode: 'create',
+    idempotencyKey: `${longBase}2`,
+    firestoreDb: admDb,
+  });
+  assert.notEqual(inj1.auditLog.id, inj2.auditLog.id);
+
+  const repV2 = await saveCloudEvaluationProfile({
+    adminUid: ADMIN_UID,
+    profile: { ...inj1.profile, profitObjectivePct: 16 },
+    mode: 'replace_version',
+    previousProfile: inj1.profile,
+    changeSummary: 'V2 summary',
+    adminNotes: 'V2 note',
+    idempotencyKey: 'audit_prefixed_key',
+    firestoreDb: admDb,
+  });
+  assert.equal(repV2.profile.version, 2);
+  // Retry without previousProfile succeeds, while altered adminNotes collides
+  const repV2Retry = await saveCloudEvaluationProfile({
+    adminUid: ADMIN_UID,
+    profile: { ...inj1.profile, profitObjectivePct: 16 },
+    mode: 'replace_version',
+    changeSummary: 'V2 summary',
+    adminNotes: 'V2 note',
+    idempotencyKey: 'audit_prefixed_key',
+    firestoreDb: admDb,
+  });
+  assert.equal(repV2Retry.profile.version, 2);
+  await assert.rejects(
+    () =>
+      saveCloudEvaluationProfile({
+        adminUid: ADMIN_UID,
+        profile: { ...inj1.profile, profitObjectivePct: 16 },
+        mode: 'replace_version',
+        changeSummary: 'V2 summary',
+        adminNotes: 'TAMPERED note',
+        idempotencyKey: 'audit_prefixed_key',
+        firestoreDb: admDb,
+      }),
+    (err) => err instanceof ProfilePublicationConflictError
+  );
+
+  // LOW-03: Multi-batch report chunk rollback in real Firestore emulator & mismatched chunkCount rule denial
+  await assertFails(
+    setDoc(doc(t1Db, 'users', TRADER1_UID, 'evaluation_reports', 'rep_bad_chunk_count'), {
+      ownerId: TRADER1_UID,
+      id: 'rep_bad_chunk_count',
+      strategyId: 'strat_bad',
+      evaluatedAtUtc: '2026-12-09T00:00:00.000Z',
+      chunkCount: 2,
+      activeChunkIds: ['only_one'],
+      reportPayload: { id: 'rep_bad_chunk_count', strategyId: 'strat_bad', results: [] },
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  const mkPts = (count: number) =>
+    Array.from({ length: count }, (_, idx) => ({
+      timestamp: `2026-12-01T00:${String(idx % 60).padStart(2, '0')}:00.000Z`,
+      equity: 100_000 + idx,
+      balance: 100_000 + idx,
+      drawdownPct: 0,
+      dailyLossPct: 0,
+      dailyLimitPct: 5,
+    }));
+  const multiReport = {
+    id: 'rep_emu_low03',
+    strategyId: 'strat_emu_low03',
+    sourceConfigFingerprint: 'cfg',
+    datasetFingerprint: 'ds',
+    evaluatedAtUtc: '2026-12-09T00:00:00.000Z',
+    sourceBacktestResultId: null,
+    results: Array.from({ length: 6 }, (_, i) => ({
+      profileId: `p_${i}`,
+      profileName: `Profile ${i}`,
+      profileVersion: 1,
+      profileVersionId: `p_${i}_v1`,
+      verdict: 'passed',
+      verdictReason: 'All rules satisfied',
+      summaryMetrics: {
+        initialBalance: 100_000,
+        finalBalance: 105_000,
+        finalEquity: 105_000,
+        totalReturnPct: 5,
+        maxDailyLossPct: 1,
+        maxOverallLossPct: 1,
+        tradingDays: 5,
+        totalTrades: 8,
+        minTradingDaysRequired: 4,
+        minTradesRequired: 1,
+      },
+      events: [],
+      dailyLedger: [],
+      timeline: mkPts(2200),
+    })),
+  } as unknown as PropEvaluationBatchReport;
+  await assert.rejects(
+    () =>
+      saveCloudUserEvaluationReport(TRADER1_UID, multiReport, {
+        firestoreDb: t1Db,
+        beforeChunkBatchCommit: (batchIdx) => {
+          if (batchIdx === 1) throw new Error('EMU_CHUNK_BATCH_2_FAIL');
+        },
+      }),
+    /EMU_CHUNK_BATCH_2_FAIL/
+  );
+  assert.equal(
+    (await getDoc(doc(t1Db, 'users', TRADER1_UID, 'evaluation_reports', 'rep_emu_low03'))).exists(),
+    false
+  );
+  // Retry succeeds cleanly and loads back
+  await saveCloudUserEvaluationReport(TRADER1_UID, multiReport, { firestoreDb: t1Db });
+  const reloadedReports = await loadCloudUserEvaluationReports(TRADER1_UID, 'strat_emu_low03', {
+    firestoreDb: t1Db,
+  });
+  assert.equal(reloadedReports.length, 1);
+  assert.equal(reloadedReports[0].results[0].timeline.length, 2200);
+
+  // LOW-04: Mixed-case & missing-email auth claims denied without /admins/{uid}; granted ONLY via /admins/{uid}
+  const mixedEmailDb = testEnv
+    .authenticatedContext('mixed_uid', { email: 'Blacquebeat@gmail.com', email_verified: true })
+    .firestore() as unknown as Firestore;
+  const noEmailDb = testEnv
+    .authenticatedContext('noemail_uid', { email_verified: true })
+    .firestore() as unknown as Firestore;
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const bypass = ctx.firestore() as unknown as Firestore;
+    await setDoc(doc(bypass, 'users', 'mixed_uid'), {
+      uid: 'mixed_uid',
+      email: 'Blacquebeat@gmail.com',
+      displayName: 'Mixed',
+      role: 'admin',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  });
+  await assertFails(
+    setDoc(doc(mixedEmailDb, 'evaluation_catalog_meta', 'test_mixed_meta'), {
+      initialized: true,
+      updatedAtUtc: new Date().toISOString(),
+      updatedByAdminId: 'mixed_uid',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    setDoc(doc(noEmailDb, 'evaluation_catalog_meta', 'test_mixed_meta'), {
+      initialized: true,
+      updatedAtUtc: new Date().toISOString(),
+      updatedByAdminId: 'noemail_uid',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const bypass = ctx.firestore() as unknown as Firestore;
+    await setDoc(doc(bypass, 'admins', 'mixed_uid'), {
+      uid: 'mixed_uid',
+      email: 'Blacquebeat@gmail.com',
+      grantedAt: serverTimestamp(),
+    });
+  });
+  await assertSucceeds(
+    setDoc(doc(mixedEmailDb, 'evaluation_catalog_meta', 'test_mixed_meta'), {
+      initialized: true,
+      updatedAtUtc: new Date().toISOString(),
+      updatedByAdminId: 'mixed_uid',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // MED-02: Partial preset missing v1 triggers onSeedError without synthesizing v1 and keeps remaining profiles readable
+  const partialPresetId = DEFAULT_PROP_EVALUATION_PROFILES[0].id;
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const bypass = ctx.firestore() as unknown as Firestore;
+    const v2Preset = {
+      ...structuredClone(DEFAULT_PROP_EVALUATION_PROFILES[0]),
+      version: 2,
+      versionId: `${partialPresetId}_v2`,
+      status: 'active',
+    };
+    await setDoc(doc(bypass, 'evaluation_profiles', partialPresetId), {
+      ...v2Preset,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await setDoc(
+      doc(bypass, 'evaluation_profiles', partialPresetId, 'versions', `${partialPresetId}_v2`),
+      {
+        versionId: `${partialPresetId}_v2`,
+        profileId: partialPresetId,
+        version: 2,
+        publicationStatus: 'published',
+        publishedAtUtc: '2026-12-01T00:00:00.000Z',
+        createdAtUtc: '2026-12-01T00:00:00.000Z',
+        publishedByAdminId: ADMIN_UID,
+        snapshot: v2Preset,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }
+    );
+  });
+
+  let emuSeedErr: unknown = null;
+  const adminCatalogAfterPartial = await fetchEvaluationProfilesCatalog(
+    {
+      actor: { uid: ADMIN_UID, email: ADMIN_EMAIL, displayName: 'Admin', isAdmin: true },
+      useCloud: true,
+    },
+    {
+      firestoreDb: admDb,
+      onSeedError: (err) => {
+        emuSeedErr = err;
+      },
+    }
+  );
+  assert.ok(emuSeedErr instanceof EvaluationProfileSeedError);
+  assert.ok(adminCatalogAfterPartial.length >= DEFAULT_PROP_EVALUATION_PROFILES.length);
+  const synthV1 = await getDoc(
+    doc(admDb, 'evaluation_profiles', partialPresetId, 'versions', `${partialPresetId}_v1`)
+  );
+  assert.equal(synthV1.exists(), false);
+});
+
+
 
 
 

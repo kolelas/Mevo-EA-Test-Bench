@@ -35,7 +35,10 @@ service cloud.firestore {
     }
 
     function isBootstrappedAdmin() {
-      return isVerifiedUser() && request.auth.token.email == 'blacquebeat@gmail.com';
+      return isVerifiedUser()
+        && ('email' in request.auth.token)
+        && request.auth.token.email is string
+        && request.auth.token.email == 'blacquebeat@gmail.com';
     }
 
     function isAdminDocMember() {
@@ -744,6 +747,11 @@ service cloud.firestore {
         && data.evaluatedAtUtc is string && data.evaluatedAtUtc.size() >= 10
         && (!('chunkCount' in data) || (data.chunkCount is number && data.chunkCount >= 0 && data.chunkCount <= 5000))
         && (!('activeChunkIds' in data) || (data.activeChunkIds is list && data.activeChunkIds.size() <= 5000 && (data.activeChunkIds.size() == 0 || isValidId(data.activeChunkIds[0]))))
+        && (
+          (!('chunkCount' in data) && !('activeChunkIds' in data))
+          || (('chunkCount' in data) && ('activeChunkIds' in data) && data.chunkCount == data.activeChunkIds.size())
+          || (('chunkCount' in data) && data.chunkCount == 0 && !('activeChunkIds' in data))
+        )
         && data.reportPayload is map
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -1292,12 +1300,16 @@ service cloud.firestore {
           || getAfter(/databases/$(database)/documents/evaluation_profiles/$(profileId)/versions/$(incoming().versionId)).data.publicationStatus == 'published'
         )
         && (
-          // Case 1: New version replacement (v -> v+1), superseding prior active version atomically
+          // Case 1: New version replacement (v -> v+1), superseding prior published version atomically
           (
             incoming().version == existing().version + 1
             && incoming().versionId != existing().versionId
             && (
-              existing().status != 'active'
+              (
+                existing().status != 'active'
+                && exists(/databases/$(database)/documents/evaluation_profiles/$(profileId)/versions/$(existing().versionId))
+                && get(/databases/$(database)/documents/evaluation_profiles/$(profileId)/versions/$(existing().versionId)).data.publicationStatus != 'published'
+              )
               || getAfter(/databases/$(database)/documents/evaluation_profiles/$(profileId)/versions/$(existing().versionId)).data.publicationStatus in ['superseded', 'archived']
             )
           )
@@ -1378,6 +1390,8 @@ service cloud.firestore {
         && isVerifiedUser()
         && isValidEvaluationProfileRequest(incoming(), requestId)
         && incoming().ownerId == request.auth.uid
+        && ('email' in request.auth.token)
+        && request.auth.token.email is string
         && incoming().requesterEmail == request.auth.token.email
         && incoming().status == 'submitted'
         && (!('statusMessageToUser' in incoming()) || incoming().statusMessageToUser == '')
@@ -1397,6 +1411,15 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && isValidRequestStatusTransition(existing().status, incoming().status, existing().get('completedAtUtc', null))
         && (
+          !('linkedVersionId' in incoming())
+          || incoming().linkedVersionId == null
+          || (
+            ('linkedProfileId' in incoming())
+            && incoming().linkedProfileId is string
+            && incoming().linkedProfileId.size() >= 1
+          )
+        )
+        && (
           (
             (!('linkedProfileId' in incoming()) || incoming().linkedProfileId == null)
             && (!('linkedVersionId' in incoming()) || incoming().linkedVersionId == null)
@@ -1410,6 +1433,11 @@ service cloud.firestore {
             incoming().status == 'approved'
             && ('linkedProfileId' in incoming()) && incoming().linkedProfileId is string && incoming().linkedProfileId.size() >= 1
             && ('linkedVersionId' in incoming()) && incoming().linkedVersionId is string && incoming().linkedVersionId.size() >= 1
+            && existsAfter(/databases/$(database)/documents/evaluation_profiles/$(incoming().linkedProfileId))
+            && existsAfter(/databases/$(database)/documents/evaluation_profiles/$(incoming().linkedProfileId)/versions/$(incoming().linkedVersionId))
+            && getAfter(/databases/$(database)/documents/evaluation_profiles/$(incoming().linkedProfileId)).data.status == 'active'
+            && getAfter(/databases/$(database)/documents/evaluation_profiles/$(incoming().linkedProfileId)).data.versionId == incoming().linkedVersionId
+            && getAfter(/databases/$(database)/documents/evaluation_profiles/$(incoming().linkedProfileId)/versions/$(incoming().linkedVersionId)).data.publicationStatus == 'published'
           )
         )
         && (

@@ -94,3 +94,26 @@ Added strict regex (`^[a-zA-Z0-9._-]{1,80}$`) and `config` schema validation on 
 
 #### Conclusion
 **Fix Verified** — Malformed IDs, invalid backtest objects, and non-string upload payloads are cleanly rejected with HTTP `400` without crashing or corrupting state.
+
+---
+
+## Batch 12.6.6 — Firestore Governance Security, Idempotency & Data-Integrity Remediation
+
+### Summary of Hardened Controls
+| Finding | File(s) | Status | How It Was Fixed |
+|---|---|---|---|
+| HIGH-01 Concurrent Overflow Recovery | `src/firebase.ts` | Fixed | Replaced write-batch cleanup in `recoverPendingEvaluationProfileSupersessions` with transactional `supersedePublishedVersionSliceTx`, reading parent & version documents before mutating `'published'` priors and skipping the live `versionId`. |
+| HIGH-02 Submission-Scoped Idempotency Key | `src/utils/propGovernanceClient.ts`, `src/utils/propGovernanceStore.ts`, `src/components/AdminEvaluationView.tsx` | Fixed | Added `createAdminEditorSubmissionCoordinator` + `createAdminSubmissionSignature`, synchronous `editorSubmittingRef` double-submit lock in `AdminEvaluationView.tsx`, and `LocalIdempotencyRecord` conflict detection in `saveLocalEvaluationProfile`. |
+| MED-HIGH-01 Canonical Fingerprint & Injective Audit IDs | `src/firebase.ts` | Fixed | Included `adminUid`, `mode`, `nextStatus`, `changeSummary`, `adminNotes`, normalized `effectiveDateUtc`, `requestId`, `expectedPreviousVersion`, `targetVersion`, and full normalized profile in `operationFingerprint`; added `resolveAuditLogIdForIdempotencyKey` SHA-256 fallback for `audit_`/`h_`-prefixed and `>122`-char keys; verified replay parent/version/core parity. |
+| MED-01 Request Completion Linkage | `firestore.rules`, `src/firebase.ts`, `src/utils/propGovernanceStore.ts` | Fixed | Rejected `linkedVersionId` without `linkedProfileId`; required `linkedProfile.status == 'active'`, `linkedProfile.versionId == linkedVersionId`, and `linkedVersion.publicationStatus == 'published'` when `completedAtUtc != null` / `markCompleted: true`. |
+| MED-02 Resilient Admin Catalog Seeding | `src/utils/propGovernanceClient.ts`, `src/components/AdminEvaluationView.tsx` | Fixed | Preserved strict `EvaluationProfileSeedError` in `seedDefaultEvaluationProfilesIfEmpty`, while `fetchEvaluationProfilesCatalog` invokes `onSeedError` and returns existing profiles so `AdminEvaluationView` renders a non-blocking warning banner instead of bricking governance tabs. |
+| LOW-01 Real Overflow Pending Return | `src/firebase.ts` | Fixed | `saveCloudEvaluationProfile` returns `recoveryRes.remainingPendingIds` instead of hardcoded `[]`. |
+| LOW-02 Inactive Prior-Published Supersession Rule | `firestore.rules` | Fixed | Tightened Case 1 `evaluation_profiles` `allow update` so `status != 'active'` parents whose prior `existing().versionId` still has `publicationStatus == 'published'` must atomically supersede it (`getAfter` `'superseded'`/`'archived'`). |
+| LOW-03 Multi-Batch Report Chunk Rollback | `firestore.rules`, `src/firebase.ts` | Fixed | Enforced `chunkCount == activeChunkIds.size()` consistency in rules; tracked committed staged chunk IDs in `saveCloudUserEvaluationReport` to clean up staged chunks/manifest on failure without touching active chunks and without masking original/cleanup errors. |
+| LOW-04 Exact Admin Claim & Legacy Chunk Validation | `firestore.rules`, `src/firebase.ts` | Fixed | Guarded `'email' in request.auth.token` and aligned client `isAdminUser` (`===`) strictly with rules; hardened legacy chunk fallback in `loadCloudUserEvaluationReports` (`chSnap.docs.length === expectedChunkCount`, known `profileId`, contiguous `0..n-1` `chunkIndex`). |
+
+### PoC Verification (Batch 12.6.6)
+1. **Concurrent Overflow Recovery & Inactive-Parent Prior-Published Rule (`src/firebase.emulator.test.ts`, `src/engine/evaluationGovernanceIntegrity.test.ts`)**: Two simultaneous `recoverPendingEvaluationProfileSupersessions` workers against a 6-version profile safely converge to `pendingSupersessionVersionIds: []` with only `v6` published and zero `PERMISSION_DENIED` errors; bumping an `inactive` profile whose `v1` remained `published` without superseding `v1` fails `assertFails`, while `replace_version` succeeds cleanly.
+2. **Completion Linkage & Admin Claim Hardening (`firestore.rules`, `src/firebase.emulator.test.ts`)**: Linking `linkedVersionId` without `linkedProfileId` or setting `completedAtUtc` on a `draft`/`inactive` profile fails `assertFails` and `updateCloudProfileRequestStatus`; tokens with mixed-case `Blacquebeat@gmail.com` or missing `email` claim fail `assertFails` even with forged `/users/{uid}.role == 'admin'`, succeeding only with `/admins/{uid}`.
+3. **Report Multi-Batch Rollback & Coordinator Deduplication (`src/firebase.emulator.test.ts`, `src/engine/evaluationGovernanceIntegrity.test.ts`)**: Failure injected on chunk batch #2 rolls back batch #1 chunks and manifest cleanly (and preserves both batch & cleanup failure messages if rollback fails); concurrent `saveAdminEvaluationProfile` calls sharing `createAdminEditorSubmissionCoordinator` produce a single profile and audit record while conflicting payloads throw `ProfilePublicationConflictError`.
+

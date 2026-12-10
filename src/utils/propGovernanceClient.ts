@@ -8,8 +8,10 @@ import type {
   PropEvaluationProfileVersion,
   PropEvaluationRequestStatus,
 } from '../types/quant';
+import { canonicalJsonStringify, sha256HexSync } from '../engine/contentHash';
 import { DEFAULT_PROP_EVALUATION_PROFILES } from '../engine/propFirmEvaluator';
 import {
+  EvaluationProfileSeedError,
   isCloudEvaluationCatalogInitialized,
   listCloudEvaluationAdminNotes,
   listCloudEvaluationAuditLogs,
@@ -48,11 +50,21 @@ export interface GovernanceRuntimeContext {
 
 export async function fetchEvaluationProfilesCatalog(
   ctx: GovernanceRuntimeContext,
-  options?: EvaluationCloudDeps
+  options?: EvaluationCloudDeps & {
+    onSeedError?: (error: EvaluationProfileSeedError) => void;
+  }
 ): Promise<PropEvaluationProfile[]> {
   if (ctx.useCloud) {
     if (ctx.actor.isAdmin) {
-      await seedDefaultEvaluationProfilesIfEmpty(ctx.actor.uid, options);
+      try {
+        await seedDefaultEvaluationProfilesIfEmpty(ctx.actor.uid, options);
+      } catch (err) {
+        if (err instanceof EvaluationProfileSeedError) {
+          options?.onSeedError?.(err);
+        } else {
+          throw err;
+        }
+      }
       return listCloudEvaluationProfiles(true, options);
     }
     const cloud = await listCloudEvaluationProfiles(false, options);
@@ -65,6 +77,73 @@ export async function fetchEvaluationProfilesCatalog(
     return DEFAULT_PROP_EVALUATION_PROFILES.map((p) => ({ ...p, status: 'active' }));
   }
   return listLocalEvaluationProfiles(ctx.actor);
+}
+
+export function createAdminSubmissionSignature(params: {
+  mode: 'create' | 'edit_draft' | 'replace_version' | 'duplicate';
+  profile: PropEvaluationProfile;
+  changeSummary?: string;
+  adminNotes?: string;
+  requestId?: string | null;
+  previousProfile?: PropEvaluationProfile | null;
+}): string {
+  const { mode, profile, changeSummary, adminNotes, requestId, previousProfile } = params;
+  return sha256HexSync(
+    canonicalJsonStringify({
+      mode,
+      profile: {
+        ...profile,
+        createdAtUtc: undefined,
+        updatedAtUtc: undefined,
+        publishedAtUtc: undefined,
+        usageCount: undefined,
+      },
+      changeSummary: typeof changeSummary === 'string' ? changeSummary.trim().slice(0, 400) : '',
+      adminNotes: typeof adminNotes === 'string' ? adminNotes.slice(0, 4000) : '',
+      requestId: requestId ?? null,
+      previousProfile: previousProfile
+        ? {
+            id: previousProfile.id,
+            version: previousProfile.version ?? 1,
+            updatedAtUtc: previousProfile.updatedAtUtc ?? null,
+            status: previousProfile.status ?? null,
+          }
+        : null,
+    })
+  );
+}
+
+export function createAdminSubmissionIdempotencyKey(): string {
+  const rand = Math.random().toString(36).slice(2, 10);
+  return `adm_sub_${Date.now().toString(36)}_${rand}`;
+}
+
+export interface AdminEditorSubmissionCoordinator {
+  resolveKey: (signature: string) => string;
+  getCurrent: () => { signature: string; key: string } | null;
+  reset: () => void;
+}
+
+export function createAdminEditorSubmissionCoordinator(
+  keyFactory: () => string = createAdminSubmissionIdempotencyKey
+): AdminEditorSubmissionCoordinator {
+  let current: { signature: string; key: string } | null = null;
+  return {
+    resolveKey(signature: string): string {
+      if (current && current.signature === signature) {
+        return current.key;
+      }
+      const nextKey = keyFactory();
+      current = { signature, key: nextKey };
+      return nextKey;
+    },
+    getCurrent() {
+      return current ? { ...current } : null;
+    },
+    reset() {
+      current = null;
+    },
+  };
 }
 
 export function detectPendingSupersessionProfiles(
@@ -133,6 +212,7 @@ export async function saveAdminEvaluationProfile(
     adminNotes?: string;
     requestId?: string | null;
     previousProfile?: PropEvaluationProfile | null;
+    idempotencyKey?: string;
   },
   options?: EvaluationCloudDeps
 ): Promise<{
