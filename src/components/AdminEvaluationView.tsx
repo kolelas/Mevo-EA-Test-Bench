@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   CheckCircle2,
@@ -30,6 +30,7 @@ import type {
   PropEvaluationProfileVersion,
   PropEvaluationRequestStatus,
 } from '../types/quant';
+import type { BatchOverflowRecoverySummary } from '../firebase';
 import {
   COMMON_PROP_TIMEZONES,
   sanitizeSafeExternalHttpUrl,
@@ -37,11 +38,13 @@ import {
 } from '../engine/propFirmEvaluator';
 import {
   changeAdminProfileStatus,
+  detectPendingSupersessionProfiles,
   fetchAdminEvaluationAuditLogs,
   fetchAdminEvaluationNotesMap,
   fetchEvaluationProfileRequests,
   fetchEvaluationProfilesCatalog,
   fetchEvaluationProfileVersions,
+  recoverAdminPendingSupersessions,
   saveAdminEvaluationProfile,
   updateAdminProfileRequest,
   type GovernanceRuntimeContext,
@@ -56,6 +59,12 @@ interface AdminEvaluationViewProps {
 
 type AdminEvalTab = 'directory' | 'requests' | 'audit';
 type EditorMode = 'create' | 'edit_draft' | 'replace_version' | 'duplicate';
+
+type OverflowRecoveryStatus =
+  | { phase: 'idle'; summary: null; errorText: null }
+  | { phase: 'running'; detectedIds: string[]; summary: null; errorText: null }
+  | { phase: 'ok'; summary: BatchOverflowRecoverySummary; errorText: null }
+  | { phase: 'error'; summary: BatchOverflowRecoverySummary | null; errorText: string };
 
 const PROFILE_STATUS_BADGE: Record<PropEvaluationProfileStatus, string> = {
   active: 'bg-emerald-100 border-emerald-300 text-emerald-800',
@@ -157,6 +166,20 @@ export const AdminEvaluationView: React.FC<AdminEvaluationViewProps> = ({
   const [auditLogs, setAuditLogs] = useState<PropEvaluationAuditLogEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [banner, setBanner] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
+  const [overflowRecoveryStatus, setOverflowRecoveryStatus] = useState<OverflowRecoveryStatus>({
+    phase: 'idle',
+    summary: null,
+    errorText: null,
+  });
+  const recoveryInFlightRef = useRef(false);
+  const componentMountedRef = useRef(true);
+
+  useEffect(() => {
+    componentMountedRef.current = true;
+    return () => {
+      componentMountedRef.current = false;
+    };
+  }, []);
 
   // Directory Filters
   const [profileSearch, setProfileSearch] = useState('');
@@ -185,6 +208,75 @@ export const AdminEvaluationView: React.FC<AdminEvaluationViewProps> = ({
   const [versionsList, setVersionsList] = useState<PropEvaluationProfileVersion[]>([]);
   const [versionsLoading, setVersionsLoading] = useState(false);
 
+  const runPendingSupersessionRecovery = useCallback(
+    async (targetProfiles: PropEvaluationProfile[], opts?: { refreshCatalogAfter?: boolean }) => {
+      const pending = detectPendingSupersessionProfiles(targetProfiles);
+      if (pending.length === 0) {
+        if (componentMountedRef.current) {
+          setOverflowRecoveryStatus((prev) =>
+            prev.phase === 'error' ? { phase: 'idle', summary: null, errorText: null } : prev
+          );
+        }
+        return;
+      }
+      if (!ctx.useCloud || recoveryInFlightRef.current) {
+        return;
+      }
+
+      recoveryInFlightRef.current = true;
+      if (componentMountedRef.current) {
+        setOverflowRecoveryStatus({
+          phase: 'running',
+          detectedIds: pending.map((p) => p.id),
+          summary: null,
+          errorText: null,
+        });
+      }
+
+      try {
+        const summary = await recoverAdminPendingSupersessions(ctx, targetProfiles);
+        if (!componentMountedRef.current) return;
+
+        if (
+          opts?.refreshCatalogAfter &&
+          (summary.recoveredProfileIds.length > 0 || summary.totalVersionsSuperseded > 0)
+        ) {
+          const refreshedProfiles = await fetchEvaluationProfilesCatalog(ctx).catch(() => null);
+          if (refreshedProfiles && componentMountedRef.current) {
+            setProfiles(refreshedProfiles);
+          }
+        }
+
+        if (summary.failedProfiles.length > 0) {
+          setOverflowRecoveryStatus({
+            phase: 'error',
+            summary,
+            errorText: `${summary.failedProfiles.length} profile(s) still require pending supersession recovery.`,
+          });
+        } else {
+          setOverflowRecoveryStatus({
+            phase: 'ok',
+            summary,
+            errorText: null,
+          });
+        }
+      } catch (err) {
+        if (!componentMountedRef.current) return;
+        setOverflowRecoveryStatus({
+          phase: 'error',
+          summary: null,
+          errorText:
+            err instanceof Error
+              ? err.message
+              : 'Automatic recovery of pending version supersessions failed.',
+        });
+      } finally {
+        recoveryInFlightRef.current = false;
+      }
+    },
+    [ctx]
+  );
+
   const refreshAll = useCallback(async () => {
     setLoading(true);
     try {
@@ -194,19 +286,24 @@ export const AdminEvaluationView: React.FC<AdminEvaluationViewProps> = ({
         fetchAdminEvaluationNotesMap(ctx).catch(() => ({} as Record<string, PropEvaluationAdminNoteRecord>)),
         fetchAdminEvaluationAuditLogs(ctx).catch(() => [] as PropEvaluationAuditLogEntry[]),
       ]);
+      if (!componentMountedRef.current) return;
       setProfiles(profs);
       setRequests(reqs);
       setAdminNotesMap(notes);
       setAuditLogs(logs);
+      await runPendingSupersessionRecovery(profs, { refreshCatalogAfter: true });
     } catch (err) {
+      if (!componentMountedRef.current) return;
       setBanner({
         tone: 'error',
         text: err instanceof Error ? err.message : 'Unable to load evaluation governance workspace.',
       });
     } finally {
-      setLoading(false);
+      if (componentMountedRef.current) {
+        setLoading(false);
+      }
     }
-  }, [ctx]);
+  }, [ctx, runPendingSupersessionRecovery]);
 
   useEffect(() => {
     void refreshAll();
@@ -564,6 +661,89 @@ export const AdminEvaluationView: React.FC<AdminEvaluationViewProps> = ({
             >
               Dismiss
             </button>
+          </div>
+        )}
+
+        {/* Automatic Overflow Version Supersession Recovery Panel */}
+        {(overflowRecoveryStatus.phase !== 'idle' ||
+          detectPendingSupersessionProfiles(profiles).length > 0) && (
+          <div
+            role="status"
+            data-testid="admin-overflow-recovery-panel"
+            className={`rounded-xl border px-4 py-3 text-xs space-y-2 ${
+              overflowRecoveryStatus.phase === 'error' ||
+              detectPendingSupersessionProfiles(profiles).length > 0
+                ? 'bg-rose-50 border-rose-300 text-rose-950'
+                : overflowRecoveryStatus.phase === 'running'
+                  ? 'bg-purple-50 border-purple-300 text-purple-950'
+                  : 'bg-emerald-50 border-emerald-300 text-emerald-950'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="font-semibold flex items-center gap-1.5">
+                <ShieldAlert className="w-4 h-4 shrink-0" />
+                {overflowRecoveryStatus.phase === 'running' ? (
+                  <span>
+                    Resuming bounded overflow version supersession recovery for{' '}
+                    {overflowRecoveryStatus.detectedIds.length} profile(s)...
+                  </span>
+                ) : overflowRecoveryStatus.phase === 'ok' &&
+                  detectPendingSupersessionProfiles(profiles).length === 0 ? (
+                  <span>
+                    Version supersession recovery complete: superseded{' '}
+                    {overflowRecoveryStatus.summary.totalVersionsSuperseded} version(s) across{' '}
+                    {overflowRecoveryStatus.summary.recoveredProfileIds.length} profile(s).
+                  </span>
+                ) : (
+                  <span>
+                    {overflowRecoveryStatus.errorText ||
+                      `${detectPendingSupersessionProfiles(profiles).length} profile(s) have pending version supersession cleanup.`}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2">
+                {(overflowRecoveryStatus.phase === 'error' ||
+                  detectPendingSupersessionProfiles(profiles).length > 0) && (
+                  <button
+                    type="button"
+                    data-testid="admin-retry-overflow-recovery-btn"
+                    disabled={overflowRecoveryStatus.phase === 'running'}
+                    onClick={() =>
+                      void runPendingSupersessionRecovery(profiles, { refreshCatalogAfter: true })
+                    }
+                    className="btn-neon-purple px-3 py-1 rounded-full text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    Retry Recovery
+                  </button>
+                )}
+                {overflowRecoveryStatus.phase === 'ok' &&
+                  detectPendingSupersessionProfiles(profiles).length === 0 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setOverflowRecoveryStatus({ phase: 'idle', summary: null, errorText: null })
+                      }
+                      className="text-[11px] font-semibold underline cursor-pointer"
+                    >
+                      Dismiss
+                    </button>
+                  )}
+              </div>
+            </div>
+
+            {overflowRecoveryStatus.phase === 'error' &&
+              overflowRecoveryStatus.summary?.failedProfiles &&
+              overflowRecoveryStatus.summary.failedProfiles.length > 0 && (
+                <ul className="list-disc pl-5 text-[11px] space-y-0.5">
+                  {overflowRecoveryStatus.summary.failedProfiles.map((fp) => (
+                    <li key={fp.profileId}>
+                      <span className="font-semibold">{fp.profileName}</span> ({fp.profileId}) —{' '}
+                      {fp.remainingPendingIds.length} pending version(s): {fp.error}
+                    </li>
+                  ))}
+                </ul>
+              )}
           </div>
         )}
 
@@ -1404,6 +1584,16 @@ export const AdminEvaluationView: React.FC<AdminEvaluationViewProps> = ({
                               >
                                 <Link2 className="w-2.5 h-2.5" />
                                 <span>Affiliate CTA</span>
+                              </span>
+                            )}
+                            {(p.pendingSupersessionVersionIds?.length ?? 0) > 0 && (
+                              <span
+                                data-testid={`admin-pending-supersession-badge-${p.id}`}
+                                title={`${p.pendingSupersessionVersionIds!.length} historical version(s) pending supersession recovery`}
+                                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[9px] font-semibold bg-amber-100 border border-amber-300 text-amber-900"
+                              >
+                                <ShieldAlert className="w-2.5 h-2.5" />
+                                <span>{p.pendingSupersessionVersionIds!.length} Pending Supersession</span>
                               </span>
                             )}
                           </div>

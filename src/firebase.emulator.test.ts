@@ -34,6 +34,7 @@ import {
   loadCloudUserEvaluationReports,
   loadUserCloudDatasets,
   loadUserOptimisations,
+  recoverPendingEvaluationProfileSupersessions,
   resolveAdminAccess,
   saveCloudEvaluationProfile,
   saveCloudUserEvaluationReport,
@@ -46,7 +47,11 @@ import {
   type UserCloudUploadPhase,
 } from './firebase';
 import type { User } from 'firebase/auth';
-import { fetchEvaluationProfilesCatalog } from './utils/propGovernanceClient';
+import {
+  detectPendingSupersessionProfiles,
+  fetchEvaluationProfilesCatalog,
+  recoverAdminPendingSupersessions,
+} from './utils/propGovernanceClient';
 import { DEFAULT_PROP_EVALUATION_PROFILES } from './engine/propFirmEvaluator';
 import { finalizeCheckpoint } from './engine/testingLoop';
 import type {
@@ -2194,6 +2199,438 @@ test('Batch 12.6.4 Emulator Service: live catalog_meta empty vs uninitialized, d
       updatedAt: serverTimestamp(),
     })
   );
+});
+
+test('Batch 12.6.5 Emulator: fail-closed legacy idempotency rejects unverifiable audit records and key collisions without mutating history', async () => {
+  const admDb = adminDb();
+  const basePreset = DEFAULT_PROP_EVALUATION_PROFILES[0];
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const bypass = ctx.firestore() as unknown as Firestore;
+    await setDoc(doc(bypass, 'evaluation_profile_requests', 'req_emu_1265'), {
+      id: 'req_emu_1265',
+      ownerId: TRADER1_UID,
+      requesterDisplayName: 'T1',
+      requesterEmail: 't1@example.com',
+      requestedName: 'Idempotency Verification Preset',
+      reason: 'Verify fail-closed idempotency in emulator.',
+      websiteReference: '',
+      additionalInfo: '',
+      submittedAtUtc: '2026-12-09T04:00:00.000Z',
+      updatedAtUtc: '2026-12-09T04:00:00.000Z',
+      status: 'approved',
+      statusMessageToUser: 'Approved',
+      linkedProfileId: null,
+      linkedVersionId: null,
+      completedAtUtc: null,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await setDoc(doc(bypass, 'evaluation_profile_requests', 'req_emu_1265_other'), {
+      id: 'req_emu_1265_other',
+      ownerId: TRADER1_UID,
+      requesterDisplayName: 'T1',
+      requesterEmail: 't1@example.com',
+      requestedName: 'Other Request',
+      reason: 'Verify requestId mismatch check.',
+      websiteReference: '',
+      additionalInfo: '',
+      submittedAtUtc: '2026-12-09T04:00:00.000Z',
+      updatedAtUtc: '2026-12-09T04:00:00.000Z',
+      status: 'approved',
+      statusMessageToUser: 'Approved',
+      linkedProfileId: null,
+      linkedVersionId: null,
+      completedAtUtc: null,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  });
+
+  const v1Prof: PropEvaluationProfile = {
+    ...structuredClone(basePreset),
+    id: 'sim_emu_1265_idem',
+    name: 'Idempotency Hardened Profile',
+    status: 'active',
+    version: 1,
+    versionId: 'sim_emu_1265_idem_v1',
+    profitObjectivePct: 8,
+  };
+
+  const savedV1 = await saveCloudEvaluationProfile({
+    adminUid: ADMIN_UID,
+    profile: v1Prof,
+    mode: 'create',
+    requestId: 'req_emu_1265',
+    idempotencyKey: 'emu_1265_v1',
+    firestoreDb: admDb,
+  });
+  assert.ok(savedV1.auditLog.operationFingerprint);
+
+  // 1. Exact retry succeeds
+  const retryV1 = await saveCloudEvaluationProfile({
+    adminUid: ADMIN_UID,
+    profile: v1Prof,
+    mode: 'create',
+    requestId: 'req_emu_1265',
+    idempotencyKey: 'emu_1265_v1',
+    firestoreDb: admDb,
+  });
+  assert.equal(retryV1.profile.versionId, savedV1.profile.versionId);
+
+  // 2. Collision checks: payload, mode, profileId, requestId, adminUid
+  await assert.rejects(
+    () =>
+      saveCloudEvaluationProfile({
+        adminUid: ADMIN_UID,
+        profile: { ...v1Prof, profitObjectivePct: 15 },
+        mode: 'create',
+        requestId: 'req_emu_1265',
+        idempotencyKey: 'emu_1265_v1',
+        firestoreDb: admDb,
+      }),
+    (err) => err instanceof ProfilePublicationConflictError
+  );
+  await assert.rejects(
+    () =>
+      saveCloudEvaluationProfile({
+        adminUid: ADMIN_UID,
+        profile: savedV1.profile,
+        mode: 'replace_version',
+        previousProfile: savedV1.profile,
+        requestId: 'req_emu_1265',
+        idempotencyKey: 'emu_1265_v1',
+        firestoreDb: admDb,
+      }),
+    (err) => err instanceof ProfilePublicationConflictError
+  );
+  await assert.rejects(
+    () =>
+      saveCloudEvaluationProfile({
+        adminUid: ADMIN_UID,
+        profile: { ...v1Prof, id: 'sim_emu_1265_other', versionId: 'sim_emu_1265_other_v1' },
+        mode: 'create',
+        requestId: 'req_emu_1265',
+        idempotencyKey: 'emu_1265_v1',
+        firestoreDb: admDb,
+      }),
+    (err) => err instanceof ProfilePublicationConflictError
+  );
+  await assert.rejects(
+    () =>
+      saveCloudEvaluationProfile({
+        adminUid: ADMIN_UID,
+        profile: v1Prof,
+        mode: 'create',
+        idempotencyKey: 'emu_1265_v1',
+        firestoreDb: admDb,
+      }),
+    (err) => err instanceof ProfilePublicationConflictError
+  );
+  await assert.rejects(
+    () =>
+      saveCloudEvaluationProfile({
+        adminUid: ADMIN_UID,
+        profile: v1Prof,
+        mode: 'create',
+        requestId: 'req_emu_1265_other',
+        idempotencyKey: 'emu_1265_v1',
+        firestoreDb: admDb,
+      }),
+    (err) => err instanceof ProfilePublicationConflictError
+  );
+
+  // 3. Version collision on v2->v3 reusing v1->v2 key
+  const savedV2 = await saveCloudEvaluationProfile({
+    adminUid: ADMIN_UID,
+    profile: { ...savedV1.profile, profitObjectivePct: 12 },
+    mode: 'replace_version',
+    previousProfile: savedV1.profile,
+    idempotencyKey: 'emu_1265_v2',
+    firestoreDb: admDb,
+  });
+  await assert.rejects(
+    () =>
+      saveCloudEvaluationProfile({
+        adminUid: ADMIN_UID,
+        profile: { ...savedV2.profile, profitObjectivePct: 12 },
+        mode: 'replace_version',
+        previousProfile: savedV2.profile,
+        idempotencyKey: 'emu_1265_v2',
+        firestoreDb: admDb,
+      }),
+    (err) => err instanceof ProfilePublicationConflictError
+  );
+
+  // 4. Legacy audit record WITHOUT operationFingerprint fails closed & stays unmodified
+  const legacyProf: PropEvaluationProfile = {
+    ...structuredClone(basePreset),
+    id: 'sim_emu_legacy_1265',
+    name: 'Legacy No Fingerprint Profile',
+    status: 'active',
+    version: 1,
+    versionId: 'sim_emu_legacy_1265_v1',
+  };
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const bypass = ctx.firestore() as unknown as Firestore;
+    await setDoc(doc(bypass, 'evaluation_profiles', 'sim_emu_legacy_1265'), {
+      ...legacyProf,
+      createdAtUtc: '2026-12-01T00:00:00.000Z',
+      updatedAtUtc: '2026-12-01T00:00:00.000Z',
+      publishedAtUtc: '2026-12-01T00:00:00.000Z',
+      effectiveDateUtc: '2026-12-01T00:00:00.000Z',
+      createdByAdminId: ADMIN_UID,
+      updatedByAdminId: ADMIN_UID,
+      usageCount: 0,
+      sourceTag: 'admin',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await setDoc(
+      doc(bypass, 'evaluation_profiles', 'sim_emu_legacy_1265', 'versions', 'sim_emu_legacy_1265_v1'),
+      {
+        versionId: 'sim_emu_legacy_1265_v1',
+        profileId: 'sim_emu_legacy_1265',
+        version: 1,
+        publicationStatus: 'published',
+        publishedAtUtc: '2026-12-01T00:00:00.000Z',
+        createdAtUtc: '2026-12-01T00:00:00.000Z',
+        publishedByAdminId: ADMIN_UID,
+        snapshot: legacyProf,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }
+    );
+    await setDoc(doc(bypass, 'evaluation_profile_audit_logs', 'audit_emu_legacy_no_fp'), {
+      id: 'audit_emu_legacy_no_fp',
+      adminUid: ADMIN_UID,
+      action: 'profile_created',
+      profileId: 'sim_emu_legacy_1265',
+      profileName: legacyProf.name,
+      previousVersion: null,
+      newVersion: 1,
+      changedParameters: ['created'],
+      timestampUtc: '2026-12-01T00:00:00.000Z',
+      publicationStatus: 'active',
+      createdAt: serverTimestamp(),
+    });
+  });
+
+  await assert.rejects(
+    () =>
+      saveCloudEvaluationProfile({
+        adminUid: ADMIN_UID,
+        profile: legacyProf,
+        mode: 'create',
+        idempotencyKey: 'emu_legacy_no_fp',
+        firestoreDb: admDb,
+      }),
+    (err) => err instanceof ProfilePublicationConflictError
+  );
+
+  const legacyAuditAfter = await getDoc(
+    doc(admDb, 'evaluation_profile_audit_logs', 'audit_emu_legacy_no_fp')
+  );
+  assert.equal(legacyAuditAfter.exists(), true);
+  assert.equal(legacyAuditAfter.data()?.operationFingerprint, undefined);
+});
+
+test('Batch 12.6.5 Emulator: automatic recoverable overflow supersession resumes interrupted batches, protects concurrency, and blocks non-admins', async () => {
+  const admDb = adminDb();
+  const t1Db = traderDb(TRADER1_UID, 't1@example.com');
+  const basePreset = DEFAULT_PROP_EVALUATION_PROFILES[0];
+
+  const adminCtx = {
+    actor: { uid: ADMIN_UID, email: ADMIN_EMAIL, displayName: 'Admin', isAdmin: true },
+    useCloud: true,
+  };
+  const traderCtx = {
+    actor: { uid: TRADER1_UID, email: 't1@example.com', displayName: 'T1', isAdmin: false },
+    useCloud: true,
+  };
+
+  // Seed active profile at v6 with 5 prior stale published versions pending supersession
+  const pendingIds = Array.from({ length: 5 }, (_, idx) => `sim_emu_ovf_1265_v${idx + 1}`);
+  const activeV6: PropEvaluationProfile = {
+    ...structuredClone(basePreset),
+    id: 'sim_emu_ovf_1265',
+    name: 'Emulator Overflow Recovery Profile',
+    status: 'active',
+    version: 6,
+    versionId: 'sim_emu_ovf_1265_v6',
+    profitObjectivePct: 11,
+    createdAtUtc: '2026-12-01T00:00:00.000Z',
+    updatedAtUtc: '2026-12-06T00:00:00.000Z',
+    publishedAtUtc: '2026-12-06T00:00:00.000Z',
+    effectiveDateUtc: '2026-12-06T00:00:00.000Z',
+    createdByAdminId: ADMIN_UID,
+    updatedByAdminId: ADMIN_UID,
+    usageCount: 0,
+    sourceTag: 'admin',
+  };
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const bypass = ctx.firestore() as unknown as Firestore;
+    await setDoc(doc(bypass, 'evaluation_profiles', 'sim_emu_ovf_1265'), {
+      ...activeV6,
+      pendingSupersessionVersionIds: pendingIds,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    for (let v = 1; v <= 6; v++) {
+      await setDoc(
+        doc(bypass, 'evaluation_profiles', 'sim_emu_ovf_1265', 'versions', `sim_emu_ovf_1265_v${v}`),
+        {
+          versionId: `sim_emu_ovf_1265_v${v}`,
+          profileId: 'sim_emu_ovf_1265',
+          version: v,
+          publicationStatus: 'published',
+          publishedAtUtc: '2026-12-06T00:00:00.000Z',
+          createdAtUtc: '2026-12-01T00:00:00.000Z',
+          publishedByAdminId: ADMIN_UID,
+          snapshot: {
+            ...activeV6,
+            version: v,
+            versionId: `sim_emu_ovf_1265_v${v}`,
+            profitObjectivePct: v === 1 ? 8 : 11,
+          },
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }
+      );
+    }
+  });
+
+  // 1. Ordinary users cannot invoke recovery via client helper or direct Firestore rules
+  await assert.rejects(
+    () => recoverAdminPendingSupersessions(traderCtx, [], { firestoreDb: t1Db }),
+    /PERMISSION_DENIED/i
+  );
+  await assertFails(
+    recoverPendingEvaluationProfileSupersessions({
+      adminUid: TRADER1_UID,
+      profileId: 'sim_emu_ovf_1265',
+      firestoreDb: t1Db,
+    })
+  );
+
+  // 2. Partial failure on batch #2 preserves remaining pending IDs while batch #1 stays committed
+  let emuBatchCounter = 0;
+  const partialRes = await recoverAdminPendingSupersessions(adminCtx, undefined, {
+    batchSize: 2,
+    beforeBatch: () => {
+      emuBatchCounter += 1;
+      if (emuBatchCounter === 2) {
+        throw new Error('EMU_OVF_MIDWAY_FAIL');
+      }
+    },
+    firestoreDb: admDb,
+  });
+  assert.deepEqual(partialRes.recoveredProfileIds, []);
+  assert.equal(partialRes.failedProfiles.length, 1);
+  assert.equal(
+    (
+      await getDoc(doc(admDb, 'evaluation_profiles', 'sim_emu_ovf_1265', 'versions', 'sim_emu_ovf_1265_v1'))
+    ).data()?.publicationStatus,
+    'superseded'
+  );
+  assert.equal(
+    (
+      await getDoc(doc(admDb, 'evaluation_profiles', 'sim_emu_ovf_1265', 'versions', 'sim_emu_ovf_1265_v3'))
+    ).data()?.publicationStatus,
+    'published'
+  );
+  assert.equal(
+    ((await getDoc(doc(admDb, 'evaluation_profiles', 'sim_emu_ovf_1265'))).data()?.pendingSupersessionVersionIds as string[])
+      .length,
+    5
+  );
+
+  // 3. Admin dashboard initialization detects pending profile and finishes recovery idempotently
+  const adminLoaded = await fetchEvaluationProfilesCatalog(adminCtx, { firestoreDb: admDb });
+  assert.equal(
+    detectPendingSupersessionProfiles(adminLoaded).some((p) => p.id === 'sim_emu_ovf_1265'),
+    true
+  );
+  const completedRes = await recoverAdminPendingSupersessions(adminCtx, adminLoaded, {
+    batchSize: 2,
+    firestoreDb: admDb,
+  });
+  assert.deepEqual(completedRes.recoveredProfileIds, ['sim_emu_ovf_1265']);
+  assert.equal(completedRes.failedProfiles.length, 0);
+  assert.equal(completedRes.totalVersionsSuperseded, 3); // v3, v4, v5
+
+  const parentFinalSnap = await getDoc(doc(admDb, 'evaluation_profiles', 'sim_emu_ovf_1265'));
+  assert.deepEqual(parentFinalSnap.data()?.pendingSupersessionVersionIds, []);
+  assert.equal(parentFinalSnap.data()?.profitObjectivePct, 11);
+
+  const versAfter = await listCloudEvaluationProfileVersions('sim_emu_ovf_1265', true, {
+    firestoreDb: admDb,
+  });
+  assert.equal(versAfter.filter((v) => v.publicationStatus === 'published').length, 1);
+  assert.equal(versAfter.find((v) => v.version === 1)?.snapshot.profitObjectivePct, 8);
+
+  // Repeated recovery is idempotent no-op
+  const noopRes = await recoverAdminPendingSupersessions(adminCtx, undefined, { firestoreDb: admDb });
+  assert.deepEqual(noopRes.detectedProfileIds, []);
+  assert.equal(noopRes.totalVersionsSuperseded, 0);
+
+  // 4. Concurrent publish adding new pending ID during cleanup stays preserved in emulator rules
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const bypass = ctx.firestore() as unknown as Firestore;
+    await setDoc(doc(bypass, 'evaluation_profiles', 'sim_emu_conc_1265'), {
+      ...activeV6,
+      id: 'sim_emu_conc_1265',
+      version: 3,
+      versionId: 'sim_emu_conc_1265_v3',
+      pendingSupersessionVersionIds: ['sim_emu_conc_1265_v1', 'sim_emu_conc_1265_v2'],
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    for (let v = 1; v <= 3; v++) {
+      await setDoc(
+        doc(bypass, 'evaluation_profiles', 'sim_emu_conc_1265', 'versions', `sim_emu_conc_1265_v${v}`),
+        {
+          versionId: `sim_emu_conc_1265_v${v}`,
+          profileId: 'sim_emu_conc_1265',
+          version: v,
+          publicationStatus: 'published',
+          publishedAtUtc: '2026-12-06T00:00:00.000Z',
+          createdAtUtc: '2026-12-01T00:00:00.000Z',
+          publishedByAdminId: ADMIN_UID,
+          snapshot: { ...activeV6, id: 'sim_emu_conc_1265', version: v, versionId: `sim_emu_conc_1265_v${v}` },
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }
+      );
+    }
+  });
+
+  const concRes = await recoverPendingEvaluationProfileSupersessions({
+    adminUid: ADMIN_UID,
+    profileId: 'sim_emu_conc_1265',
+    beforeCleanupTx: async () => {
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        const bypass = ctx.firestore() as unknown as Firestore;
+        await updateDoc(doc(bypass, 'evaluation_profiles', 'sim_emu_conc_1265'), {
+          pendingSupersessionVersionIds: [
+            'sim_emu_conc_1265_v1',
+            'sim_emu_conc_1265_v2',
+            'sim_emu_conc_1265_v99_concurrent',
+          ],
+          updatedAtUtc: new Date().toISOString(),
+          updatedByAdminId: ADMIN_UID,
+          updatedAt: serverTimestamp(),
+        });
+      });
+    },
+    firestoreDb: admDb,
+  });
+  assert.equal(concRes.clearedPending, false);
+  assert.deepEqual(concRes.remainingPendingIds, ['sim_emu_conc_1265_v99_concurrent']);
+  const concParentSnap = await getDoc(doc(admDb, 'evaluation_profiles', 'sim_emu_conc_1265'));
+  assert.deepEqual(concParentSnap.data()?.pendingSupersessionVersionIds, [
+    'sim_emu_conc_1265_v99_concurrent',
+  ]);
 });
 
 

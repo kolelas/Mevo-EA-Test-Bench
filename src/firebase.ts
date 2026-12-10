@@ -2121,13 +2121,15 @@ function computeProfilePublishFingerprint(params: {
   mode: 'create' | 'edit_draft' | 'replace_version' | 'duplicate';
   nextStatus: PropEvaluationProfileStatus;
   requestId?: string | null;
+  expectedPreviousVersion: number | null;
+  targetVersion: number;
 }): string {
-  const { profile, mode, nextStatus, requestId } = params;
+  const { profile, mode, nextStatus, requestId, expectedPreviousVersion, targetVersion } = params;
   const normalized = stripProfileForPublicFirestore({
     ...profile,
     status: nextStatus,
-    version: 1,
-    versionId: profile.id,
+    version: targetVersion,
+    versionId: `${profile.id}_v${targetVersion}`,
     createdAtUtc: '1970-01-01T00:00:00.000Z',
     updatedAtUtc: '1970-01-01T00:00:00.000Z',
     publishedAtUtc: null,
@@ -2141,7 +2143,10 @@ function computeProfilePublishFingerprint(params: {
   return sha256HexSync(
     canonicalJsonStringify({
       mode,
+      expectedPreviousVersion,
+      targetVersion,
       requestId: requestId ?? null,
+      resolvedRequestId: requestId ?? profile.sourceRequestId ?? null,
       profile: normalized,
     })
   );
@@ -2224,7 +2229,7 @@ export interface EvaluationCloudDeps {
 }
 
 const MAX_TX_PRIOR_SUPERSESSIONS = 475;
-const OVERFLOW_SUPERSESSION_BATCH_SIZE = 400;
+const OVERFLOW_SUPERSESSION_BATCH_SIZE = 200;
 
 export async function isCloudEvaluationCatalogInitialized(
   options?: EvaluationCloudDeps
@@ -2509,20 +2514,64 @@ export async function listCloudEvaluationProfileVersions(
   }
 }
 
+export interface OverflowSupersessionProfileResult {
+  profileId: string;
+  profileName?: string;
+  supersededVersionIds: string[];
+  remainingPendingIds: string[];
+  clearedPending: boolean;
+  batchesCommitted: number;
+}
+
+export interface BatchOverflowRecoverySummary {
+  detectedProfileIds: string[];
+  recoveredProfileIds: string[];
+  failedProfiles: Array<{
+    profileId: string;
+    profileName: string;
+    remainingPendingIds: string[];
+    error: string;
+  }>;
+  totalVersionsSuperseded: number;
+  results: OverflowSupersessionProfileResult[];
+}
+
 export async function recoverPendingEvaluationProfileSupersessions(
   params: {
     adminUid: string;
     profileId: string;
+    batchSize?: number;
     beforeBatch?: (versionIds: string[]) => void | Promise<void>;
+    beforeCleanupTx?: (info: {
+      profileId: string;
+      verifiedSupersededIds: string[];
+      remainingCandidateIds: string[];
+    }) => void | Promise<void>;
   } & EvaluationCloudDeps
-): Promise<{ supersededVersionIds: string[]; clearedPending: boolean }> {
-  const { adminUid, profileId, beforeBatch, firestoreDb, firestoreOps } = params;
+): Promise<OverflowSupersessionProfileResult> {
+  const {
+    adminUid,
+    profileId,
+    batchSize,
+    beforeBatch,
+    beforeCleanupTx,
+    firestoreDb,
+    firestoreOps,
+  } = params;
   if (!FIRESTORE_DOC_ID_RE.test(adminUid)) {
     throw new Error(`Invalid administrator UID "${adminUid}".`);
   }
   if (!FIRESTORE_DOC_ID_RE.test(profileId)) {
     throw new Error(`Invalid evaluation profile ID "${profileId}".`);
   }
+  const effectiveBatchSize = Math.max(
+    1,
+    Math.min(
+      OVERFLOW_SUPERSESSION_BATCH_SIZE,
+      Math.floor(typeof batchSize === 'number' && Number.isFinite(batchSize) ? batchSize : OVERFLOW_SUPERSESSION_BATCH_SIZE)
+    )
+  );
+
   const targetDb = firestoreDb ?? db;
   const ops: FirestoreArchiveOps = { ...DEFAULT_FIRESTORE_ARCHIVE_OPS, ...(firestoreOps || {}) };
   const profileRef = ops.doc(targetDb, 'evaluation_profiles', profileId);
@@ -2532,7 +2581,17 @@ export async function recoverPendingEvaluationProfileSupersessions(
     throw new Error(`Evaluation profile "${profileId}" does not exist.`);
   }
   const parent = parentSnap.data() as PropEvaluationProfile;
-  const activeVersionId = parent.versionId || `${parent.id}_v${parent.version ?? 1}`;
+  const initialVersion = parent.version ?? 1;
+  const activeVersionId = parent.versionId || `${parent.id}_v${initialVersion}`;
+  const initialPendingIds = Array.isArray(parent.pendingSupersessionVersionIds)
+    ? Array.from(
+        new Set(
+          parent.pendingSupersessionVersionIds.filter(
+            (id): id is string => typeof id === 'string' && id.length > 0
+          )
+        )
+      )
+    : [];
 
   const publishedSnap = await ops.getDocs(
     ops.query(
@@ -2546,22 +2605,35 @@ export async function recoverPendingEvaluationProfileSupersessions(
       toSupersedeSet.add(d.id);
     }
   }
-  if (Array.isArray(parent.pendingSupersessionVersionIds)) {
-    for (const pid of parent.pendingSupersessionVersionIds) {
-      if (pid && pid !== activeVersionId && !toSupersedeSet.has(pid)) {
-        const snap = await ops.getDoc(
-          ops.doc(targetDb, 'evaluation_profiles', profileId, 'versions', pid)
-        );
-        if (snap.exists() && (snap.data() as PropEvaluationProfileVersion).publicationStatus === 'published') {
-          toSupersedeSet.add(pid);
-        }
+
+  // Track IDs we have verified are already non-published (excluding activeVersionId)
+  // vs IDs still requiring a supersession batch write.
+  const verifiedProcessedSet = new Set<string>();
+  for (const pid of initialPendingIds) {
+    if (pid === activeVersionId || toSupersedeSet.has(pid)) {
+      continue;
+    }
+    const verSnap = await ops.getDoc(
+      ops.doc(targetDb, 'evaluation_profiles', profileId, 'versions', pid)
+    );
+    if (!verSnap.exists()) {
+      verifiedProcessedSet.add(pid);
+    } else {
+      const st = (verSnap.data() as PropEvaluationProfileVersion).publicationStatus;
+      if (st === 'published') {
+        toSupersedeSet.add(pid);
+      } else {
+        verifiedProcessedSet.add(pid);
       }
     }
   }
 
-  const toSupersede = Array.from(toSupersedeSet);
-  for (let i = 0; i < toSupersede.length; i += OVERFLOW_SUPERSESSION_BATCH_SIZE) {
-    const slice = toSupersede.slice(i, i + OVERFLOW_SUPERSESSION_BATCH_SIZE);
+  const toSupersede = Array.from(toSupersedeSet).sort();
+  const supersededVersionIds: string[] = [];
+  let batchesCommitted = 0;
+
+  for (let i = 0; i < toSupersede.length; i += effectiveBatchSize) {
+    const slice = toSupersede.slice(i, i + effectiveBatchSize);
     await beforeBatch?.(slice);
     const batch = ops.writeBatch(targetDb);
     for (const verId of slice) {
@@ -2571,30 +2643,195 @@ export async function recoverPendingEvaluationProfileSupersessions(
       });
     }
     await batch.commit();
+    batchesCommitted += 1;
+    for (const verId of slice) {
+      supersededVersionIds.push(verId);
+      verifiedProcessedSet.add(verId);
+    }
   }
+
+  // Post-batch re-verification: any prior version still reported as 'published' MUST stay pending
+  // and must never be removed by this worker's cleanup transaction.
+  const postPublishedSnap = await ops.getDocs(
+    ops.query(
+      ops.collection(targetDb, 'evaluation_profiles', profileId, 'versions'),
+      ops.where('publicationStatus', '==', 'published')
+    )
+  );
+  const stillPublishedSet = new Set<string>();
+  for (const d of postPublishedSnap.docs) {
+    if (d.id !== activeVersionId) {
+      stillPublishedSet.add(d.id);
+      verifiedProcessedSet.delete(d.id);
+    }
+  }
+
+  await beforeCleanupTx?.({
+    profileId,
+    verifiedSupersededIds: Array.from(verifiedProcessedSet),
+    remainingCandidateIds: Array.from(stillPublishedSet),
+  });
 
   let clearedPending = false;
-  if (Array.isArray(parent.pendingSupersessionVersionIds) && parent.pendingSupersessionVersionIds.length > 0) {
-    await runWithRetry(() =>
-      ops.runTransaction(targetDb, async (tx) => {
-        const freshParent = await tx.get(profileRef);
-        if (!freshParent.exists()) return;
-        const freshData = freshParent.data() as PropEvaluationProfile;
-        if (!Array.isArray(freshData.pendingSupersessionVersionIds) || freshData.pendingSupersessionVersionIds.length === 0) {
-          return;
+  let remainingPendingIds: string[] = [];
+
+  const cleanupResult = await runWithRetry(() =>
+    ops.runTransaction(targetDb, async (tx) => {
+      const freshParent = await tx.get(profileRef);
+      if (!freshParent.exists()) {
+        return { cleared: false, remaining: [] as string[] };
+      }
+      const freshData = freshParent.data() as PropEvaluationProfile;
+      const freshActiveVersionId = freshData.versionId || `${freshData.id}_v${freshData.version ?? 1}`;
+      const freshPending = Array.isArray(freshData.pendingSupersessionVersionIds)
+        ? Array.from(
+            new Set(
+              freshData.pendingSupersessionVersionIds.filter(
+                (id): id is string => typeof id === 'string' && id.length > 0
+              )
+            )
+          )
+        : [];
+      if (freshPending.length === 0) {
+        return { cleared: false, remaining: [] as string[] };
+      }
+
+      // Remove ONLY IDs that this recovery pass verified as superseded (and that are not still published).
+      // Any IDs added concurrently by another publish or unverified by this pass stay preserved.
+      const nextRemaining = freshPending.filter((pid) => {
+        if (pid === freshActiveVersionId) return false;
+        if (stillPublishedSet.has(pid)) return true;
+        if (freshData.version !== initialVersion && pid === activeVersionId) {
+          // Concurrent version bump turned our old activeVersionId into a superseded candidate; never drop it
+          return true;
         }
-        tx.update(profileRef, {
-          pendingSupersessionVersionIds: [],
-          updatedAtUtc: new Date().toISOString(),
-          updatedByAdminId: adminUid,
-          updatedAt: ops.serverTimestamp(),
-        });
-      })
-    );
-    clearedPending = true;
+        return !verifiedProcessedSet.has(pid);
+      });
+
+      if (nextRemaining.length === freshPending.length) {
+        // Nothing verified by this pass can be safely removed; do not clobber concurrent pending state
+        return { cleared: false, remaining: nextRemaining };
+      }
+
+      tx.update(profileRef, {
+        pendingSupersessionVersionIds: nextRemaining,
+        updatedAtUtc: new Date().toISOString(),
+        updatedByAdminId: adminUid,
+        updatedAt: ops.serverTimestamp(),
+      });
+      return { cleared: nextRemaining.length === 0, remaining: nextRemaining };
+    })
+  );
+
+  clearedPending = cleanupResult.cleared;
+  remainingPendingIds = cleanupResult.remaining;
+
+  return {
+    profileId,
+    profileName: parent.name,
+    supersededVersionIds,
+    remainingPendingIds,
+    clearedPending,
+    batchesCommitted,
+  };
+}
+
+export async function recoverAllPendingEvaluationProfileSupersessions(
+  params: {
+    adminUid: string;
+    profiles?: PropEvaluationProfile[];
+    batchSize?: number;
+    beforeProfile?: (profileId: string) => void | Promise<void>;
+    beforeBatch?: (profileId: string, versionIds: string[]) => void | Promise<void>;
+    beforeCleanupTx?: (info: {
+      profileId: string;
+      verifiedSupersededIds: string[];
+      remainingCandidateIds: string[];
+    }) => void | Promise<void>;
+  } & EvaluationCloudDeps
+): Promise<BatchOverflowRecoverySummary> {
+  const {
+    adminUid,
+    profiles,
+    batchSize,
+    beforeProfile,
+    beforeBatch,
+    beforeCleanupTx,
+    firestoreDb,
+    firestoreOps,
+  } = params;
+  if (!FIRESTORE_DOC_ID_RE.test(adminUid)) {
+    throw new Error(`Invalid administrator UID "${adminUid}".`);
   }
 
-  return { supersededVersionIds: toSupersede, clearedPending };
+  const targetDb = firestoreDb ?? db;
+  const ops: FirestoreArchiveOps = { ...DEFAULT_FIRESTORE_ARCHIVE_OPS, ...(firestoreOps || {}) };
+
+  const sourceProfiles =
+    profiles ?? (await listCloudEvaluationProfiles(true, { firestoreDb: targetDb, firestoreOps: ops }));
+  const pendingProfiles = sourceProfiles.filter(
+    (p) => Array.isArray(p.pendingSupersessionVersionIds) && p.pendingSupersessionVersionIds.length > 0
+  );
+
+  const detectedProfileIds = pendingProfiles.map((p) => p.id);
+  const recoveredProfileIds: string[] = [];
+  const failedProfiles: BatchOverflowRecoverySummary['failedProfiles'] = [];
+  const results: OverflowSupersessionProfileResult[] = [];
+  let totalVersionsSuperseded = 0;
+
+  for (const prof of pendingProfiles) {
+    try {
+      await beforeProfile?.(prof.id);
+      const res = await recoverPendingEvaluationProfileSupersessions({
+        adminUid,
+        profileId: prof.id,
+        batchSize,
+        beforeBatch: beforeBatch ? (vIds) => beforeBatch(prof.id, vIds) : undefined,
+        beforeCleanupTx,
+        firestoreDb: targetDb,
+        firestoreOps: ops,
+      });
+      results.push(res);
+      totalVersionsSuperseded += res.supersededVersionIds.length;
+      if (res.remainingPendingIds.length === 0) {
+        recoveredProfileIds.push(prof.id);
+      } else {
+        failedProfiles.push({
+          profileId: prof.id,
+          profileName: prof.name || prof.id,
+          remainingPendingIds: res.remainingPendingIds,
+          error: `${res.remainingPendingIds.length} pending supersession ID(s) still require recovery.`,
+        });
+      }
+    } catch (err) {
+      let currentRemaining = prof.pendingSupersessionVersionIds ?? [];
+      try {
+        const freshSnap = await ops.getDoc(ops.doc(targetDb, 'evaluation_profiles', prof.id));
+        if (freshSnap.exists()) {
+          const freshData = freshSnap.data() as PropEvaluationProfile;
+          if (Array.isArray(freshData.pendingSupersessionVersionIds)) {
+            currentRemaining = freshData.pendingSupersessionVersionIds;
+          }
+        }
+      } catch {
+        // Ignore secondary read failure when reporting original recovery error
+      }
+      failedProfiles.push({
+        profileId: prof.id,
+        profileName: prof.name || prof.id,
+        remainingPendingIds: currentRemaining,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  return {
+    detectedProfileIds,
+    recoveredProfileIds,
+    failedProfiles,
+    totalVersionsSuperseded,
+    results,
+  };
 }
 
 export async function saveCloudEvaluationProfile(
@@ -2657,12 +2894,6 @@ export async function saveCloudEvaluationProfile(
   const now = new Date().toISOString();
   const nextStatus: PropEvaluationProfileStatus = profile.status || 'draft';
   const resolvedRequestId = requestId ?? profile.sourceRequestId ?? null;
-  const operationFingerprint = computeProfilePublishFingerprint({
-    profile,
-    mode,
-    nextStatus,
-    requestId,
-  });
 
   // Establish fixed optimistic concurrency baseline BEFORE entering runTransaction
   // so automatic Firestore transaction retries cannot silently rebase onto concurrent admin writes.
@@ -2698,7 +2929,7 @@ export async function saveCloudEvaluationProfile(
       throw new Error(`Evaluation profile "${profile.id}" does not exist in Firestore.`);
     }
     const preData = preSnap.data() as PropEvaluationProfile;
-    if (mode === 'edit_draft' && preData.status === 'active') {
+    if (mode === 'edit_draft' && preData.status === 'active' && !idempotencyKey) {
       throw new Error(
         'Cannot edit an active profile in place. Use "Replace Configuration (New Version)" so historical versions and reports stay intact.'
       );
@@ -2710,6 +2941,23 @@ export async function saveCloudEvaluationProfile(
       status: preData.status ?? null,
     };
   }
+
+  const expectedPreviousVersion = expectedBaseline.exists ? expectedBaseline.version : null;
+  const targetVersion =
+    mode === 'replace_version'
+      ? expectedBaseline.version + 1
+      : mode === 'create' || mode === 'duplicate'
+        ? 1
+        : expectedBaseline.version;
+
+  const operationFingerprint = computeProfilePublishFingerprint({
+    profile,
+    mode,
+    nextStatus,
+    requestId,
+    expectedPreviousVersion,
+    targetVersion,
+  });
 
   // Pre-query currently published versions to supply candidate DocumentReferences to the transaction
   // (Firestore client transactions only support tx.get(DocumentReference), never queries).
@@ -2742,12 +2990,7 @@ export async function saveCloudEvaluationProfile(
     const txOutcome = await runWithRetry(() =>
       ops.runTransaction(targetDb, async (tx) => {
         attempt += 1;
-        const provisionalVersion =
-          mode === 'replace_version'
-            ? expectedBaseline.version + 1
-            : mode === 'create' || mode === 'duplicate'
-              ? 1
-              : expectedBaseline.version;
+        const provisionalVersion = targetVersion;
         const provisionalPhaseInfo: CloudProfilePublishPhaseInfo = {
           profileId: profile.id,
           versionId: `${profile.id}_v${provisionalVersion}`,
@@ -2764,23 +3007,70 @@ export async function saveCloudEvaluationProfile(
         const existingAuditSnap = idempotencyKey ? await tx.get(auditRef) : null;
         const metaSnap = await tx.get(metaRef);
 
-        // Idempotent retry verification: verify exact profile, mode, and operationFingerprint match
+        // Fail-closed idempotent retry verification: require complete, verifiable
+        // audit metadata + exact match on profile, mode, adminUid, version, request, status, and fingerprint.
         if (existingAuditSnap?.exists()) {
           const committedAudit = existingAuditSnap.data() as PropEvaluationAuditLogEntry;
+          if (
+            typeof committedAudit.operationFingerprint !== 'string' ||
+            committedAudit.operationFingerprint.trim().length === 0
+          ) {
+            throw new ProfilePublicationConflictError(
+              `Idempotency key "${logId}" refers to an unverifiable legacy audit record without operationFingerprint. Fail-closed: use a fresh idempotency key; historical audit logs cannot be altered.`
+            );
+          }
+          if (
+            typeof committedAudit.operationMode !== 'string' ||
+            committedAudit.operationMode.trim().length === 0
+          ) {
+            throw new ProfilePublicationConflictError(
+              `Idempotency key "${logId}" refers to an unverifiable legacy audit record without operationMode metadata.`
+            );
+          }
+          if (typeof committedAudit.adminUid !== 'string' || committedAudit.adminUid.trim().length === 0) {
+            throw new ProfilePublicationConflictError(
+              `Idempotency key "${logId}" refers to an unverifiable audit record without adminUid metadata.`
+            );
+          }
+          if (typeof committedAudit.newVersion !== 'number' || !Number.isFinite(committedAudit.newVersion)) {
+            throw new ProfilePublicationConflictError(
+              `Idempotency key "${logId}" refers to an unverifiable audit record without newVersion metadata.`
+            );
+          }
           if (committedAudit.profileId !== profile.id) {
             throw new ProfilePublicationConflictError(
               `Idempotency key "${logId}" is already bound to profile "${committedAudit.profileId}", not "${profile.id}".`
             );
           }
-          if (committedAudit.operationMode && committedAudit.operationMode !== mode) {
+          if (committedAudit.operationMode !== mode) {
             throw new ProfilePublicationConflictError(
               `Idempotency key "${logId}" cannot be reused across different modes (committed "${committedAudit.operationMode}" vs requested "${mode}").`
             );
           }
+          if (committedAudit.adminUid !== adminUid) {
+            throw new ProfilePublicationConflictError(
+              `Idempotency key "${logId}" is bound to administrator "${committedAudit.adminUid}", not "${adminUid}".`
+            );
+          }
           if (
-            committedAudit.operationFingerprint &&
-            committedAudit.operationFingerprint !== operationFingerprint
+            committedAudit.newVersion !== targetVersion ||
+            (committedAudit.previousVersion ?? null) !== expectedPreviousVersion
           ) {
+            throw new ProfilePublicationConflictError(
+              `Idempotency key "${logId}" version collision (committed v${String(committedAudit.previousVersion ?? 'null')}->v${committedAudit.newVersion} vs requested v${String(expectedPreviousVersion)}->v${targetVersion}).`
+            );
+          }
+          if ((committedAudit.requestId ?? null) !== (requestId ?? null)) {
+            throw new ProfilePublicationConflictError(
+              `Idempotency key "${logId}" request linkage mismatch (committed "${committedAudit.requestId ?? 'none'}" vs requested "${requestId ?? 'none'}").`
+            );
+          }
+          if (committedAudit.publicationStatus !== nextStatus) {
+            throw new ProfilePublicationConflictError(
+              `Idempotency key "${logId}" matches publication status "${committedAudit.publicationStatus}", not "${nextStatus}".`
+            );
+          }
+          if (committedAudit.operationFingerprint !== operationFingerprint) {
             throw new ProfilePublicationConflictError(
               `Idempotency key "${logId}" was reused with altered publication payload or parameters.`
             );
@@ -2791,13 +3081,15 @@ export async function saveCloudEvaluationProfile(
             );
           }
           const committedProfile = parentSnap.data() as PropEvaluationProfile;
-          if (!committedAudit.operationFingerprint && committedProfile.status !== nextStatus) {
+          const committedVerId = `${profile.id}_v${committedAudit.newVersion}`;
+          if (
+            committedProfile.version !== committedAudit.newVersion ||
+            committedProfile.versionId !== committedVerId
+          ) {
             throw new ProfilePublicationConflictError(
-              `Idempotency key "${logId}" matches a "${committedProfile.status}" profile, not "${nextStatus}".`
+              `Idempotency key "${logId}" was bound to "${committedVerId}", but profile "${profile.id}" is currently at "${committedProfile.versionId ?? `v${committedProfile.version ?? 'unknown'}`}".`
             );
           }
-          const committedVerId =
-            committedProfile.versionId || `${committedProfile.id}_v${committedProfile.version ?? 1}`;
           const committedVerRef = ops.doc(
             targetDb,
             'evaluation_profiles',

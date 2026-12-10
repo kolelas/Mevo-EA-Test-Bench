@@ -24,7 +24,11 @@ import {
   updateCloudProfileRequestStatus,
   type FirestoreArchiveOps,
 } from '../firebase';
-import { fetchEvaluationProfilesCatalog } from '../utils/propGovernanceClient';
+import {
+  detectPendingSupersessionProfiles,
+  fetchEvaluationProfilesCatalog,
+  recoverAdminPendingSupersessions,
+} from '../utils/propGovernanceClient';
 import { DEFAULT_PROP_EVALUATION_PROFILES } from '../engine/propFirmEvaluator';
 import type {
   PropEvaluationAuditLogEntry,
@@ -1325,5 +1329,378 @@ test('Batch 12.6.4: idempotency key fingerprint conflict, overflow recovery, cat
       false
     );
   }
+});
+
+test('Batch 12.6.5 P0 #1: fail-closed legacy idempotency rejects unverifiable audit logs and all key collisions without mutating history', async () => {
+  const mem = new InMemoryEvaluationFirestore();
+  const { db, ops } = mem.createOps();
+
+  mem.docs.set('evaluation_profile_requests/req_b1265', {
+    ...makeRequest('req_b1265'),
+    createdAt: 1,
+    updatedAt: 1,
+  });
+  mem.docs.set('evaluation_profile_requests/req_b1265_other', {
+    ...makeRequest('req_b1265_other'),
+    createdAt: 1,
+    updatedAt: 1,
+  });
+
+  const v1 = await saveCloudEvaluationProfile({
+    adminUid: 'admin_1',
+    profile: makeProfile('sim_b1265_idem', { profitObjectivePct: 8, status: 'active' }),
+    mode: 'create',
+    requestId: 'req_b1265',
+    idempotencyKey: 'idem_b1265_v1',
+    firestoreDb: db,
+    firestoreOps: ops,
+  });
+  assert.ok(v1.auditLog.operationFingerprint);
+  assert.equal(v1.auditLog.operationMode, 'create');
+
+  // 1. Exact retry with complete matching metadata succeeds cleanly
+  const exactRetry = await saveCloudEvaluationProfile({
+    adminUid: 'admin_1',
+    profile: makeProfile('sim_b1265_idem', { profitObjectivePct: 8, status: 'active' }),
+    mode: 'create',
+    requestId: 'req_b1265',
+    idempotencyKey: 'idem_b1265_v1',
+    firestoreDb: db,
+    firestoreOps: ops,
+  });
+  assert.equal(exactRetry.profile.versionId, v1.profile.versionId);
+
+  // 2. Collision: altered payload
+  await assert.rejects(
+    () =>
+      saveCloudEvaluationProfile({
+        adminUid: 'admin_1',
+        profile: makeProfile('sim_b1265_idem', { profitObjectivePct: 14, status: 'active' }),
+        mode: 'create',
+        requestId: 'req_b1265',
+        idempotencyKey: 'idem_b1265_v1',
+        firestoreDb: db,
+        firestoreOps: ops,
+      }),
+    (err) => err instanceof ProfilePublicationConflictError
+  );
+
+  // 3. Collision: altered mode
+  await assert.rejects(
+    () =>
+      saveCloudEvaluationProfile({
+        adminUid: 'admin_1',
+        profile: { ...v1.profile, profitObjectivePct: 8 },
+        mode: 'replace_version',
+        previousProfile: v1.profile,
+        requestId: 'req_b1265',
+        idempotencyKey: 'idem_b1265_v1',
+        firestoreDb: db,
+        firestoreOps: ops,
+      }),
+    (err) => err instanceof ProfilePublicationConflictError
+  );
+
+  // 4. Collision: altered profileId
+  await assert.rejects(
+    () =>
+      saveCloudEvaluationProfile({
+        adminUid: 'admin_1',
+        profile: makeProfile('sim_b1265_other', { profitObjectivePct: 8, status: 'active' }),
+        mode: 'create',
+        requestId: 'req_b1265',
+        idempotencyKey: 'idem_b1265_v1',
+        firestoreDb: db,
+        firestoreOps: ops,
+      }),
+    (err) => err instanceof ProfilePublicationConflictError
+  );
+
+  // 5. Collision: altered/omitted requestId
+  await assert.rejects(
+    () =>
+      saveCloudEvaluationProfile({
+        adminUid: 'admin_1',
+        profile: makeProfile('sim_b1265_idem', { profitObjectivePct: 8, status: 'active' }),
+        mode: 'create',
+        idempotencyKey: 'idem_b1265_v1',
+        firestoreDb: db,
+        firestoreOps: ops,
+      }),
+    (err) => err instanceof ProfilePublicationConflictError
+  );
+  await assert.rejects(
+    () =>
+      saveCloudEvaluationProfile({
+        adminUid: 'admin_1',
+        profile: makeProfile('sim_b1265_idem', { profitObjectivePct: 8, status: 'active' }),
+        mode: 'create',
+        requestId: 'req_b1265_other',
+        idempotencyKey: 'idem_b1265_v1',
+        firestoreDb: db,
+        firestoreOps: ops,
+      }),
+    (err) => err instanceof ProfilePublicationConflictError
+  );
+
+  // 6. Collision: different adminUid
+  await assert.rejects(
+    () =>
+      saveCloudEvaluationProfile({
+        adminUid: 'admin_2',
+        profile: makeProfile('sim_b1265_idem', { profitObjectivePct: 8, status: 'active' }),
+        mode: 'create',
+        requestId: 'req_b1265',
+        idempotencyKey: 'idem_b1265_v1',
+        firestoreDb: db,
+        firestoreOps: ops,
+      }),
+    (err) => err instanceof ProfilePublicationConflictError
+  );
+
+  // 7. Collision: replace_version key reused across versions (v1->v2 key reused for v2->v3)
+  const v2 = await saveCloudEvaluationProfile({
+    adminUid: 'admin_1',
+    profile: { ...v1.profile, profitObjectivePct: 11 },
+    mode: 'replace_version',
+    previousProfile: v1.profile,
+    idempotencyKey: 'idem_b1265_v2',
+    firestoreDb: db,
+    firestoreOps: ops,
+  });
+  await assert.rejects(
+    () =>
+      saveCloudEvaluationProfile({
+        adminUid: 'admin_1',
+        profile: { ...v2.profile, profitObjectivePct: 11 },
+        mode: 'replace_version',
+        previousProfile: v2.profile,
+        idempotencyKey: 'idem_b1265_v2',
+        firestoreDb: db,
+        firestoreOps: ops,
+      }),
+    (err) => err instanceof ProfilePublicationConflictError
+  );
+
+  // 8. Legacy audit log WITHOUT operationFingerprint MUST fail closed and never mutate audit/profile
+  const legacyProf = makeProfile('sim_legacy_b1265', { profitObjectivePct: 8, status: 'active' });
+  mem.docs.set('evaluation_profiles/sim_legacy_b1265', {
+    ...legacyProf,
+    createdAt: 1,
+    updatedAt: 1,
+    createdByAdminId: 'admin_1',
+    updatedByAdminId: 'admin_1',
+  });
+  mem.docs.set('evaluation_profiles/sim_legacy_b1265/versions/sim_legacy_b1265_v1', {
+    versionId: 'sim_legacy_b1265_v1',
+    profileId: 'sim_legacy_b1265',
+    version: 1,
+    publicationStatus: 'published',
+    publishedAtUtc: '2026-12-01T00:00:00.000Z',
+    createdAtUtc: '2026-12-01T00:00:00.000Z',
+    publishedByAdminId: 'admin_1',
+    snapshot: legacyProf,
+  });
+  const legacyAuditBefore: Record<string, unknown> = {
+    id: 'audit_legacy_no_fp',
+    adminUid: 'admin_1',
+    action: 'profile_created',
+    profileId: 'sim_legacy_b1265',
+    profileName: legacyProf.name,
+    previousVersion: null,
+    newVersion: 1,
+    changedParameters: ['created'],
+    timestampUtc: '2026-12-01T00:00:00.000Z',
+    publicationStatus: 'active',
+  };
+  mem.docs.set('evaluation_profile_audit_logs/audit_legacy_no_fp', structuredClone(legacyAuditBefore));
+
+  await assert.rejects(
+    () =>
+      saveCloudEvaluationProfile({
+        adminUid: 'admin_1',
+        profile: legacyProf,
+        mode: 'create',
+        idempotencyKey: 'legacy_no_fp',
+        firestoreDb: db,
+        firestoreOps: ops,
+      }),
+    (err) => err instanceof ProfilePublicationConflictError
+  );
+  // Historical audit log and parent profile remained untouched
+  assert.deepEqual(mem.docs.get('evaluation_profile_audit_logs/audit_legacy_no_fp'), legacyAuditBefore);
+  assert.equal((mem.docs.get('evaluation_profiles/sim_legacy_b1265') as Record<string, unknown>).version, 1);
+});
+
+test('Batch 12.6.5 P0 #2: automatic recoverable overflow supersession resumes after partial failure, handles concurrency safely, and blocks non-admins', async () => {
+  const mem = new InMemoryEvaluationFirestore();
+  const { db, ops } = mem.createOps();
+
+  const adminCtx = {
+    actor: { uid: 'admin_1', email: 'admin@example.com', displayName: 'Admin', isAdmin: true },
+    useCloud: true,
+  };
+  const traderCtx = {
+    actor: { uid: 'trader_1', email: 't1@example.com', displayName: 'Trader', isAdmin: false },
+    useCloud: true,
+  };
+
+  // Ordinary users are blocked from invoking admin overflow recovery
+  await assert.rejects(
+    () => recoverAdminPendingSupersessions(traderCtx, [], { firestoreDb: db, firestoreOps: ops }),
+    /PERMISSION_DENIED/i
+  );
+
+  // Seed profile at v7 with 6 stale published prior versions pending supersession
+  const pendingIds: string[] = [];
+  const baseProf = makeProfile('sim_b1265_rec', {
+    version: 7,
+    versionId: 'sim_b1265_rec_v7',
+    profitObjectivePct: 10,
+  });
+  for (let i = 1; i <= 7; i++) {
+    const vid = `sim_b1265_rec_v${i}`;
+    if (i < 7) pendingIds.push(vid);
+    mem.docs.set(`evaluation_profiles/sim_b1265_rec/versions/${vid}`, {
+      versionId: vid,
+      profileId: 'sim_b1265_rec',
+      version: i,
+      publicationStatus: 'published',
+      publishedAtUtc: '2026-12-01T00:00:00.000Z',
+      createdAtUtc: '2026-12-01T00:00:00.000Z',
+      publishedByAdminId: 'admin_1',
+      snapshot: { ...baseProf, version: i, versionId: vid, profitObjectivePct: i === 1 ? 8 : 10 },
+      createdAt: i,
+      updatedAt: i,
+    });
+  }
+  mem.docs.set('evaluation_profiles/sim_b1265_rec', {
+    ...baseProf,
+    pendingSupersessionVersionIds: pendingIds,
+    createdAt: 1,
+    updatedAt: 7,
+    createdByAdminId: 'admin_1',
+    updatedByAdminId: 'admin_1',
+  });
+
+  // 1. Mid-recovery failure on batch 2 preserves remaining pending IDs
+  let batchCalls = 0;
+  const partialSummary = await recoverAdminPendingSupersessions(adminCtx, undefined, {
+    batchSize: 2,
+    beforeBatch: () => {
+      batchCalls += 1;
+      if (batchCalls === 2) {
+        throw new Error('INTERRUPTED_RECOVERY_BATCH_2');
+      }
+    },
+    firestoreDb: db,
+    firestoreOps: ops,
+  });
+  assert.deepEqual(partialSummary.detectedProfileIds, ['sim_b1265_rec']);
+  assert.deepEqual(partialSummary.recoveredProfileIds, []);
+  assert.equal(partialSummary.failedProfiles.length, 1);
+  assert.match(partialSummary.failedProfiles[0].error, /INTERRUPTED_RECOVERY_BATCH_2/);
+
+  // Parent still lists pending IDs while batch 1 (v1, v2) stayed committed
+  const midParent = mem.docs.get('evaluation_profiles/sim_b1265_rec') as unknown as PropEvaluationProfile;
+  assert.ok((midParent.pendingSupersessionVersionIds?.length ?? 0) > 0);
+  assert.equal(
+    (mem.docs.get('evaluation_profiles/sim_b1265_rec/versions/sim_b1265_rec_v1') as Record<string, unknown>)
+      .publicationStatus,
+    'superseded'
+  );
+  assert.equal(
+    (mem.docs.get('evaluation_profiles/sim_b1265_rec/versions/sim_b1265_rec_v3') as Record<string, unknown>)
+      .publicationStatus,
+    'published'
+  );
+
+  // 2. Subsequent admin session resumes recovery in bounded batches and clears pending IDs
+  const loadedProfiles = await fetchEvaluationProfilesCatalog(adminCtx, {
+    firestoreDb: db,
+    firestoreOps: ops,
+  });
+  assert.deepEqual(
+    detectPendingSupersessionProfiles(loadedProfiles).map((p) => p.id),
+    ['sim_b1265_rec']
+  );
+
+  const resumedSummary = await recoverAdminPendingSupersessions(adminCtx, loadedProfiles, {
+    batchSize: 2,
+    firestoreDb: db,
+    firestoreOps: ops,
+  });
+  assert.deepEqual(resumedSummary.recoveredProfileIds, ['sim_b1265_rec']);
+  assert.equal(resumedSummary.failedProfiles.length, 0);
+  assert.equal(resumedSummary.totalVersionsSuperseded, 4); // v3..v6
+
+  const postParent = mem.docs.get('evaluation_profiles/sim_b1265_rec') as unknown as PropEvaluationProfile;
+  assert.deepEqual(postParent.pendingSupersessionVersionIds, []);
+  assert.equal(postParent.profitObjectivePct, 10);
+  assert.equal(
+    (
+      (mem.docs.get('evaluation_profiles/sim_b1265_rec/versions/sim_b1265_rec_v1') as Record<string, unknown>)
+        .snapshot as PropEvaluationProfile
+    ).profitObjectivePct,
+    8
+  );
+
+  // Idempotent repeat call does nothing
+  const noopSummary = await recoverAdminPendingSupersessions(adminCtx, undefined, {
+    firestoreDb: db,
+    firestoreOps: ops,
+  });
+  assert.deepEqual(noopSummary.detectedProfileIds, []);
+  assert.equal(noopSummary.totalVersionsSuperseded, 0);
+
+  // 3. Concurrent publish adding new pending ID during cleanup never gets wiped out
+  const concProf = makeProfile('sim_b1265_conc', {
+    version: 3,
+    versionId: 'sim_b1265_conc_v3',
+  });
+  mem.docs.set('evaluation_profiles/sim_b1265_conc', {
+    ...concProf,
+    pendingSupersessionVersionIds: ['sim_b1265_conc_v1', 'sim_b1265_conc_v2'],
+    createdAt: 1,
+    updatedAt: 3,
+    createdByAdminId: 'admin_1',
+    updatedByAdminId: 'admin_1',
+  });
+  for (let i = 1; i <= 3; i++) {
+    mem.docs.set(`evaluation_profiles/sim_b1265_conc/versions/sim_b1265_conc_v${i}`, {
+      versionId: `sim_b1265_conc_v${i}`,
+      profileId: 'sim_b1265_conc',
+      version: i,
+      publicationStatus: 'published',
+      publishedAtUtc: '2026-12-01T00:00:00.000Z',
+      createdAtUtc: '2026-12-01T00:00:00.000Z',
+      publishedByAdminId: 'admin_1',
+      snapshot: { ...concProf, version: i, versionId: `sim_b1265_conc_v${i}` },
+      createdAt: i,
+      updatedAt: i,
+    });
+  }
+
+  const concResult = await recoverPendingEvaluationProfileSupersessions({
+    adminUid: 'admin_1',
+    profileId: 'sim_b1265_conc',
+    beforeCleanupTx: () => {
+      const curr = mem.docs.get('evaluation_profiles/sim_b1265_conc') as Record<string, unknown>;
+      mem.docs.set('evaluation_profiles/sim_b1265_conc', {
+        ...curr,
+        pendingSupersessionVersionIds: [
+          'sim_b1265_conc_v1',
+          'sim_b1265_conc_v2',
+          'sim_b1265_conc_v99_concurrent',
+        ],
+      });
+    },
+    firestoreDb: db,
+    firestoreOps: ops,
+  });
+  assert.equal(concResult.clearedPending, false);
+  assert.deepEqual(concResult.remainingPendingIds, ['sim_b1265_conc_v99_concurrent']);
+  const concParentAfter = mem.docs.get('evaluation_profiles/sim_b1265_conc') as unknown as PropEvaluationProfile;
+  assert.deepEqual(concParentAfter.pendingSupersessionVersionIds, ['sim_b1265_conc_v99_concurrent']);
 });
 

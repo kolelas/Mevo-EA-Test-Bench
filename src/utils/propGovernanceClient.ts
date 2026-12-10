@@ -17,12 +17,14 @@ import {
   listCloudEvaluationProfileVersions,
   listCloudProfileRequests,
   loadCloudUserEvaluationReports,
+  recoverAllPendingEvaluationProfileSupersessions,
   saveCloudEvaluationProfile,
   saveCloudUserEvaluationReport,
   seedDefaultEvaluationProfilesIfEmpty,
   submitCloudProfileRequest,
   transitionCloudProfileStatus,
   updateCloudProfileRequestStatus,
+  type BatchOverflowRecoverySummary,
   type EvaluationCloudDeps,
 } from '../firebase';
 import {
@@ -63,6 +65,52 @@ export async function fetchEvaluationProfilesCatalog(
     return DEFAULT_PROP_EVALUATION_PROFILES.map((p) => ({ ...p, status: 'active' }));
   }
   return listLocalEvaluationProfiles(ctx.actor);
+}
+
+export function detectPendingSupersessionProfiles(
+  profiles: PropEvaluationProfile[]
+): PropEvaluationProfile[] {
+  return profiles.filter(
+    (p) =>
+      Array.isArray(p.pendingSupersessionVersionIds) &&
+      p.pendingSupersessionVersionIds.length > 0
+  );
+}
+
+export async function recoverAdminPendingSupersessions(
+  ctx: GovernanceRuntimeContext,
+  profiles?: PropEvaluationProfile[],
+  options?: EvaluationCloudDeps & {
+    batchSize?: number;
+    beforeProfile?: (profileId: string) => void | Promise<void>;
+    beforeBatch?: (profileId: string, versionIds: string[]) => void | Promise<void>;
+    beforeCleanupTx?: (info: {
+      profileId: string;
+      verifiedSupersededIds: string[];
+      remainingCandidateIds: string[];
+    }) => void | Promise<void>;
+  }
+): Promise<BatchOverflowRecoverySummary> {
+  if (!ctx.actor.isAdmin) {
+    throw new Error(
+      'PERMISSION_DENIED: Administrator privileges are required to recover pending version supersessions.'
+    );
+  }
+  if (!ctx.useCloud) {
+    const detected = detectPendingSupersessionProfiles(profiles ?? []);
+    return {
+      detectedProfileIds: detected.map((p) => p.id),
+      recoveredProfileIds: [],
+      failedProfiles: [],
+      totalVersionsSuperseded: 0,
+      results: [],
+    };
+  }
+  return recoverAllPendingEvaluationProfileSupersessions({
+    adminUid: ctx.actor.uid,
+    profiles,
+    ...(options || {}),
+  });
 }
 
 export async function fetchEvaluationProfileVersions(
